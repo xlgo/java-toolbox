@@ -18,29 +18,15 @@ import static org.junit.jupiter.api.Assertions.*;
 class ToolSidebarTest {
 
     @Test
-    void filtersInlineAndShowsEmptyState() throws Exception {
+    void hasNoInlineSearchField() throws Exception {
         AtomicReference<ToolSidebar> sidebarRef = new AtomicReference<>();
         SwingUtilities.invokeAndWait(() -> sidebarRef.set(sidebar()));
         ToolSidebar sidebar = sidebarRef.get();
-        JTextField search = find(sidebar, JTextField.class);
-        JTree tree = find(sidebar, JTree.class);
 
-        SwingUtilities.invokeAndWait(() -> search.setText("missing"));
-
-        // 过滤由 120ms 去抖 Timer 在 EDT 上触发；固定 sleep 在机器繁忙时会漏掉，
-        // 改为轮询等待空态出现（超时上限给足，避免慢机误判）。
-        long deadline = System.currentTimeMillis() + 5000;
-        while (System.currentTimeMillis() < deadline && !showsEmptyState(tree)) {
-            Thread.sleep(20);
-            SwingUtilities.invokeAndWait(() -> { });
-        }
-        assertTrue(showsEmptyState(tree), "search filter did not settle within timeout");
-    }
-
-    private static boolean showsEmptyState(JTree tree) {
-        return tree.getRowCount() == 1
-                && I18n.get("nav.empty").equals(
-                        tree.getPathForRow(0).getLastPathComponent().toString());
+        assertNull(find(sidebar, JTextField.class),
+                "search belongs to the single global command palette only");
+        assertNotNull(find(sidebar, JTree.class));
+        assertNull(findButton(sidebar, "Ctrl P"));
     }
 
     @Test
@@ -59,19 +45,18 @@ class ToolSidebarTest {
     }
 
     @Test
-    void shortcutsFocusSearchOpenSelectionAndClearQuery() throws Exception {
+    void keyboardOpenSelectionUsesStableToolId() throws Exception {
+        AtomicReference<String> selected = new AtomicReference<>();
         ToolSidebar[] sidebar = new ToolSidebar[1];
         SwingUtilities.invokeAndWait(() -> {
-            sidebar[0] = sidebar();
-            JTextField search = find(sidebar[0], JTextField.class);
-            search.setText("Hash");
-            sidebar[0].getActionMap().get("nav.focusSearch")
-                    .actionPerformed(new java.awt.event.ActionEvent(sidebar[0], 0, ""));
-            assertTrue(search.isFocusOwner() || !sidebar[0].isShowing());
-            sidebar[0].getActionMap().get("nav.clearSearch")
-                    .actionPerformed(new java.awt.event.ActionEvent(sidebar[0], 0, ""));
-            assertEquals("", search.getText());
+            sidebar[0] = new ToolSidebar(model(), selected::set, () -> { });
+            JTree tree = find(sidebar[0], JTree.class);
+            tree.setSelectionPath(findPath(tree, "Hash"));
+            tree.getActionMap().get("nav.openSelection").actionPerformed(
+                    new java.awt.event.ActionEvent(sidebar[0], 0, "nav.openSelection"));
         });
+
+        assertEquals("hash.codec", selected.get());
     }
 
     @Test
@@ -101,17 +86,16 @@ class ToolSidebarTest {
     }
 
     @Test
-    void narrowSidebarKeepsSearchShortcutOutsideTheInput() throws Exception {
+    void narrowSidebarUsesFullWidthForNavigation() throws Exception {
         SwingUtilities.invokeAndWait(() -> {
             ToolSidebar sidebar = sidebar();
             sidebar.setSize(200, 520);
             layoutAll(sidebar);
-            JTextField search = find(sidebar, JTextField.class);
-            assertNotNull(search.getClientProperty("JTextField.leadingIcon"));
-            assertNull(search.getClientProperty("JTextField.trailingComponent"));
-            assertTrue(search.getWidth() >= 170, "search uses the full narrow sidebar width");
-            assertNotNull(findLabel(sidebar, "Ctrl K"));
             JTree tree = find(sidebar, JTree.class);
+
+            assertNull(find(sidebar, JTextField.class));
+            assertNull(findButton(sidebar, "Ctrl P"));
+            assertTrue(tree.getWidth() >= 160, "navigation keeps the full narrow sidebar width");
             assertTrue(tree.getScrollableTracksViewportWidth());
             assertEquals(Tokens.NAV_ROW_HEIGHT, tree.getRowHeight());
         });
@@ -177,6 +161,16 @@ class ToolSidebarTest {
         assertTrue(host.isMounted("hash.codec"));
     }
 
+    @Test
+    void toolSearchSupportsPinyinInitialsAndMultipleKeywords() {
+        ToolPanel tool = tool(
+                "codec", "timestamp", "时间戳转换", "转换编码", "date", "时间", "转换");
+        assertTrue(tool.matchesSearch("sjc"));
+        assertTrue(tool.matchesSearch("时间 转换"));
+        assertTrue(tool.matchesSearch("timestamp date"));
+        assertFalse(tool.matchesSearch("时间 不存在"));
+    }
+
     private static ToolSidebar sidebar() {
         return new ToolSidebar(model(), id -> { }, () -> { });
     }
@@ -212,6 +206,17 @@ class ToolSidebarTest {
             if (type.isInstance(child)) return type.cast(child);
             if (child instanceof Container) {
                 T nested = find((Container) child, type);
+                if (nested != null) return nested;
+            }
+        }
+        return null;
+    }
+
+    private static JButton findButton(Container root, String text) {
+        for (Component child : root.getComponents()) {
+            if (child instanceof JButton button && text.equals(button.getText())) return button;
+            if (child instanceof Container) {
+                JButton nested = findButton((Container) child, text);
                 if (nested != null) return nested;
             }
         }

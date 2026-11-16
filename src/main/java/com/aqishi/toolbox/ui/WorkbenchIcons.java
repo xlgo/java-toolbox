@@ -30,8 +30,11 @@ public final class WorkbenchIcons {
     public static Icon appearance() { return new VectorIcon(Kind.APPEARANCE, 16, null); }
     public static Icon globe() { return new VectorIcon(Kind.GLOBE, 16, null); }
     public static Icon status() { return new VectorIcon(Kind.STATUS, 16, null); }
+    public static Icon star(boolean filled) {
+        return new VectorIcon(filled ? Kind.STAR_FILLED : Kind.STAR, 16, null);
+    }
 
-    private enum Kind { BRAND, SEARCH, SIDEBAR, SIDEBAR_COLLAPSED, CATEGORY, APPEARANCE, GLOBE, STATUS }
+    private enum Kind { BRAND, SEARCH, SIDEBAR, SIDEBAR_COLLAPSED, CATEGORY, APPEARANCE, GLOBE, STATUS, STAR, STAR_FILLED }
 
     private static final class VectorIcon implements Icon {
         private final Kind kind;
@@ -68,6 +71,7 @@ public final class WorkbenchIcons {
                         case APPEARANCE -> paintAppearance(g);
                         case GLOBE -> paintGlobe(g);
                         case STATUS -> paintStatus(g);
+                        case STAR, STAR_FILLED -> paintStar(g, kind == Kind.STAR_FILLED);
                         default -> { }
                     }
                 }
@@ -177,6 +181,31 @@ public final class WorkbenchIcons {
             g.setColor(Tokens.success());
             g.draw(new Ellipse2D.Float(1.5f, 1.5f, 13f, 13f));
             line(g, 4.5f, 8f, 7f, 10.5f); line(g, 7f, 10.5f, 11.8f, 5.5f);
+        }
+
+        private void paintStar(Graphics2D g, boolean filled) {
+            Path2D star = new Path2D.Float();
+            float outerR = 6.2f;
+            float innerR = 2.6f;
+            float cx = 8f;
+            float cy = 8.2f;
+            for (int i = 0; i < 10; i++) {
+                double angle = -Math.PI / 2.0 + i * Math.PI / 5.0;
+                float r = (i % 2 == 0) ? outerR : innerR;
+                float px = (float) (cx + r * Math.cos(angle));
+                float py = (float) (cy + r * Math.sin(angle));
+                if (i == 0) {
+                    star.moveTo(px, py);
+                } else {
+                    star.lineTo(px, py);
+                }
+            }
+            star.closePath();
+            if (filled) {
+                g.setColor(new Color(0xE5A00D));
+                g.fill(star);
+            }
+            g.draw(star);
         }
 
         private void line(Graphics2D g, float x1, float y1, float x2, float y2) {

@@ -33,7 +33,7 @@ public final class UIUtils {
     public static final int SIDEBAR_DEFAULT_WIDTH = 240;
     public static final int SIDEBAR_MAX_WIDTH = 340;
     public static final int NAV_ROW_HEIGHT = Tokens.NAV_ROW_HEIGHT;
-    public static final int WORKBENCH_DIVIDER_SIZE = 1;
+    public static final int WORKBENCH_DIVIDER_SIZE = 6;
 
     /**
      * 创建带标题的滚动文本区。

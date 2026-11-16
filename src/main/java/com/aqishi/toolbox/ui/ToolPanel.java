@@ -2,6 +2,7 @@ package com.aqishi.toolbox.ui;
 
 import com.aqishi.toolbox.catalog.ToolDescriptor;
 import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.PinyinHelper;
 
 import javax.swing.*;
 import java.util.Objects;
@@ -45,19 +46,28 @@ public abstract class ToolPanel {
     }
 
     /**
-     * 判断当前工具是否与搜索查询匹配（大小写不敏感）。
-     * 匹配来源：名称、分组名、搜索关键词。
+     * 判断当前工具是否与搜索查询匹配。多个空白分隔的关键词按 AND 匹配；
+     * 名称、分组和关键词均支持拼音首字母，与全局命令面板保持一致。
      */
     public boolean matchesSearch(String query) {
         if (query == null) return false;
-        String q = query.trim().toLowerCase(java.util.Locale.ROOT);
-        if (q.isEmpty()) return true;
-        if (descriptor.getId().toLowerCase(java.util.Locale.ROOT).contains(q)
-                || getLabel().toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
-        if (descriptor.getCategoryId().toLowerCase(java.util.Locale.ROOT).contains(q)
-                || getGroupLabel().toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
-        for (String kw : descriptor.getKeywords()) {
-            if (kw != null && kw.toLowerCase(java.util.Locale.ROOT).contains(q)) return true;
+        String normalized = query.trim().toLowerCase(java.util.Locale.ROOT);
+        if (normalized.isEmpty()) return true;
+        for (String token : normalized.split("\\s+")) {
+            if (!matchesToken(token)) return false;
+        }
+        return true;
+    }
+
+    private boolean matchesToken(String token) {
+        if (PinyinHelper.matches(descriptor.getId(), token)
+                || PinyinHelper.matches(getLabel(), token)
+                || PinyinHelper.matches(descriptor.getCategoryId(), token)
+                || PinyinHelper.matches(getGroupLabel(), token)) {
+            return true;
+        }
+        for (String keyword : descriptor.getKeywords()) {
+            if (PinyinHelper.matches(keyword, token)) return true;
         }
         return false;
     }

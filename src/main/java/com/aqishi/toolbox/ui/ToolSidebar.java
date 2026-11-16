@@ -1,14 +1,11 @@
 package com.aqishi.toolbox.ui;
 
-import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 import com.formdev.flatlaf.ui.FlatTreeUI;
 
 import javax.swing.*;
-import javax.swing.event.DocumentEvent;
-import javax.swing.event.DocumentListener;
 import javax.swing.event.MouseInputAdapter;
 import javax.swing.event.TreeExpansionEvent;
 import javax.swing.event.TreeExpansionListener;
@@ -18,25 +15,20 @@ import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreeCellRenderer;
 import javax.swing.tree.TreePath;
 import java.awt.*;
-import java.awt.event.InputEvent;
-import java.awt.event.InputMethodEvent;
-import java.awt.event.InputMethodListener;
-import java.awt.event.KeyEvent;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
+import java.awt.event.KeyEvent;
 import java.util.Collection;
 import java.util.Enumeration;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * 基于 {@link JTree} 的工具分类侧栏。
+ * 基于 {@link JTree} 的纯工具分类侧栏。
  *
- * <p>组件及其过滤计时器必须在 EDT 上创建和操作。搜索仅重建导航树，不销毁
- * 已打开的工具视图；选择回调始终以稳定工具 ID 通知宿主，展开状态则由调用方
- * 持久化。</p>
+ * <p>搜索统一由顶栏的全局命令面板承担，侧栏只负责导航。组件必须在 EDT 上创建，
+ * 选择回调始终以稳定工具 ID 通知宿主，展开状态则由调用方持久化。</p>
  */
 public final class ToolSidebar extends JPanel {
 
@@ -71,15 +63,10 @@ public final class ToolSidebar extends JPanel {
     private final JLabel brandIconLabel = new JLabel();
     private final JLabel titleLabel = new JLabel();
     private final JLabel subtitleLabel = new JLabel();
-    private final JLabel searchCaption = new JLabel();
-    private final JLabel searchShortcut = new JLabel("Ctrl K");
     private final JButton collapseButton = new JButton();
-    private final JTextField searchField = new JTextField();
     private final JTree tree = new NavigationTree();
     private JScrollPane treeScrollPane;
-    private final Timer filterTimer;
     private final LinkedHashSet<String> expandedGroupIds = new LinkedHashSet<>();
-    private boolean inputComposing;
     private boolean rebuilding;
     private boolean settingSelection;
     private String selectedToolId;
@@ -92,7 +79,9 @@ public final class ToolSidebar extends JPanel {
         super(new BorderLayout(0, UIUtils.SPACE_SM));
         this.model = model;
         this.selectionListener = selectionListener;
-        expandedGroupIds.addAll(model.getGroupIds());
+        if (!model.getGroupIds().isEmpty()) {
+            expandedGroupIds.add(model.getGroupIds().get(0));
+        }
 
         setOpaque(false);
         setBorder(javax.swing.BorderFactory.createCompoundBorder(
@@ -132,52 +121,9 @@ public final class ToolSidebar extends JPanel {
         header.add(brandCopy, BorderLayout.CENTER);
         header.add(collapseButton, BorderLayout.EAST);
 
-        searchCaption.setFont(Tokens.fontCaption());
-        searchCaption.setForeground(Tokens.mutedForeground());
-        searchShortcut.setFont(Tokens.fontCaption());
-        searchShortcut.setForeground(Tokens.mutedForeground());
-        searchShortcut.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(Tokens.borderSubtle()),
-                BorderFactory.createEmptyBorder(1, 5, 1, 5)));
-        JPanel searchMeta = new JPanel(new BorderLayout());
-        searchMeta.setOpaque(false);
-        searchMeta.add(searchCaption, BorderLayout.WEST);
-        searchMeta.add(searchShortcut, BorderLayout.EAST);
-
-        searchField.putClientProperty("JTextField.showClearButton", true);
-        searchField.putClientProperty("JTextField.leadingIcon", WorkbenchIcons.search());
-        searchField.setFont(Tokens.fontBody());
-        searchField.setPreferredSize(new Dimension(0, Tokens.CONTROL_HEIGHT));
-        searchField.addInputMethodListener(new InputMethodListener() {
-            @Override
-            public void inputMethodTextChanged(InputMethodEvent event) {
-                int textLength = event.getText() == null
-                        ? 0
-                        : event.getText().getEndIndex() - event.getText().getBeginIndex();
-                inputComposing = textLength > event.getCommittedCharacterCount();
-                if (!inputComposing) scheduleFilter();
-            }
-
-            @Override
-            public void caretPositionChanged(InputMethodEvent event) {
-            }
-        });
-        searchField.getDocument().addDocumentListener(new DocumentListener() {
-            @Override public void insertUpdate(DocumentEvent event) { scheduleFilter(); }
-            @Override public void removeUpdate(DocumentEvent event) { scheduleFilter(); }
-            @Override public void changedUpdate(DocumentEvent event) { scheduleFilter(); }
-        });
-
-        JPanel searchBox = new JPanel(new BorderLayout(0, UIUtils.SPACE_XS));
-        searchBox.setOpaque(false);
-        searchBox.add(searchMeta, BorderLayout.NORTH);
-        searchBox.add(searchField, BorderLayout.SOUTH);
-
-        JPanel top = new JPanel(new BorderLayout(0, UIUtils.SPACE_MD));
-        top.setOpaque(false);
-        top.add(header, BorderLayout.NORTH);
-        top.add(searchBox, BorderLayout.SOUTH);
-        add(top, BorderLayout.NORTH);
+        header.setBorder(javax.swing.BorderFactory.createEmptyBorder(
+                0, 0, UIUtils.SPACE_MD, 0));
+        add(header, BorderLayout.NORTH);
 
         tree.setRootVisible(false);
         tree.setShowsRootHandles(true);
@@ -238,9 +184,6 @@ public final class ToolSidebar extends JPanel {
         add(treeScrollPane, BorderLayout.CENTER);
 
         applyNavigationColors();
-
-        filterTimer = new Timer(120, event -> rebuildTree());
-        filterTimer.setRepeats(false);
         installKeyboardActions();
         refreshLabels();
     }
@@ -263,6 +206,7 @@ public final class ToolSidebar extends JPanel {
         if (path != null) {
             settingSelection = true;
             try {
+                tree.expandPath(path.getParentPath());
                 tree.setSelectionPath(path);
                 tree.scrollPathToVisible(path);
             } finally {
@@ -301,22 +245,13 @@ public final class ToolSidebar extends JPanel {
         super.paintComponent(g);
     }
 
-    /** 主题切换后重新取色并保留当前工具、过滤与分组状态。 */
+    /** 主题切换后重新取色并保留当前工具与分组状态。 */
     public void restyle() {
         titleLabel.setFont(Tokens.fontTitle());
         titleLabel.setForeground(Tokens.foreground());
         subtitleLabel.setFont(Tokens.fontCaption());
         subtitleLabel.setForeground(Tokens.mutedForeground());
-        searchCaption.setFont(Tokens.fontCaption());
-        searchCaption.setForeground(Tokens.mutedForeground());
-        searchShortcut.setFont(Tokens.fontCaption());
-        searchShortcut.setForeground(Tokens.mutedForeground());
         brandIconLabel.setIcon(WorkbenchIcons.brand(24));
-        searchField.setFont(Tokens.fontBody());
-        searchField.putClientProperty("JTextField.leadingIcon", WorkbenchIcons.search());
-        searchShortcut.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(Tokens.borderSubtle()),
-                BorderFactory.createEmptyBorder(1, 5, 1, 5)));
         tree.setRowHeight(UIUtils.NAV_ROW_HEIGHT);
         applyNavigationColors();
         rebuildTree();
@@ -332,54 +267,31 @@ public final class ToolSidebar extends JPanel {
         collapseButton.setIcon(WorkbenchIcons.sidebar(false));
         collapseButton.setToolTipText(I18n.get("nav.collapse"));
         collapseButton.getAccessibleContext().setAccessibleName(I18n.get("nav.collapse"));
-        searchCaption.setText(localized("nav.search.label", "Quick search"));
-        searchField.putClientProperty(
-                "JTextField.placeholderText", I18n.get("top.search.placeholder"));
-        searchField.getAccessibleContext().setAccessibleName(
-                I18n.get("nav.search.accessible"));
         tree.getAccessibleContext().setAccessibleName(I18n.get("nav.accessible"));
         rebuildTree();
-    }
-
-    public void focusSearch() {
-        searchField.requestFocusInWindow();
-        searchField.selectAll();
-    }
-
-    private void scheduleFilter() {
-        if (!inputComposing && filterTimer != null) {
-            filterTimer.restart();
-        }
     }
 
     private void rebuildTree() {
         rebuilding = true;
         hoverRow = -1;
         try {
-            String query = searchField.getText();
-            List<ToolNavigationModel.Group> groups = model.filter(query);
             NavNode root = new NavNode(Kind.ROOT, null, "");
-            if (groups.isEmpty()) {
-                root.add(new NavNode(Kind.EMPTY, null, I18n.get("nav.empty")));
-            } else {
-                for (ToolNavigationModel.Group group : groups) {
-                    NavNode groupNode = new NavNode(
-                            Kind.GROUP, group.getId(), group.getLabel(), group.getTools().size());
-                    for (ToolPanel tool : group.getTools()) {
-                        groupNode.add(new NavNode(
-                                Kind.TOOL, tool.getName(), tool.getLabel()));
-                    }
-                    root.add(groupNode);
+            for (ToolNavigationModel.Group group : model.getGroups()) {
+                NavNode groupNode = new NavNode(
+                        Kind.GROUP, group.getId(), group.getLabel(), group.getTools().size());
+                for (ToolPanel tool : group.getTools()) {
+                    groupNode.add(new NavNode(
+                            Kind.TOOL, tool.getName(), tool.getLabel()));
                 }
+                root.add(groupNode);
             }
             tree.setModel(new DefaultTreeModel(root));
 
-            boolean filtering = query != null && !query.trim().isEmpty();
             for (int row = 0; row < tree.getRowCount(); row++) {
                 TreePath path = tree.getPathForRow(row);
                 NavNode node = node(path);
                 if (node != null && node.kind == Kind.GROUP
-                        && (filtering || expandedGroupIds.contains(node.id))) {
+                        && expandedGroupIds.contains(node.id)) {
                     tree.expandPath(path);
                 }
             }
@@ -390,57 +302,16 @@ public final class ToolSidebar extends JPanel {
     }
 
     private void installKeyboardActions() {
-        getInputMap(WHEN_IN_FOCUSED_WINDOW).put(
-                KeyStroke.getKeyStroke(KeyEvent.VK_K, InputEvent.CTRL_DOWN_MASK),
-                "nav.focusSearch");
-        getInputMap(WHEN_IN_FOCUSED_WINDOW).put(
-                KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
-                "nav.clearSearch");
-        getActionMap().put("nav.focusSearch", new AbstractAction() {
-            @Override
-            public void actionPerformed(java.awt.event.ActionEvent event) {
-                focusSearch();
-            }
-        });
-        getActionMap().put("nav.clearSearch", new AbstractAction() {
-            @Override
-            public void actionPerformed(java.awt.event.ActionEvent event) {
-                if (!searchField.getText().isEmpty()) searchField.setText("");
-                else tree.requestFocusInWindow();
-            }
-        });
         getActionMap().put("nav.openSelection", new AbstractAction() {
             @Override
             public void actionPerformed(java.awt.event.ActionEvent event) {
                 activateSelectedNode();
             }
         });
-
-        searchField.getInputMap().put(
-                KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0), "nav.firstResult");
-        searchField.getActionMap().put("nav.firstResult", new AbstractAction() {
-            @Override
-            public void actionPerformed(java.awt.event.ActionEvent event) {
-                selectFirstTool();
-            }
-        });
         tree.getInputMap().put(
                 KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, 0), "nav.openSelection");
         tree.getActionMap().put(
                 "nav.openSelection", getActionMap().get("nav.openSelection"));
-    }
-
-    private void selectFirstTool() {
-        for (int row = 0; row < tree.getRowCount(); row++) {
-            TreePath path = tree.getPathForRow(row);
-            NavNode node = node(path);
-            if (node != null && node.kind == Kind.TOOL) {
-                tree.setSelectionPath(path);
-                tree.scrollPathToVisible(path);
-                tree.requestFocusInWindow();
-                return;
-            }
-        }
     }
 
     private void activateSelectedNode() {
@@ -457,7 +328,7 @@ public final class ToolSidebar extends JPanel {
     }
 
     private void rememberExpansion(TreePath path, boolean expanded) {
-        if (rebuilding || !searchField.getText().trim().isEmpty()) return;
+        if (rebuilding) return;
         NavNode node = node(path);
         if (node == null || node.kind != Kind.GROUP) return;
         if (expanded) expandedGroupIds.add(node.id);

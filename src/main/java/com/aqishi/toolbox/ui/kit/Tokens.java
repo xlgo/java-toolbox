@@ -175,7 +175,7 @@ public final class Tokens {
 
     /** 卡片头部底色：比卡片本体略微收敛，用于强化标题带 */
     public static Color cardHeaderBackground() {
-        return blend(cardBackground(), surface(), 0.32f);
+        return blend(cardBackground(), surface(), 0.16f);
     }
 
     /** 描边色 */

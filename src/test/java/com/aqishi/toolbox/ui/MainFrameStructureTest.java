@@ -52,6 +52,39 @@ class MainFrameStructureTest {
         }
     }
 
+    @Test
+    void firstRunOnlyExpandsTheCurrentToolCategory() throws Exception {
+        try (WorkbenchFixture fixture = new WorkbenchFixture("zh_CN")) {
+            SwingUtilities.invokeAndWait(() -> {
+                ToolSidebar sidebar = find(fixture.frame.getContentPane(), ToolSidebar.class);
+                assertNotNull(sidebar);
+                assertEquals(
+                        Collections.singleton("codec"),
+                        sidebar.getExpandedGroupIds(),
+                        "a fresh workspace should not show every tool at once");
+                assertEquals("json.format", sidebar.getSelectedToolId());
+            });
+        }
+    }
+
+    @Test
+    void ctrlKAndCtrlPShareTheSingleGlobalSearchAction() throws Exception {
+        try (WorkbenchFixture fixture = new WorkbenchFixture("zh_CN")) {
+            SwingUtilities.invokeAndWait(() -> {
+                JRootPane root = fixture.frame.getRootPane();
+                Object ctrlK = root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).get(
+                        javax.swing.KeyStroke.getKeyStroke(
+                                java.awt.event.KeyEvent.VK_K, java.awt.event.InputEvent.CTRL_DOWN_MASK));
+                Object ctrlP = root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).get(
+                        javax.swing.KeyStroke.getKeyStroke(
+                                java.awt.event.KeyEvent.VK_P, java.awt.event.InputEvent.CTRL_DOWN_MASK));
+                assertEquals("nav.quickOpen", ctrlK);
+                assertEquals(ctrlK, ctrlP);
+                assertNotNull(root.getActionMap().get(ctrlK));
+            });
+        }
+    }
+
     @ParameterizedTest(name = "header fits {0} at {1} x {2}")
     @CsvSource({
             "zh_CN, 820, 520",
@@ -133,8 +166,8 @@ class MainFrameStructureTest {
                 assertEquals("en_US", ConfigManager.get("locale", null));
                 assertEquals(frame.findTool("jsonpath.tester").getLabel(),
                         named(frame, "workbench.title", JLabel.class).getText());
-                assertLinkedSetting(frame, "workbench.theme", "top.theme");
-                assertLinkedSetting(frame, "workbench.language", "top.lang");
+                assertAccessibleSetting(frame, "workbench.theme", "top.theme");
+                assertAccessibleSetting(frame, "workbench.language", "top.lang");
                 assertPreserved(frame, host, sidebar, jsonView, pathView, editor, expression);
 
                 named(frame, "workbench.theme", JComboBox.class).setSelectedItem("Flat Light（浅色）");
@@ -191,8 +224,12 @@ class MainFrameStructureTest {
                 "settings must retain a visible horizontal gap");
         assertEquals(themeBounds.y, languageBounds.y, "settings should stay on one row");
         assertEquals(themeBounds.height, languageBounds.height);
-        assertLinkedSetting(frame, "workbench.theme", "top.theme");
-        assertLinkedSetting(frame, "workbench.language", "top.lang");
+        assertAccessibleSetting(frame, "workbench.theme", "top.theme");
+        assertAccessibleSetting(frame, "workbench.language", "top.lang");
+        JButton quickOpen = named(frame, "workbench.quickOpen", JButton.class);
+        assertWithinContent(frame, quickOpen);
+        assertNotNull(quickOpen.getIcon());
+        assertTrue(quickOpen.isEnabled());
         ToolContentHost host = find(frame.getContentPane(), ToolContentHost.class);
         assertNotNull(host);
         Rectangle bodyBounds = boundsInContent(frame, host);
@@ -201,17 +238,13 @@ class MainFrameStructureTest {
         assertTrue(bodyBounds.height > 0);
     }
 
-    private static void assertLinkedSetting(MainFrame frame, String name, String labelKey) {
+    private static void assertAccessibleSetting(MainFrame frame, String name, String labelKey) {
         JComboBox<?> field = named(frame, name, JComboBox.class);
-        JLabel label = find(frame.getContentPane(), JLabel.class, candidate -> candidate.getLabelFor() == field);
-        assertNotNull(label, "setting needs a linked visible label: " + name);
-        assertEquals(I18n.get(labelKey), label.getText());
-        assertEquals(label.getText(), field.getAccessibleContext().getAccessibleName());
+        assertEquals(I18n.get(labelKey), field.getAccessibleContext().getAccessibleName());
+        assertNotNull(field.getToolTipText(), "setting needs a discoverable tooltip: " + name);
         assertTrue(field.isEnabled());
         assertTrue(field.isFocusable());
-        assertWithinContent(frame, label);
-        assertTrue(boundsInContent(frame, label).getMaxY() <= boundsInContent(frame, field).y,
-                "setting label should sit above its control");
+        assertWithinContent(frame, field);
     }
 
     private static void assertWithinContent(MainFrame frame, Component component) {

@@ -42,6 +42,7 @@ public class MainFrame extends JFrame {
     private JLabel statusMemoryLabel;
     private java.util.List<JLabel> statusSegments;
     private JButton expandSidebarButton;
+    private JButton quickOpenButton;
     private ToolNavigationModel navigationModel;
     private ToolRegistry toolRegistry;
     private ToolSidebar sidebar;
@@ -96,8 +97,8 @@ public class MainFrame extends JFrame {
 
         setDefaultCloseOperation(EXIT_ON_CLOSE);
 
-        int width = ConfigManager.getInt("width", 1024);
-        int height = ConfigManager.getInt("height", 660);
+        int width = ConfigManager.getInt("width", 1280);
+        int height = ConfigManager.getInt("height", 800);
         int x = ConfigManager.getInt("x", -1);
         int y = ConfigManager.getInt("y", -1);
         setSize(width, height);
@@ -221,9 +222,17 @@ public class MainFrame extends JFrame {
         String restoredId = ToolNavigationState.resolveToolId(
                 navigationModel,
                 ConfigManager.get("nav.selectedTool", null));
+        String savedExpandedGroups = ConfigManager.get("nav.expandedGroups", null);
         java.util.Set<String> expandedGroups = ToolNavigationState.parseExpandedGroups(
-                ConfigManager.get("nav.expandedGroups", null),
+                savedExpandedGroups,
                 navigationModel.getGroupIds());
+        if (savedExpandedGroups == null) {
+            expandedGroups.clear();
+            ToolPanel restoredTool = navigationModel.findTool(restoredId);
+            if (restoredTool != null) {
+                expandedGroups.add(restoredTool.getGroup());
+            }
+        }
         sidebar.setExpandedGroupIds(expandedGroups);
         selectTool(restoredId);
         sidebar.setSelectedTool(restoredId);
@@ -306,7 +315,7 @@ public class MainFrame extends JFrame {
         breadcrumbGroupLabel.setIconTextGap(Tokens.SPACE_SM);
         currentToolLabel = new JLabel();
         currentToolLabel.setName("workbench.title");
-        currentToolLabel.setFont(Tokens.fontTitle().deriveFont(20f));
+        currentToolLabel.setFont(Tokens.fontTitle().deriveFont(18f));
         currentToolLabel.setForeground(Tokens.foreground());
         currentToolLabel.setMinimumSize(new Dimension(0, 0));
 
@@ -324,35 +333,48 @@ public class MainFrame extends JFrame {
         location.add(breadcrumb, BorderLayout.CENTER);
         bar.add(location, BorderLayout.CENTER);
 
-        JPanel settings = new JPanel(new BorderLayout(UIUtils.SPACE_MD, 0));
+        JPanel settings = new JPanel(new FlowLayout(FlowLayout.RIGHT, UIUtils.SPACE_SM, 0));
         settings.setOpaque(false);
-        topThemeLabel = new JLabel(I18n.get("top.theme"));
-        topThemeLabel.setIcon(WorkbenchIcons.appearance());
+        quickOpenButton = Buttons.secondary(I18n.get("top.search.placeholder"));
+        quickOpenButton.setName("workbench.quickOpen");
+        quickOpenButton.setIcon(WorkbenchIcons.search());
+        quickOpenButton.setForeground(Tokens.mutedForeground());
+        quickOpenButton.setHorizontalAlignment(SwingConstants.LEFT);
+        quickOpenButton.setToolTipText(I18n.get("quickopen.title") + " (Ctrl+P / Ctrl+K)");
+        quickOpenButton.getAccessibleContext().setAccessibleName(I18n.get("quickopen.title"));
+        quickOpenButton.addActionListener(event -> showQuickOpen());
+        settings.add(quickOpenButton);
+
+        topThemeLabel = new JLabel(I18n.get("top.theme"), WorkbenchIcons.appearance(), SwingConstants.LEFT);
         JComboBox<String> themeBox = new JComboBox<>(ThemeManager.names());
         themeBox.setName("workbench.theme");
         themeBox.setSelectedItem(ThemeManager.current().name);
         themeBox.setFont(Tokens.fontBody());
-        themeBox.setPreferredSize(new Dimension(156, Tokens.CONTROL_HEIGHT));
+        themeBox.setPreferredSize(new Dimension(148, Tokens.CONTROL_HEIGHT));
         themeBox.setMaximumRowCount(16);
-        themeBox.setToolTipText(ThemeManager.current().name);
+        topThemeLabel.setLabelFor(themeBox);
+        themeBox.getAccessibleContext().setAccessibleName(I18n.get("top.theme"));
+        themeBox.setToolTipText(I18n.get("top.theme") + ": " + ThemeManager.current().name);
         themeBox.addActionListener(event -> {
             ThemeManager.apply((String) themeBox.getSelectedItem());
-            themeBox.setToolTipText(ThemeManager.current().name);
+            themeBox.setToolTipText(I18n.get("top.theme") + ": " + ThemeManager.current().name);
             restyleAfterThemeChange();
             SwingUtilities.invokeLater(() -> {
                 if (!sidebarCollapsed) workspaceSplit.setDividerLocation(expandedSidebarWidth);
             });
         });
-        settings.add(settingField(topThemeLabel, themeBox), BorderLayout.CENTER);
+        settings.add(themeBox);
 
-        topLangLabel = new JLabel(I18n.get("top.lang"));
-        topLangLabel.setIcon(WorkbenchIcons.globe());
+        topLangLabel = new JLabel(I18n.get("top.lang"), WorkbenchIcons.globe(), SwingConstants.LEFT);
         JComboBox<String> langBox = new JComboBox<>(new String[]{"简体中文", "English"});
         langBox.setName("workbench.language");
         langBox.setSelectedIndex(
                 "en_US".equals(ConfigManager.get("locale", "zh_CN")) ? 1 : 0);
         langBox.setFont(Tokens.fontBody());
-        langBox.setPreferredSize(new Dimension(108, Tokens.CONTROL_HEIGHT));
+        langBox.setPreferredSize(new Dimension(104, Tokens.CONTROL_HEIGHT));
+        topLangLabel.setLabelFor(langBox);
+        langBox.getAccessibleContext().setAccessibleName(I18n.get("top.lang"));
+        langBox.setToolTipText(I18n.get("top.lang"));
         langBox.addActionListener(event -> {
             String target = "English".equals(langBox.getSelectedItem()) ? "en_US" : "zh_CN";
             if (!target.equals(ConfigManager.get("locale", "zh_CN"))) {
@@ -362,8 +384,15 @@ public class MainFrame extends JFrame {
                 reloadInPlace();
             }
         });
-        settings.add(settingField(topLangLabel, langBox), BorderLayout.EAST);
+        settings.add(langBox);
         bar.add(settings, BorderLayout.EAST);
+        bar.addComponentListener(new java.awt.event.ComponentAdapter() {
+            @Override
+            public void componentResized(java.awt.event.ComponentEvent event) {
+                updateQuickOpenButton(bar.getWidth());
+            }
+        });
+        updateQuickOpenButton(bar.getWidth());
 
         JPanel wrapper = new JPanel(new BorderLayout(0, 0));
         wrapper.setOpaque(false);
@@ -372,17 +401,16 @@ public class MainFrame extends JFrame {
         return wrapper;
     }
 
-    private JPanel settingField(JLabel label, JComboBox<String> field) {
-        label.setFont(Tokens.fontCaption());
-        label.setForeground(Tokens.mutedForeground());
-        label.setIconTextGap(Tokens.SPACE_XS);
-        label.setLabelFor(field);
-        field.getAccessibleContext().setAccessibleName(label.getText());
-        JPanel panel = new JPanel(new BorderLayout(0, Tokens.SPACE_XS));
-        panel.setOpaque(false);
-        panel.add(label, BorderLayout.NORTH);
-        panel.add(field, BorderLayout.SOUTH);
-        return panel;
+    /** 宽窗口显示搜索式入口，窄窗口保留图标，避免挤压当前工具标题。 */
+    private void updateQuickOpenButton(int availableWidth) {
+        if (quickOpenButton == null) return;
+        boolean compact = availableWidth > 0 && availableWidth < 700;
+        quickOpenButton.setText(compact ? null : I18n.get("top.search.placeholder") + "   Ctrl P");
+        quickOpenButton.setHorizontalAlignment(compact ? SwingConstants.CENTER : SwingConstants.LEFT);
+        Dimension size = new Dimension(compact ? Tokens.CONTROL_HEIGHT : 200, Tokens.CONTROL_HEIGHT);
+        quickOpenButton.setPreferredSize(size);
+        quickOpenButton.setMinimumSize(size);
+        quickOpenButton.revalidate();
     }
 
     /** Read the surface at paint time so every theme, including gallery themes, follows. */
@@ -405,7 +433,7 @@ public class MainFrame extends JFrame {
             breadcrumbGroupLabel.setForeground(Tokens.mutedForeground());
         }
         if (currentToolLabel != null) {
-            currentToolLabel.setFont(Tokens.fontTitle().deriveFont(20f));
+            currentToolLabel.setFont(Tokens.fontTitle().deriveFont(18f));
             currentToolLabel.setForeground(Tokens.foreground());
         }
         if (topThemeLabel != null) {
@@ -413,6 +441,10 @@ public class MainFrame extends JFrame {
         }
         if (topLangLabel != null) {
             topLangLabel.setForeground(Tokens.mutedForeground());
+        }
+        if (quickOpenButton != null) {
+            quickOpenButton.setForeground(Tokens.mutedForeground());
+            quickOpenButton.setIcon(WorkbenchIcons.search());
         }
         if (statusSegments != null) {
             for (JLabel label : statusSegments) {
@@ -444,10 +476,16 @@ public class MainFrame extends JFrame {
         }
         currentToolId = toolId;
         ConfigManager.set("nav.selectedTool", toolId);
+        QuickOpenService.getInstance().recordUsage(toolId);
         updateCurrentToolLabel();
         if (sidebar != null) {
             sidebar.setSelectedTool(toolId);
         }
+    }
+
+    public void showQuickOpen() {
+        QuickOpenDialog dialog = new QuickOpenDialog(this, navigationModel, this::selectTool);
+        dialog.setVisible(true);
     }
 
     private void updateCurrentToolLabel() {
@@ -482,14 +520,17 @@ public class MainFrame extends JFrame {
         JRootPane root = getRootPane();
         root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(
                 KeyStroke.getKeyStroke(KeyEvent.VK_K, InputEvent.CTRL_DOWN_MASK),
-                "nav.focusSearch");
-        root.getActionMap().put("nav.focusSearch", new AbstractAction() {
+                "nav.quickOpen");
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(
+                KeyStroke.getKeyStroke(KeyEvent.VK_P, InputEvent.CTRL_DOWN_MASK),
+                "nav.quickOpen");
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(
+                KeyStroke.getKeyStroke(KeyEvent.VK_P, InputEvent.CTRL_DOWN_MASK | InputEvent.SHIFT_DOWN_MASK),
+                "nav.quickOpen");
+        root.getActionMap().put("nav.quickOpen", new AbstractAction() {
             @Override
             public void actionPerformed(java.awt.event.ActionEvent event) {
-                if (sidebarCollapsed) {
-                    setSidebarCollapsed(false);
-                }
-                SwingUtilities.invokeLater(sidebar::focusSearch);
+                showQuickOpen();
             }
         });
     }
@@ -511,6 +552,15 @@ public class MainFrame extends JFrame {
         topLangLabel.getLabelFor().getAccessibleContext().setAccessibleName(topLangLabel.getText());
         expandSidebarButton.setToolTipText(I18n.get("nav.expand"));
         expandSidebarButton.getAccessibleContext().setAccessibleName(I18n.get("nav.expand"));
+        if (quickOpenButton != null) {
+            quickOpenButton.setToolTipText(I18n.get("quickopen.title") + " (Ctrl+P / Ctrl+K)");
+            quickOpenButton.getAccessibleContext().setAccessibleName(I18n.get("quickopen.title"));
+            updateQuickOpenButton(quickOpenButton.getParent() == null
+                    ? getWidth() : quickOpenButton.getParent().getParent().getWidth());
+        }
+        if (topLangLabel.getLabelFor() instanceof JComponent field) {
+            field.setToolTipText(I18n.get("top.lang"));
+        }
         sidebar.refreshLabels();
         sidebar.setSelectedTool(currentToolId);
         updateCurrentToolLabel();

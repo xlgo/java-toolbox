@@ -426,7 +426,7 @@ public class Card extends JPanel {
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setStroke(new BasicStroke(1f));
-            g2.setColor(Tokens.border());
+            g2.setColor(Tokens.borderSubtle());
             g2.draw(shape());
         } finally {
             g2.dispose();

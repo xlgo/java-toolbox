@@ -81,6 +81,33 @@ class DeveloperToolsTest {
         }
     }
 
+    @Test
+    void sharedTextWorkbenchAdaptsToNarrowWidthsAndDisablesEmptyOutputActions() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            TextWorkbench workbench = new TextWorkbench(new JPanel(), () -> () -> "done", "sample");
+            JButton copy = findButton(workbench, I18n.get("devtools.copy"));
+            JButton save = findButton(workbench, I18n.get("devtools.save"));
+            JSplitPane editors = find(workbench, JSplitPane.class);
+            assertNotNull(copy);
+            assertNotNull(save);
+            assertNotNull(editors);
+            assertFalse(copy.isEnabled());
+            assertFalse(save.isEnabled());
+
+            workbench.output.setText("result");
+            assertTrue(copy.isEnabled());
+            assertTrue(save.isEnabled());
+
+            workbench.setSize(680, 600);
+            workbench.doLayout();
+            assertEquals(JSplitPane.VERTICAL_SPLIT, editors.getOrientation());
+            workbench.setSize(1000, 600);
+            workbench.doLayout();
+            assertEquals(JSplitPane.HORIZONTAL_SPLIT, editors.getOrientation());
+            workbench.closeResources();
+        });
+    }
+
     private static <T> T find(Component component, Class<T> type) {
         if (type.isInstance(component)) return type.cast(component);
         if (component instanceof Container container)

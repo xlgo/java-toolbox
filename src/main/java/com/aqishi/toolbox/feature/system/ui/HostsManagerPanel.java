@@ -1,35 +1,61 @@
 package com.aqishi.toolbox.feature.system.ui;
 
-import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.system.domain.HostsFile;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.*;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
-import javax.swing.border.EmptyBorder;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.table.DefaultTableModel;
+import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.io.File;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.*;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
- * Hosts 域名本地环境切换管理工具
+ * Hosts 域名本地环境切换管理工具。
+ *
+ * <p>采用后台异步读写，支持规则表格与源码文本双视图联动、同域名多启用 IP 冲突检测、
+ * 搜索态可见行精准启禁以及 {@code .javatoolbox.bak} 备份一键恢复。</p>
  */
-public class HostsManagerPanel extends ToolPanel {
+public class HostsManagerPanel extends ToolPanel implements ManagedResourceOwner {
+
+    private static final int ID_COLUMN = 4;
 
     private DefaultTableModel tableModel;
     private JTable hostsTable;
+    private TableRowSorter<DefaultTableModel> rowSorter;
     private JTextField searchField;
-    private JLabel statusLabel;
+    private JTextArea rawArea;
+    private JTabbedPane viewTabs;
+    private Badges.BadgeLabel conflictBadge;
+    private StatusStrip statusStrip;
+
     private File hostsFile;
-    /** 上次成功读取的文件；读取失败时为 null，此时禁止保存，以免用空表格覆盖系统 hosts。 */
     private HostsFile loadedDocument;
-    private java.nio.charset.Charset loadedCharset = java.nio.charset.StandardCharsets.UTF_8;
-    private javax.swing.table.TableRowSorter<DefaultTableModel> rowSorter;
-    /** 隐藏列：规则在原文件中的行号；新加的行为 null。 */
-    private static final int ID_COLUMN = 4;
+    private Charset loadedCharset = StandardCharsets.UTF_8;
+    private boolean syncingRaw = false;
+
+    private volatile SwingWorker<?, ?> ioWorker;
+    private volatile SwingWorker<?, ?> dnsWorker;
+    private volatile Process dnsProcess;
 
     public HostsManagerPanel() {
         super(ToolCatalog.HOSTS_MANAGER);
@@ -38,52 +64,37 @@ public class HostsManagerPanel extends ToolPanel {
     @Override
     protected JComponent build() {
         detectSystemHostsFile();
+        statusStrip = new StatusStrip();
 
-        JPanel mainPanel = new JPanel(new BorderLayout(0, 12));
-        mainPanel.setBorder(new EmptyBorder(16, 16, 16, 16));
-
-        // --- 顶栏：系统文件路径、搜索与操作 ---
-        Card topCard = Card.plain();
-        topCard.setLayout(new BorderLayout(12, 12));
-        topCard.setBorder(new EmptyBorder(12, 16, 12, 16));
-
-        JPanel pathInfoPanel = new JPanel(new BorderLayout(8, 0));
-        pathInfoPanel.add(new JLabel("系统 Hosts 文件路径: "), BorderLayout.WEST);
-
-        JTextField pathDisplay = new JTextField(hostsFile != null ? hostsFile.getAbsolutePath() : "未找到系统 hosts");
+        // --- 顶部配置与操作卡片 ---
+        JTextField pathDisplay = Fields.mono(hostsFile != null ? hostsFile.getAbsolutePath() : "-");
         pathDisplay.setEditable(false);
-        pathDisplay.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        pathInfoPanel.add(pathDisplay, BorderLayout.CENTER);
 
-        JPanel searchBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        searchBar.add(new JLabel("检索过滤:"));
-        searchField = new JTextField(15);
-        searchField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        searchField.addActionListener(e -> filterTable());
-        searchField.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
-            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { filterTable(); }
-            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { filterTable(); }
-            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { filterTable(); }
+        searchField = Fields.text("", I18n.get("network.kit.filterPlaceholder"));
+        searchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { filterTable(); }
+            @Override public void removeUpdate(DocumentEvent e) { filterTable(); }
+            @Override public void changedUpdate(DocumentEvent e) { filterTable(); }
         });
-        searchBar.add(searchField);
 
-        JButton reloadBtn = new JButton("重新读取系统 Hosts");
-        reloadBtn.addActionListener(e -> loadHostsFile());
-
-        JButton flushDnsBtn = new JButton("刷新 DNS 缓存 (ipconfig /flushdns)");
+        JButton reloadBtn = Buttons.secondary("重新读取系统 Hosts", WorkbenchIcons.refresh());
+        JButton restoreBakBtn = Buttons.secondary(I18n.get("system.kit.hosts.restoreBak"));
+        JButton flushDnsBtn = Buttons.secondary("刷新 DNS 缓存");
+        reloadBtn.addActionListener(e -> loadHostsFileAsync());
+        restoreBakBtn.addActionListener(e -> restoreBackupAsync());
         flushDnsBtn.addActionListener(e -> flushDnsCache(flushDnsBtn));
 
-        searchBar.add(reloadBtn);
-        searchBar.add(flushDnsBtn);
+        FormGrid topForm = new FormGrid();
+        topForm.row("系统 Hosts 文件路径: ", pathDisplay);
+        JPanel filterRow = Layouts.box(Tokens.SPACE_SM, 0);
+        filterRow.add(searchField, BorderLayout.CENTER);
+        filterRow.add(Layouts.wrapRow(reloadBtn, restoreBakBtn, flushDnsBtn), BorderLayout.EAST);
+        topForm.row("检索过滤:", filterRow);
 
-        topCard.add(pathInfoPanel, BorderLayout.CENTER);
-        topCard.add(searchBar, BorderLayout.SOUTH);
+        Card topCard = Card.collapsible("Hosts");
+        topCard.setContent(topForm);
 
-        // --- 中央：Hosts 规则表格 ---
-        Card tableCard = Card.plain();
-        tableCard.setLayout(new BorderLayout(0, 8));
-        tableCard.setBorder(new EmptyBorder(12, 12, 12, 12));
-
+        // --- 中央：规则表格 / 源码文本双视图 ---
         String[] columnNames = {"启用", "IP 地址", I18n.get("tool.hosts.column.hosts"), "注释 / 说明", "id"};
         tableModel = new DefaultTableModel(columnNames, 0) {
             @Override
@@ -92,78 +103,83 @@ public class HostsManagerPanel extends ToolPanel {
                 return columnIndex == ID_COLUMN ? Integer.class : String.class;
             }
         };
+        tableModel.addTableModelListener(e -> {
+            if (!syncingRaw) {
+                refreshConflictBadge();
+            }
+        });
 
         hostsTable = new JTable(tableModel);
-        hostsTable.setRowHeight(26);
-        hostsTable.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
+        Tables.style(hostsTable);
+        hostsTable.setFont(Tokens.fontMono());
         hostsTable.getColumnModel().getColumn(0).setMaxWidth(60);
         hostsTable.removeColumn(hostsTable.getColumnModel().getColumn(ID_COLUMN));
-        rowSorter = new javax.swing.table.TableRowSorter<>(tableModel);
+        rowSorter = new TableRowSorter<>(tableModel);
         hostsTable.setRowSorter(rowSorter);
 
-        JScrollPane scrollPane = new JScrollPane(hostsTable);
-
-        JPanel tableBtnBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
-        JButton addRowBtn = new JButton("添加规则");
+        JButton addRowBtn = Buttons.secondary("添加规则");
         addRowBtn.addActionListener(e -> tableModel.addRow(new Object[]{true, "127.0.0.1", "dev.example.com", "本地开发", null}));
-
-        JButton delRowBtn = new JButton("删除选中规则");
+        JButton delRowBtn = Buttons.danger("删除选中规则");
         delRowBtn.addActionListener(e -> {
             int row = hostsTable.getSelectedRow();
             if (row >= 0) tableModel.removeRow(hostsTable.convertRowIndexToModel(row));
         });
+        JButton enableAllBtn = Buttons.secondary("全部启用");
+        enableAllBtn.addActionListener(e -> setVisibleRowsState(true));
+        JButton disableAllBtn = Buttons.secondary("全部禁用");
+        disableAllBtn.addActionListener(e -> setVisibleRowsState(false));
+        JButton presetLocalBtn = Buttons.snug("127.0.0.1 localhost");
+        presetLocalBtn.addActionListener(e -> tableModel.addRow(new Object[]{true, "127.0.0.1", "localhost", "Loopback", null}));
+        JButton presetBlockBtn = Buttons.snug("0.0.0.0 ad.example.com");
+        presetBlockBtn.addActionListener(e -> tableModel.addRow(new Object[]{true, "0.0.0.0", "ad.example.com", "Block", null}));
 
-        JButton enableAllBtn = new JButton("全部启用");
-        enableAllBtn.addActionListener(e -> setAllRowsState(true));
+        JPanel tableView = Layouts.box(0, Tokens.SPACE_SM);
+        tableView.add(Fields.scrollBoxed(hostsTable), BorderLayout.CENTER);
+        tableView.add(Layouts.wrapRow(addRowBtn, delRowBtn, enableAllBtn, disableAllBtn, presetLocalBtn, presetBlockBtn), BorderLayout.SOUTH);
 
-        JButton disableAllBtn = new JButton("全部禁用");
-        disableAllBtn.addActionListener(e -> setAllRowsState(false));
+        rawArea = Fields.area(16, 60);
+        rawArea.setLineWrap(false);
+        JComponent rawEditor = CodeEditor.wrap(rawArea, true);
 
-        tableBtnBar.add(addRowBtn);
-        tableBtnBar.add(delRowBtn);
-        tableBtnBar.add(enableAllBtn);
-        tableBtnBar.add(disableAllBtn);
+        viewTabs = new JTabbedPane();
+        viewTabs.addTab(I18n.get("system.kit.hosts.tableView"), tableView);
+        viewTabs.addTab(I18n.get("system.kit.hosts.rawView"), rawEditor);
+        viewTabs.addChangeListener(e -> onTabChanged());
 
-        tableCard.add(scrollPane, BorderLayout.CENTER);
-        tableCard.add(tableBtnBar, BorderLayout.SOUTH);
+        conflictBadge = Badges.neutral(I18n.get("system.kit.hosts.noConflict"));
+        JButton saveBtn = Buttons.primary("保存修改至系统 Hosts");
+        saveBtn.addActionListener(e -> saveHostsFileAsync());
 
-        // --- 底栏：环境快捷 Preset 与 保存 ---
-        Card bottomCard = Card.plain();
-        bottomCard.setLayout(new BorderLayout(12, 8));
-        bottomCard.setBorder(new EmptyBorder(12, 16, 12, 16));
+        Card centerCard = Card.flush(I18n.get("tool.hosts.column.hosts"));
+        centerCard.addHeaderStatus(conflictBadge);
+        centerCard.addHeaderAction(saveBtn);
+        centerCard.setContent(viewTabs);
 
-        JPanel presetBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        presetBar.add(new JLabel("常用场景模板: "));
+        JPanel root = Layouts.page();
+        root.add(topCard, BorderLayout.NORTH);
+        root.add(centerCard, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        addPresetBtn(presetBar, "添加本地 Loopback (127.0.0.1)", "127.0.0.1", "localhost");
-        addPresetBtn(presetBar, "屏蔽广告/垃圾站点 (0.0.0.0)", "0.0.0.0", "ad.example.com");
+        loadHostsFileAsync();
+        return root;
+    }
 
-        JPanel saveBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 0));
-        statusLabel = new JLabel("就绪");
-        statusLabel.setForeground(Color.GRAY);
-
-        JButton saveBtn = new JButton("保存修改至系统 Hosts");
-        saveBtn.setFont(saveBtn.getFont().deriveFont(Font.BOLD));
-        saveBtn.addActionListener(e -> saveHostsFile());
-
-        saveBar.add(statusLabel);
-        saveBar.add(saveBtn);
-
-        bottomCard.add(presetBar, BorderLayout.WEST);
-        bottomCard.add(saveBar, BorderLayout.EAST);
-
-        mainPanel.add(topCard, BorderLayout.NORTH);
-        mainPanel.add(tableCard, BorderLayout.CENTER);
-        mainPanel.add(bottomCard, BorderLayout.SOUTH);
-
-        // 初始读取 Hosts 文件
-        loadHostsFile();
-
-        return mainPanel;
+    private void onTabChanged() {
+        if (viewTabs.getSelectedIndex() == 1) {
+            if (loadedDocument != null) {
+                rawArea.setText(renderTableContent());
+                rawArea.setCaretPosition(0);
+            }
+        } else {
+            String raw = rawArea.getText();
+            if (loadedDocument != null && raw != null && !raw.isEmpty()) {
+                applyParsedDocument(HostsFile.parse(raw), raw.length() + " chars");
+            }
+        }
     }
 
     private void detectSystemHostsFile() {
-        String os = System.getProperty("os.name").toLowerCase();
+        String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
         if (os.contains("win")) {
             hostsFile = new File("C:\\Windows\\System32\\drivers\\etc\\hosts");
         } else {
@@ -171,60 +187,98 @@ public class HostsManagerPanel extends ToolPanel {
         }
     }
 
-    private void loadHostsFile() {
-        loadedDocument = null;
-        tableModel.setRowCount(0);
+    private void loadHostsFileAsync() {
         if (hostsFile == null || !hostsFile.exists()) {
-            statusLabel.setText("未找到系统 hosts 文件");
+            statusStrip.warn("未找到系统 hosts 文件");
             return;
         }
+        statusStrip.info(I18n.get("devtools.working"));
+        Path path = hostsFile.toPath();
+        SwingWorker<LoadResult, Void> worker = new SwingWorker<>() {
+            @Override
+            protected LoadResult doInBackground() throws Exception {
+                byte[] raw = Files.readAllBytes(path);
+                Charset cs = detectCharset(raw);
+                String text = new String(raw, cs);
+                return new LoadResult(HostsFile.parse(text), cs, text);
+            }
+
+            @Override
+            protected void done() {
+                if (isCancelled()) return;
+                try {
+                    LoadResult res = get();
+                    loadedCharset = res.charset;
+                    loadedDocument = res.doc;
+                    rawArea.setText(res.text);
+                    rawArea.setCaretPosition(0);
+                    applyParsedDocument(res.doc, null);
+                    statusStrip.success("成功载入 " + tableModel.getRowCount() + " 条解析规则");
+                } catch (Exception e) {
+                    statusStrip.error("读取失败: " + Errors.describeRoot(e));
+                }
+            }
+        };
+        ioWorker = worker;
+        worker.execute();
+    }
+
+    private void restoreBackupAsync() {
+        if (hostsFile == null) return;
+        Path backup = hostsFile.toPath().resolveSibling(hostsFile.getName() + ".javatoolbox.bak");
+        if (!Files.exists(backup)) {
+            statusStrip.warn(I18n.get("system.kit.hosts.noBackup"));
+            return;
+        }
+        SwingWorker<LoadResult, Void> worker = new SwingWorker<>() {
+            @Override
+            protected LoadResult doInBackground() throws Exception {
+                byte[] raw = Files.readAllBytes(backup);
+                Charset cs = detectCharset(raw);
+                String text = new String(raw, cs);
+                return new LoadResult(HostsFile.parse(text), cs, text);
+            }
+
+            @Override
+            protected void done() {
+                if (isCancelled()) return;
+                try {
+                    LoadResult res = get();
+                    loadedCharset = res.charset;
+                    loadedDocument = res.doc;
+                    rawArea.setText(res.text);
+                    applyParsedDocument(res.doc, null);
+                    statusStrip.info(I18n.get("system.kit.hosts.restored"));
+                } catch (Exception e) {
+                    statusStrip.error(Errors.describeRoot(e));
+                }
+            }
+        };
+        ioWorker = worker;
+        worker.execute();
+    }
+
+    private void applyParsedDocument(HostsFile doc, String ignored) {
+        syncingRaw = true;
         try {
-            byte[] raw = java.nio.file.Files.readAllBytes(hostsFile.toPath());
-            loadedCharset = detectCharset(raw);
-            loadedDocument = HostsFile.parse(new String(raw, loadedCharset));
-            for (HostsFile.Entry entry : loadedDocument.entries()) {
+            hostsTable.setRowSorter(null);
+            tableModel.setRowCount(0);
+            for (HostsFile.Entry entry : doc.entries()) {
                 tableModel.addRow(new Object[]{entry.enabled(), entry.ip(), entry.hostsText(), entry.comment(), entry.id()});
             }
-            statusLabel.setText("成功载入 " + tableModel.getRowCount() + " 条解析规则");
-        } catch (Exception e) {
-            statusLabel.setText("读取失败: " + Errors.describeRoot(e));
+            hostsTable.setRowSorter(rowSorter);
+            filterTable();
+        } finally {
+            syncingRaw = false;
         }
+        refreshConflictBadge();
     }
 
-    /**
-     * hosts 文件没有编码声明：能按 UTF-8 严格解码就用 UTF-8，否则按系统原生编码（中文 Windows 上是 GBK）。
-     * 保存时沿用读取时的编码，避免把原有注释写成乱码。
-     */
-    private static java.nio.charset.Charset detectCharset(byte[] raw) {
-        try {
-            java.nio.charset.StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(java.nio.ByteBuffer.wrap(raw));
-            return java.nio.charset.StandardCharsets.UTF_8;
-        } catch (java.nio.charset.CharacterCodingException notUtf8) {
-            String nativeName = System.getProperty("native.encoding");
-            try {
-                return nativeName == null ? java.nio.charset.Charset.defaultCharset()
-                        : java.nio.charset.Charset.forName(nativeName);
-            } catch (RuntimeException unsupported) {
-                return java.nio.charset.Charset.defaultCharset();
-            }
-        }
-    }
-
-    private void saveHostsFile() {
-        if (hostsFile == null) return;
-        if (loadedDocument == null) {
-            UIUtils.error(getView(), I18n.get("tool.hosts.notLoaded"));
-            return;
-        }
-        // 正在编辑的单元格要先提交，否则最后一处修改会丢。
+    private String renderTableContent() {
         if (hostsTable.isEditing() && hostsTable.getCellEditor() != null) {
             hostsTable.getCellEditor().stopCellEditing();
         }
-
-        java.util.List<HostsFile.Entry> edited = new java.util.ArrayList<>();
+        List<HostsFile.Entry> edited = new ArrayList<>();
         for (int i = 0; i < tableModel.getRowCount(); i++) {
             edited.add(HostsFile.entry(
                     (Integer) tableModel.getValueAt(i, ID_COLUMN),
@@ -233,60 +287,111 @@ public class HostsManagerPanel extends ToolPanel {
                     String.valueOf(tableModel.getValueAt(i, 2)),
                     String.valueOf(tableModel.getValueAt(i, 3))));
         }
-        String content = loadedDocument.render(edited);
+        return loadedDocument.render(edited);
+    }
 
-        java.nio.file.Path target = hostsFile.toPath();
-        java.nio.file.Path backup = target.resolveSibling(target.getFileName() + ".javatoolbox.bak");
-        try {
-            // 先备份再原地写：保留系统 hosts 文件本身的权限与属性；写入中途失败也能从备份恢复。
-            java.nio.file.Files.copy(target, backup, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            java.nio.file.Files.write(target, content.getBytes(loadedCharset));
-            loadedDocument = HostsFile.parse(content);
-            loadHostsFile();
-            statusLabel.setText(I18n.get("tool.hosts.saved.status", String.valueOf(backup.getFileName())));
-            UIUtils.info(getView(), I18n.get("tool.hosts.saved", String.valueOf(backup)));
-        } catch (Exception e) {
-            statusLabel.setText("保存失败 (无写入权限)");
-            UIUtils.copyToClipboard(content);
-            UIUtils.warn(getView(), I18n.get("tool.hosts.writeFailed", Errors.describeRoot(e), hostsFile.getAbsolutePath()), "权限受限提示");
+    private void saveHostsFileAsync() {
+        if (hostsFile == null) return;
+        if (loadedDocument == null) {
+            statusStrip.error(I18n.get("tool.hosts.notLoaded"));
+            return;
+        }
+        final String content = viewTabs.getSelectedIndex() == 1 ? rawArea.getText() : renderTableContent();
+        final Path target = hostsFile.toPath();
+        final Path backup = target.resolveSibling(target.getFileName() + ".javatoolbox.bak");
+        final Charset cs = loadedCharset;
+
+        statusStrip.info(I18n.get("devtools.working"));
+        SwingWorker<HostsFile, Void> worker = new SwingWorker<>() {
+            @Override
+            protected HostsFile doInBackground() throws Exception {
+                Files.copy(target, backup, StandardCopyOption.REPLACE_EXISTING);
+                Files.write(target, content.getBytes(cs));
+                return HostsFile.parse(content);
+            }
+
+            @Override
+            protected void done() {
+                if (isCancelled()) return;
+                try {
+                    loadedDocument = get();
+                    rawArea.setText(content);
+                    applyParsedDocument(loadedDocument, null);
+                    statusStrip.success(I18n.get("tool.hosts.saved.status", String.valueOf(backup.getFileName())));
+                } catch (Exception e) {
+                    statusStrip.error("保存失败 (无写入权限)");
+                    UIUtils.copyToClipboard(content);
+                    UIUtils.warn(getView(), I18n.get("tool.hosts.writeFailed", Errors.describeRoot(e), hostsFile.getAbsolutePath()), "权限受限提示");
+                }
+            }
+        };
+        ioWorker = worker;
+        worker.execute();
+    }
+
+    private void refreshConflictBadge() {
+        Map<String, Set<String>> domainIps = new HashMap<>();
+        for (int i = 0; i < tableModel.getRowCount(); i++) {
+            if (!Boolean.TRUE.equals(tableModel.getValueAt(i, 0))) continue;
+            String ip = String.valueOf(tableModel.getValueAt(i, 1)).trim();
+            String hostsStr = String.valueOf(tableModel.getValueAt(i, 2)).trim();
+            if (ip.isEmpty() || hostsStr.isEmpty()) continue;
+            for (String domain : hostsStr.split("\\s+")) {
+                String d = domain.toLowerCase(Locale.ROOT);
+                domainIps.computeIfAbsent(d, k -> new HashSet<>()).add(ip);
+            }
+        }
+        int conflicts = 0;
+        for (Set<String> ips : domainIps.values()) {
+            if (ips.size() > 1) conflicts++;
+        }
+        if (conflicts > 0) {
+            conflictBadge.setBadge(I18n.get("system.kit.hosts.conflictCount", conflicts), Badges.Tone.WARNING);
+        } else {
+            conflictBadge.setBadge(I18n.get("system.kit.hosts.noConflict"), Badges.Tone.SUCCESS);
         }
     }
 
-    /**
-     * Refreshes the OS DNS cache off the event thread.
-     *
-     * <p>{@code waitFor()} blocks until the child process exits, and the macOS
-     * command runs under {@code sudo}: when it prompts for a password the
-     * process never exits, so calling it on the EDT would freeze the whole
-     * window with no way back. Running in a worker also lets it time out, and
-     * the command is passed as an argument array so the shell cannot
-     * reinterpret it.</p>
-     */
+    private static Charset detectCharset(byte[] raw) {
+        try {
+            StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(raw));
+            return StandardCharsets.UTF_8;
+        } catch (CharacterCodingException notUtf8) {
+            String nativeName = System.getProperty("native.encoding");
+            try {
+                return nativeName == null ? Charset.defaultCharset() : Charset.forName(nativeName);
+            } catch (RuntimeException unsupported) {
+                return Charset.defaultCharset();
+            }
+        }
+    }
+
     private void flushDnsCache(JButton flushDnsBtn) {
         String[] command = flushDnsCommand();
         if (command == null) {
-            UIUtils.error(getView(), "当前操作系统暂不支持自动刷新 DNS 缓存。");
+            statusStrip.error("当前操作系统暂不支持自动刷新 DNS 缓存。");
             return;
         }
-
         flushDnsBtn.setEnabled(false);
-        statusLabel.setText("正在刷新 DNS 缓存...");
+        statusStrip.info("正在刷新 DNS 缓存...");
 
-        new SwingWorker<Integer, Void>() {
+        SwingWorker<Integer, Void> worker = new SwingWorker<>() {
             @Override
             protected Integer doInBackground() throws Exception {
                 ProcessBuilder builder = new ProcessBuilder(command);
                 builder.redirectErrorStream(true);
                 Process process = builder.start();
-                // Drain the stream: a chatty command would otherwise fill the
-                // pipe buffer and stall before it can exit.
+                dnsProcess = process;
                 try (java.io.InputStream output = process.getInputStream()) {
                     byte[] buffer = new byte[4096];
-                    while (output.read(buffer) != -1) {
-                        // Discarded; the exit code is the only signal shown.
+                    while (output.read(buffer) != -1 && !isCancelled()) {
+                        // 清空管道缓冲避免子进程阻塞
                     }
                 }
-                if (!process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)) {
+                if (!process.waitFor(15, TimeUnit.SECONDS)) {
                     process.destroyForcibly();
                     return null;
                 }
@@ -296,39 +401,31 @@ public class HostsManagerPanel extends ToolPanel {
             @Override
             protected void done() {
                 flushDnsBtn.setEnabled(true);
+                dnsProcess = null;
+                if (isCancelled()) return;
                 try {
                     Integer exit = get();
                     if (exit == null) {
-                        statusLabel.setText("刷新 DNS 超时");
-                        UIUtils.error(getView(), "刷新 DNS 超时（15 秒）。\n"
-                                + "若该命令需要管理员密码，请在终端中手动执行。");
+                        statusStrip.warn("刷新 DNS 超时");
                     } else if (exit == 0) {
-                        statusLabel.setText("DNS 缓存已刷新");
-                        UIUtils.info(getView(), "DNS 缓存已成功刷新！");
+                        statusStrip.success("DNS 缓存已刷新");
                     } else {
-                        statusLabel.setText("DNS 刷新命令已执行");
-                        UIUtils.info(getView(), "DNS 刷新命令已执行 (退出代码: " + exit + ")");
+                        statusStrip.info("DNS 刷新命令已执行 (退出代码: " + exit + ")");
                     }
                 } catch (Exception ex) {
-                    statusLabel.setText("刷新 DNS 失败");
-                    UIUtils.error(getView(), "刷新 DNS 失败: " + Errors.describeRoot(ex));
+                    statusStrip.error("刷新 DNS 失败: " + Errors.describeRoot(ex));
                 }
             }
-        }.execute();
+        };
+        dnsWorker = worker;
+        worker.execute();
     }
 
-    /** Returns the platform flush command as discrete arguments, or null if unknown. */
     private static String[] flushDnsCommand() {
-        String os = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT);
-        if (os.contains("win")) {
-            return new String[]{"ipconfig", "/flushdns"};
-        }
-        if (os.contains("mac")) {
-            return new String[]{"sudo", "killall", "-HUP", "mDNSResponder"};
-        }
-        if (os.contains("nix") || os.contains("nux")) {
-            return new String[]{"systemd-resolve", "--flush-caches"};
-        }
+        String os = System.getProperty("os.name").toLowerCase(Locale.ROOT);
+        if (os.contains("win")) return new String[]{"ipconfig", "/flushdns"};
+        if (os.contains("mac")) return new String[]{"sudo", "killall", "-HUP", "mDNSResponder"};
+        if (os.contains("nix") || os.contains("nux")) return new String[]{"systemd-resolve", "--flush-caches"};
         return null;
     }
 
@@ -338,15 +435,23 @@ public class HostsManagerPanel extends ToolPanel {
                 : RowFilter.regexFilter("(?i)" + java.util.regex.Pattern.quote(query), 1, 2, 3));
     }
 
-    private void setAllRowsState(boolean enabled) {
-        for (int i = 0; i < tableModel.getRowCount(); i++) {
-            tableModel.setValueAt(enabled, i, 0);
+    /** 仅对当前搜索过滤后可见的行批量启用或禁用，避免过滤状态下误改隐藏规则（如 localhost）。 */
+    private void setVisibleRowsState(boolean enabled) {
+        int visibleCount = hostsTable.getRowCount();
+        for (int v = 0; v < visibleCount; v++) {
+            int modelRow = hostsTable.convertRowIndexToModel(v);
+            tableModel.setValueAt(enabled, modelRow, 0);
         }
+        refreshConflictBadge();
     }
 
-    private void addPresetBtn(JPanel panel, String label, String ip, String host) {
-        JButton btn = new JButton(label);
-        btn.addActionListener(e -> tableModel.addRow(new Object[]{true, ip, host, "预设解析", null}));
-        panel.add(btn);
+    @Override
+    public void closeResources() {
+        if (ioWorker != null) ioWorker.cancel(true);
+        if (dnsWorker != null) dnsWorker.cancel(true);
+        Process p = dnsProcess;
+        if (p != null && p.isAlive()) p.destroyForcibly();
     }
+
+    private record LoadResult(HostsFile doc, Charset charset, String text) {}
 }

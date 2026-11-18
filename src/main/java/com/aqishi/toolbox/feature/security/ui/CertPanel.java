@@ -14,13 +14,18 @@ import com.aqishi.toolbox.feature.security.infra.acme.ChallengeProvisioners;
 import com.aqishi.toolbox.feature.security.infra.acme.CloudflareDnsProvider;
 import com.aqishi.toolbox.feature.security.infra.acme.DnsTxtLookup;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
@@ -47,6 +52,9 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
 
     // ==================== 通用组件 ====================
     private static final String[] KEY_ALG_ITEMS = CertUtils.KEY_ALGORITHMS;
+
+    private JTabbedPane mainTabs;
+    private StatusStrip statusStrip;
 
     // ==================== Tab 1: 创建根证书 ====================
     private JComboBox<String> rootAlgCombo;
@@ -111,16 +119,18 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
         // 四类工作差别很大，保留标签页；标签外观交给全局主题，这里只去掉自带描边
-        JTabbedPane tabs = new JTabbedPane();
-        tabs.setBorder(null);
-        tabs.addTab("创建根证书", buildRootCaTab());
-        tabs.addTab("签发证书", buildSignTab());
-        tabs.addTab("证书解析", buildParseTab());
-        tabs.addTab("免费证书申请", buildAcmeTab());
+        mainTabs = new JTabbedPane();
+        mainTabs.setBorder(null);
+        mainTabs.addTab("创建根证书", buildRootCaTab());
+        mainTabs.addTab("签发证书", buildSignTab());
+        mainTabs.addTab("证书解析", buildParseTab());
+        mainTabs.addTab("免费证书申请", buildAcmeTab());
 
-        root.add(tabs, BorderLayout.CENTER);
+        root.add(mainTabs, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         return root;
     }
 
@@ -169,27 +179,38 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         rootConfigBody.add(Layouts.columns(Tokens.SPACE_XL, left, right), BorderLayout.CENTER);
         rootConfigBody.add(sm2Hint(rootAlgCombo), BorderLayout.SOUTH);
 
-        Card config = Card.titled("根证书配置");
+        Card config = Card.collapsible("根证书配置");
         config.setContent(rootConfigBody);
         config.addHeaderAction(clearBtn);
         config.addHeaderAction(createBtn);
 
-        // ===== 输出：证书与私钥等宽并排，下载动作放各自卡片标题右侧 =====
+        // ===== 输出：证书与私钥等宽并排，下载与复制动作放各自卡片标题右侧 =====
         rootCertOut = Fields.output(8, 30);
         rootKeyOut = Fields.output(8, 30);
 
+        JButton useAsCaBtn = Buttons.snug(I18n.get("security.cert.useAsCa"), WorkbenchIcons.swap());
+        useAsCaBtn.setToolTipText(I18n.get("security.cert.useAsCaTip"));
+        useAsCaBtn.addActionListener(e -> copyRootToSignCa());
+
+        JButton rootCertCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(rootCertCopyBtn, rootCertOut::getText, statusStrip);
         JButton rootCertDlBtn = Buttons.secondary("下载证书");
         rootCertDlBtn.addActionListener(e -> downloadPem(rootCertOut.getText(), "root-ca.crt"));
 
+        JButton rootKeyCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(rootKeyCopyBtn, rootKeyOut::getText, statusStrip);
         JButton rootKeyDlBtn = Buttons.secondary("下载私钥");
         rootKeyDlBtn.addActionListener(e -> downloadPem(rootKeyOut.getText(), "root-ca.key"));
 
         Card certCard = Card.flush("证书");
         certCard.setContent(Fields.scroll(rootCertOut));
+        certCard.addHeaderAction(useAsCaBtn);
+        certCard.addHeaderAction(rootCertCopyBtn);
         certCard.addHeaderAction(rootCertDlBtn);
 
         Card keyCard = Card.flush("私钥");
         keyCard.setContent(Fields.scroll(rootKeyOut));
+        keyCard.addHeaderAction(rootKeyCopyBtn);
         keyCard.addHeaderAction(rootKeyDlBtn);
 
         p.add(config, BorderLayout.NORTH);
@@ -250,13 +271,15 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
 
         JButton signBtn = Buttons.primary("签发证书");
 
-        Card config = Card.titled("新证书配置");
+        Card config = Card.collapsible("新证书配置");
         config.setContent(configBody);
         config.addHeaderAction(signBtn);
 
         // ===== CA 凭证（输入）与签发结果（输出）：四块 PEM 排成 2×2，等宽等高 =====
         signCaCertArea = Fields.area(6, 30);
         signCaKeyArea = Fields.area(6, 30);
+        DropZones.installSingleFileDrop(signCaCertArea, path -> loadPemFile(path, signCaCertArea));
+        DropZones.installSingleFileDrop(signCaKeyArea, path -> loadPemFile(path, signCaKeyArea));
 
         Card caCertCard = Card.flush("CA 证书");
         caCertCard.setContent(Fields.scroll(signCaCertArea));
@@ -267,32 +290,44 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         signCertOut = Fields.output(6, 30);
         signKeyOut = Fields.output(6, 30);
 
+        JButton signCertCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(signCertCopyBtn, signCertOut::getText, statusStrip);
         JButton signCertDlBtn = Buttons.secondary("下载证书");
         signCertDlBtn.addActionListener(e -> downloadPem(signCertOut.getText(), "server.crt"));
 
+        JButton signKeyCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(signKeyCopyBtn, signKeyOut::getText, statusStrip);
         JButton signKeyDlBtn = Buttons.secondary("下载私钥");
         signKeyDlBtn.addActionListener(e -> downloadPem(signKeyOut.getText(), "server.key"));
 
         outCertCard = Card.flush(I18n.get("tool.cert.out.cert"));
         outCertCard.setContent(Fields.scroll(signCertOut));
+        outCertCard.addHeaderAction(signCertCopyBtn);
         outCertCard.addHeaderAction(signCertDlBtn);
 
         outKeyCard = Card.flush(I18n.get("tool.cert.out.key"));
         outKeyCard.setContent(Fields.scroll(signKeyOut));
+        outKeyCard.addHeaderAction(signKeyCopyBtn);
         outKeyCard.addHeaderAction(signKeyDlBtn);
 
         encCertOut = Fields.output(6, 30);
         encKeyOut = Fields.output(6, 30);
+        JButton encCertCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(encCertCopyBtn, encCertOut::getText, statusStrip);
         JButton encCertDlBtn = Buttons.secondary(I18n.get("tool.cert.btn.downloadCert"));
         encCertDlBtn.addActionListener(e -> downloadPem(encCertOut.getText(), "server_enc.crt"));
+        JButton encKeyCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(encKeyCopyBtn, encKeyOut::getText, statusStrip);
         JButton encKeyDlBtn = Buttons.secondary(I18n.get("tool.cert.btn.downloadKey"));
         encKeyDlBtn.addActionListener(e -> downloadPem(encKeyOut.getText(), "server_enc.key"));
 
         Card encCertCard = Card.flush(I18n.get("tool.cert.out.encCert"));
         encCertCard.setContent(Fields.scroll(encCertOut));
+        encCertCard.addHeaderAction(encCertCopyBtn);
         encCertCard.addHeaderAction(encCertDlBtn);
         Card encKeyCard = Card.flush(I18n.get("tool.cert.out.encKey"));
         encKeyCard.setContent(Fields.scroll(encKeyOut));
+        encKeyCard.addHeaderAction(encKeyCopyBtn);
         encKeyCard.addHeaderAction(encKeyDlBtn);
 
         caRow = Layouts.columns(Tokens.SPACE_LG, caCertCard, caKeyCard);
@@ -326,27 +361,32 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         JPanel p = tabBody();
 
         parseInputArea = Fields.area(10, 50);
+        CodeEditor parseInputEditor = CodeEditor.wrap(parseInputArea, true)
+                .enableFileDrop(2_000_000, statusStrip::error);
 
         JButton parseBtn = Buttons.primary("解析证书");
         JButton loadExampleBtn = Buttons.secondary("载入示例");
         JButton clearBtn2 = Buttons.ghost("清空");
 
         Card inputCard = Card.flush("粘贴证书内容");
-        inputCard.setContent(Fields.scroll(parseInputArea));
+        inputCard.setContent(parseInputEditor);
         inputCard.addHeaderAction(clearBtn2);
         inputCard.addHeaderAction(loadExampleBtn);
         inputCard.addHeaderAction(parseBtn);
 
         parseOutputArea = Fields.output(12, 50);
+        parseOutputArea.setText(I18n.get("security.cert.parseHint"));
 
+        JButton parseCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(parseCopyBtn, parseOutputArea::getText, statusStrip);
         JButton parseDlBtn = Buttons.secondary("下载报告");
         parseDlBtn.addActionListener(e -> downloadText(parseOutputArea.getText(), "cert-report.txt"));
 
         Card outputCard = Card.flush("解析结果");
         outputCard.setContent(Fields.scroll(parseOutputArea));
+        outputCard.addHeaderAction(parseCopyBtn);
         outputCard.addHeaderAction(parseDlBtn);
 
-        // 输入区高度自适应放上面，解析报告吃掉剩余空间
         p.add(inputCard, BorderLayout.NORTH);
         p.add(outputCard, BorderLayout.CENTER);
 
@@ -356,8 +396,6 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
             parseInputArea.setText("");
             parseOutputArea.setText("");
         });
-
-        loadExampleCert();
 
         return p;
     }
@@ -385,8 +423,17 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         };
         acmeChallengeCombo = Fields.combo(challengeOptions, 200);
 
-        acmeCfTokenField = Fields.text("");
-        acmeCfTokenField.setToolTipText("请提供具有 Zone.DNS 权限的 Cloudflare API Token");
+        JPasswordField tokenInput = new JPasswordField();
+        tokenInput.setFont(Tokens.fontMono());
+        tokenInput.setToolTipText("请提供具有 Zone.DNS 权限的 Cloudflare API Token");
+        acmeCfTokenField = tokenInput;
+        char defaultEcho = tokenInput.getEchoChar();
+        JToggleButton showTokenBtn = new JToggleButton(WorkbenchIcons.eye(false));
+        showTokenBtn.setToolTipText(I18n.get("security.cert.tokenShowHide"));
+        showTokenBtn.addActionListener(e -> tokenInput.setEchoChar(showTokenBtn.isSelected() ? (char) 0 : defaultEcho));
+        JPanel tokenRow = Layouts.box(Tokens.SPACE_XS, 0);
+        tokenRow.add(acmeCfTokenField, BorderLayout.CENTER);
+        tokenRow.add(showTokenBtn, BorderLayout.EAST);
 
         acmeHttpPortField = Fields.text("80");
         acmeHttpPortField.setEnabled(false);
@@ -406,7 +453,7 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         FormGrid domainCol = new FormGrid();
         domainCol.row("自定义 Directory：", acmeCustomCaUrlField);
         domainCol.row("申请域名：", acmeDomainsField);
-        domainCol.row("Cloudflare Token：", acmeCfTokenField);
+        domainCol.row("Cloudflare Token：", tokenRow);
         domainCol.glue();
 
         // 两个 HTTP-01 参数同属一项，横跨整行放得下，不必挤进半列
@@ -436,7 +483,7 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         step2Card.addHeaderAction(acmeCancelBtn);
         step2Card.addHeaderAction(step2Btn);
 
-        Card step1Card = Card.titled("第 1 步：自动化申请配置",
+        Card step1Card = Card.collapsible("第 1 步：自动化申请配置",
                 "填好 CA、域名与验证方式后提交，随后按日志里的指引完成域名验证部署");
         step1Card.setContent(configBody);
         step1Card.addHeaderAction(step1Btn);
@@ -451,12 +498,16 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         acmeCertOut = Fields.output(3, 30);
         acmeKeyOut = Fields.output(3, 30);
 
+        JButton acmeCertCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(acmeCertCopyBtn, acmeCertOut::getText, statusStrip);
         JButton acmeCertDlBtn = Buttons.secondary("下载证书");
         acmeCertDlBtn.addActionListener(e -> {
             String prefix = buildDefaultCertFileNamePrefix();
             downloadPem(acmeCertOut.getText(), prefix + ".pem");
         });
 
+        JButton acmeKeyCopyBtn = Buttons.snug(I18n.get("security.cert.copyPem"), WorkbenchIcons.copy());
+        Buttons.bindCopy(acmeKeyCopyBtn, acmeKeyOut::getText, statusStrip);
         JButton acmeKeyDlBtn = Buttons.secondary("下载私钥");
         acmeKeyDlBtn.addActionListener(e -> {
             String prefix = buildDefaultCertFileNamePrefix();
@@ -472,10 +523,12 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         Card acmeCertCard = Card.flush("证书");
         acmeCertCard.setContent(Fields.scroll(acmeCertOut));
         acmeCertCard.addHeaderAction(acmeZipDlBtn);
+        acmeCertCard.addHeaderAction(acmeCertCopyBtn);
         acmeCertCard.addHeaderAction(acmeCertDlBtn);
 
         Card acmeKeyCard = Card.flush("私钥");
         acmeKeyCard.setContent(Fields.scroll(acmeKeyOut));
+        acmeKeyCard.addHeaderAction(acmeKeyCopyBtn);
         acmeKeyCard.addHeaderAction(acmeKeyDlBtn);
 
         JPanel acmeResults = Layouts.columns(Tokens.SPACE_LG, acmeCertCard, acmeKeyCard);
@@ -1061,16 +1114,44 @@ public class CertPanel extends ToolPanel implements ManagedResourceOwner {
         }
     }
 
-    private void loadExampleCert() {
+    private void copyRootToSignCa() {
+        String cert = rootCertOut.getText().trim();
+        String key = rootKeyOut.getText().trim();
+        if (cert.isEmpty() || key.isEmpty()) {
+            statusStrip.warn(I18n.get("security.cert.useAsCaTip"));
+            return;
+        }
+        signCaCertArea.setText(cert);
+        signCaKeyArea.setText(key);
+        mainTabs.setSelectedIndex(1);
+        statusStrip.success(I18n.get("security.cert.loadedCa"));
+    }
+
+    private void loadPemFile(java.nio.file.Path path, JTextArea target) {
         try {
+            String content = Files.readString(path, StandardCharsets.UTF_8);
+            target.setText(content.trim());
+            statusStrip.success(path.getFileName().toString());
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
+        }
+    }
+
+    private void loadExampleCert() {
+        statusStrip.info(I18n.get("security.cert.sampleGenerating"));
+        runCertWorker(() -> {
             CertUtils.CertResult result = CertUtils.createRootCA(0, "Example CA",
                     "Example Inc", "Security", "", "", "CN", 10);
             String pem = result.getCertificatePem();
-            parseInputArea.setText(pem);
-            doParse();
-        } catch (Exception ignored) {
+            return () -> {
+                parseInputArea.setText(pem);
+                doParse();
+                statusStrip.success(I18n.get("security.cert.loadSampleAsync"));
+            };
+        }, null, ex -> {
             parseInputArea.setText("// 无法自动生成示例");
-        }
+            statusStrip.error(Errors.describeRoot(ex));
+        });
     }
 
     private String buildDefaultCertFileNamePrefix() {

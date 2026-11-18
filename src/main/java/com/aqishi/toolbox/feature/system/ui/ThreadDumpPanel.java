@@ -9,8 +9,11 @@ import com.aqishi.toolbox.feature.system.domain.ThreadInfo;
 import com.aqishi.toolbox.feature.system.domain.ThreadState;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.Tokens;
@@ -27,10 +30,14 @@ import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -57,6 +64,22 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
     private static final int REPORT_LIMIT = 20;
     /** 报告里同栈分组展示的栈帧数。 */
     private static final int REPORT_GROUP_FRAMES = 8;
+
+    private static final String SAMPLE_DUMP =
+            "2026-11-18 10:15:00\n"
+                    + "Full thread dump OpenJDK 64-Bit Server VM (17+35):\n\n"
+                    + "\"http-nio-8080-exec-1\" #31 daemon prio=5 os_prio=0 tid=0x000001 nid=0x1e runnable [0x00007f]\n"
+                    + "   java.lang.Thread.State: RUNNABLE\n"
+                    + "\tat com.example.order.OrderController.create(OrderController.java:48)\n"
+                    + "\t- locked <0x0000000712ab1000> (a java.lang.Object)\n\n"
+                    + "\"http-nio-8080-exec-2\" #32 daemon prio=5 os_prio=0 tid=0x000002 nid=0x1f waiting for monitor entry [0x00007f]\n"
+                    + "   java.lang.Thread.State: BLOCKED (on object monitor)\n"
+                    + "\tat com.example.order.OrderController.create(OrderController.java:42)\n"
+                    + "\t- waiting to lock <0x0000000712ab1000> (a java.lang.Object)\n\n"
+                    + "\"worker-pool-1\" #40 daemon prio=5 os_prio=0 tid=0x000003 nid=0x28 waiting on condition [0x00007f]\n"
+                    + "   java.lang.Thread.State: WAITING (parking)\n"
+                    + "\tat jdk.internal.misc.Unsafe.park(Native Method)\n"
+                    + "\tat java.util.concurrent.locks.LockSupport.park(LockSupport.java:341)\n";
 
     private static final ThreadState[] STATE_ORDER = {
             ThreadState.RUNNABLE, ThreadState.BLOCKED, ThreadState.WAITING, ThreadState.TIMED_WAITING,
@@ -170,14 +193,19 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
             }
         });
 
-        Card card = Card.titled(I18n.get("tool.threaddump.card.input"),
+        Card card = Card.collapsible(I18n.get("tool.threaddump.card.input"),
                 I18n.get("tool.threaddump.card.input.subtitle"));
-        card.setContent(Fields.scrollBoxed(inputArea));
+        card.setContent(CodeEditor.wrap(inputArea, true));
+        DropZones.installSingleFileDrop(inputArea, this::openPath);
 
-        JButton openBtn = Buttons.secondary(I18n.get("tool.threaddump.btn.open"));
-        JButton clearBtn = Buttons.ghost(I18n.get("tool.threaddump.btn.clear"));
-        JButton analyzeBtn = Buttons.primary(I18n.get("tool.threaddump.btn.analyze"));
+        JButton openBtn = Buttons.secondary(I18n.get("tool.threaddump.btn.open"), WorkbenchIcons.folder());
+        JButton captureBtn = Buttons.secondary(I18n.get("system.kit.thread.captureLocal"));
+        JButton sampleBtn = Buttons.snug(I18n.get("system.kit.thread.sample"));
+        JButton clearBtn = Buttons.ghost(I18n.get("tool.threaddump.btn.clear"), WorkbenchIcons.clear());
+        JButton analyzeBtn = Buttons.primary(I18n.get("tool.threaddump.btn.analyze"), WorkbenchIcons.play());
         card.addHeaderAction(openBtn);
+        card.addHeaderAction(captureBtn);
+        card.addHeaderAction(sampleBtn);
         card.addHeaderAction(clearBtn);
         card.addHeaderAction(analyzeBtn);
 
@@ -185,6 +213,12 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
         card.setFooter(statusLabel);
 
         openBtn.addActionListener(event -> openFile(card));
+        captureBtn.addActionListener(event -> captureLocalJvm());
+        sampleBtn.addActionListener(event -> {
+            loadedText = null;
+            setInput(SAMPLE_DUMP);
+            runAnalysis();
+        });
         clearBtn.addActionListener(event -> clearAll());
         analyzeBtn.addActionListener(event -> runAnalysis());
         return card;
@@ -218,6 +252,15 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
         }
         File file = chooser.getSelectedFile();
         lastDirectory = file.getParentFile();
+        openPath(file.toPath());
+    }
+
+    private void openPath(Path path) {
+        if (path == null || !Files.isRegularFile(path)) {
+            return;
+        }
+        File file = path.toFile();
+        lastDirectory = file.getParentFile();
         long ticket = loadGeneration.incrementAndGet();
         cancel(loadWorker);
         setStatus(I18n.get("tool.threaddump.status.loading", file.getName()), Tokens.mutedForeground());
@@ -229,7 +272,7 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
             protected ThreadDumpParser.Decoded doInBackground() throws IOException {
                 byte[] bytes;
                 // 多读一个字节即可判断是否超限，不必相信可能随时变化的 File.length()。
-                try (InputStream in = Files.newInputStream(file.toPath())) {
+                try (InputStream in = Files.newInputStream(path)) {
                     bytes = in.readNBytes((int) ThreadDumpParser.MAX_INPUT_BYTES + 1);
                 }
                 if (bytes.length > ThreadDumpParser.MAX_INPUT_BYTES) {
@@ -529,6 +572,21 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
             lockDetail.setText(renderContention(item));
             lockDetail.setCaretPosition(0);
         });
+        lockTable.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2) {
+                    int vr = lockTable.getSelectedRow();
+                    if (vr >= 0) {
+                        int mr = lockTable.convertRowIndexToModel(vr);
+                        ThreadDumpAnalyzer.LockContention item = lockModel.rowAt(mr);
+                        if (item.owner() != null) {
+                            jumpToThread(item.owner());
+                        }
+                    }
+                }
+            }
+        });
         return tableWithDetail(lockTable, lockDetail);
     }
 
@@ -712,11 +770,117 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
         hotDetail.setText("");
     }
 
+    private void jumpToThread(ThreadInfo owner) {
+        if (owner == null || threadModel == null || threadTable == null) return;
+        if (stateFilter != null && stateFilter.getSelectedIndex() != 0) stateFilter.setSelectedIndex(0);
+        if (textFilter != null && !textFilter.getText().isEmpty()) textFilter.setText("");
+        for (int i = 0; i < threadModel.getRowCount(); i++) {
+            ThreadInfo t = threadModel.rowAt(i);
+            if (t == owner || Objects.equals(t.name(), owner.name())) {
+                int vr = threadTable.convertRowIndexToView(i);
+                if (vr >= 0) {
+                    tabs.setSelectedIndex(TAB_THREADS);
+                    threadTable.setRowSelectionInterval(vr, vr);
+                    threadTable.scrollRectToVisible(threadTable.getCellRect(vr, 0, true));
+                }
+                break;
+            }
+        }
+    }
+
+    private void captureLocalJvm() {
+        long selfPid = ProcessHandle.current().pid();
+        List<String> items = new ArrayList<>();
+        List<Long> pids = new ArrayList<>();
+        ProcessHandle.allProcesses().forEach(ph -> {
+            String cmd = ph.info().command().orElse("");
+            String line = ph.info().commandLine().orElse(cmd);
+            if (cmd.toLowerCase(Locale.ROOT).contains("java") && ph.pid() != selfPid) {
+                String label = ph.pid() + " - " + (line.length() > 80 ? line.substring(0, 80) + "..." : line);
+                items.add(label);
+                pids.add(ph.pid());
+            }
+        });
+        if (items.isEmpty()) {
+            setStatus(I18n.get("system.kit.thread.noJvm"), Tokens.warning());
+            return;
+        }
+        Object chosen = JOptionPane.showInputDialog(
+                getView(),
+                I18n.get("system.kit.thread.selectJvm"),
+                I18n.get("system.kit.thread.captureLocal"),
+                JOptionPane.PLAIN_MESSAGE,
+                null,
+                items.toArray(),
+                items.get(0));
+        if (chosen == null) return;
+        int idx = items.indexOf(chosen.toString());
+        if (idx < 0) return;
+        long targetPid = pids.get(idx);
+
+        setStatus(I18n.get("tool.threaddump.status.loading", String.valueOf(targetPid)), Tokens.mutedForeground());
+        long ticket = loadGeneration.incrementAndGet();
+        cancel(loadWorker);
+        SwingWorker<String, Void> worker = new SwingWorker<>() {
+            @Override
+            protected String doInBackground() throws Exception {
+                return runLocalThreadPrint(targetPid);
+            }
+
+            @Override
+            protected void done() {
+                if (isCancelled() || ticket != loadGeneration.get()) return;
+                try {
+                    String dump = get();
+                    if (dump == null || dump.isBlank()) {
+                        setStatus(I18n.get("system.kit.thread.noJvm"), Tokens.warning());
+                        return;
+                    }
+                    loadedText = null;
+                    setInput(dump);
+                    runAnalysis();
+                } catch (Exception ex) {
+                    setStatus(Errors.describeRoot(ex), Tokens.danger());
+                }
+            }
+        };
+        loadWorker.set(worker);
+        worker.execute();
+    }
+
+    private static String runLocalThreadPrint(long pid) throws IOException, InterruptedException {
+        boolean win = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win");
+        Path bin = Path.of(System.getProperty("java.home"), "bin");
+        Path jcmd = bin.resolve(win ? "jcmd.exe" : "jcmd");
+        Path jstack = bin.resolve(win ? "jstack.exe" : "jstack");
+        List<String> cmd;
+        if (Files.isExecutable(jcmd)) {
+            cmd = List.of(jcmd.toString(), String.valueOf(pid), "Thread.print");
+        } else if (Files.isExecutable(jstack)) {
+            cmd = List.of(jstack.toString(), String.valueOf(pid));
+        } else {
+            cmd = List.of(win ? "jcmd.exe" : "jcmd", String.valueOf(pid), "Thread.print");
+        }
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String output;
+        try (InputStream in = p.getInputStream()) {
+            output = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
+        if (p.exitValue() != 0 && output.isBlank()) {
+            throw new IOException("exit " + p.exitValue());
+        }
+        return output;
+    }
+
     private void renderSummary(ThreadDumpAnalyzer.DumpAnalysis analysis) {
         summaryRow.removeAll();
         if (analysis == null) {
             summaryRow.add(Fields.caption(I18n.get("tool.threaddump.summary.empty")));
         } else {
+            summaryRow.add(new StateDistributionBar(analysis));
             JLabel total = Fields.caption(I18n.get("tool.threaddump.summary.total", String.valueOf(analysis.total())));
             total.setFont(Tokens.fontBodyStrong());
             total.setForeground(Tokens.foreground());
@@ -745,6 +909,46 @@ public class ThreadDumpPanel extends ToolPanel implements ManagedResourceOwner {
         }
         summaryRow.revalidate();
         summaryRow.repaint();
+    }
+
+    private static final class StateDistributionBar extends JComponent {
+        private final ThreadDumpAnalyzer.DumpAnalysis analysis;
+
+        StateDistributionBar(ThreadDumpAnalyzer.DumpAnalysis analysis) {
+            this.analysis = analysis;
+            setPreferredSize(new Dimension(130, 10));
+            setMinimumSize(new Dimension(90, 10));
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            int total = Math.max(1, analysis.total());
+            Graphics2D g2 = (Graphics2D) g.create();
+            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int w = getWidth();
+            int h = Math.max(6, Math.min(8, getHeight()));
+            int y = (getHeight() - h) / 2;
+            g2.setColor(Tokens.borderSubtle());
+            g2.fillRoundRect(0, y, w, h, h, h);
+
+            int[] counts = {
+                    analysis.count(ThreadState.RUNNABLE),
+                    analysis.count(ThreadState.BLOCKED),
+                    analysis.count(ThreadState.WAITING),
+                    analysis.count(ThreadState.TIMED_WAITING)
+            };
+            Color[] colors = {Tokens.success(), Tokens.danger(), Tokens.warning(), Tokens.accent()};
+            int x = 0;
+            for (int i = 0; i < counts.length; i++) {
+                if (counts[i] <= 0) continue;
+                int seg = (int) Math.round(counts[i] * (double) w / total);
+                if (seg <= 0) seg = 2;
+                g2.setColor(colors[i]);
+                g2.fillRect(x, y, Math.min(w - x, seg), h);
+                x += seg;
+            }
+            g2.dispose();
+        }
     }
 
     private void fillAcross(ThreadDumpAnalyzer.Report newReport) {

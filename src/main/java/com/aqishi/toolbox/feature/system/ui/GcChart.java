@@ -6,6 +6,7 @@ import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.JComponent;
+import javax.swing.SwingUtilities;
 import javax.swing.ToolTipManager;
 import java.awt.BasicStroke;
 import java.awt.Color;
@@ -73,6 +74,8 @@ abstract class GcChart extends JComponent {
     protected boolean timeAxis = true;
     private int dragFrom = -1;
     private int dragTo = -1;
+    private boolean panning = false;
+    private double[] panStartDomain;
 
     GcChart(Viewport viewport) {
         this.viewport = viewport;
@@ -85,16 +88,36 @@ abstract class GcChart extends JComponent {
             public void mousePressed(MouseEvent event) {
                 dragFrom = event.getX();
                 dragTo = event.getX();
+                panning = viewport.zoomed() && (SwingUtilities.isRightMouseButton(event)
+                        || SwingUtilities.isMiddleMouseButton(event) || event.isShiftDown());
+                panStartDomain = panning ? xDomain() : null;
             }
 
             @Override
             public void mouseDragged(MouseEvent event) {
                 dragTo = event.getX();
-                repaint();
+                if (panning && panStartDomain != null && xs.length > 1) {
+                    Rectangle area = plotArea();
+                    double span = panStartDomain[1] - panStartDomain[0];
+                    double dx = (dragFrom - dragTo) / (double) Math.max(1, area.width) * span;
+                    double fullMin = xs[0];
+                    double fullMax = Math.max(xs[xs.length - 1], fullMin + 1e-6);
+                    double newMin = Math.max(fullMin, Math.min(fullMax - span, panStartDomain[0] + dx));
+                    viewport.set(newMin, newMin + span);
+                } else {
+                    repaint();
+                }
             }
 
             @Override
             public void mouseReleased(MouseEvent event) {
+                if (panning) {
+                    panning = false;
+                    panStartDomain = null;
+                    dragFrom = -1;
+                    dragTo = -1;
+                    return;
+                }
                 finishDrag();
             }
 
@@ -107,6 +130,39 @@ abstract class GcChart extends JComponent {
         };
         addMouseListener(mouse);
         addMouseMotionListener(mouse);
+        addMouseWheelListener(event -> {
+            if (xs.length <= 1) return;
+            Rectangle area = plotArea();
+            if (!area.contains(event.getPoint())) return;
+            double[] domain = xDomain();
+            double span = domain[1] - domain[0];
+            double fullSpan = Math.max(1e-6, xs[xs.length - 1] - xs[0]);
+            double ratio = (event.getX() - area.x) / (double) Math.max(1, area.width);
+            double anchor = domain[0] + ratio * span;
+            double factor = event.getWheelRotation() < 0 ? 0.78 : 1.28;
+            double nextSpan = span * factor;
+            if (nextSpan >= fullSpan * 0.99) {
+                viewport.reset();
+                return;
+            }
+            nextSpan = Math.max(fullSpan / 500.0, nextSpan);
+            double newMin = anchor - ratio * nextSpan;
+            double newMax = newMin + nextSpan;
+            if (newMin < xs[0]) {
+                newMin = xs[0];
+                newMax = Math.min(xs[xs.length - 1], newMin + nextSpan);
+            }
+            if (newMax > xs[xs.length - 1]) {
+                newMax = xs[xs.length - 1];
+                newMin = Math.max(xs[0], newMax - nextSpan);
+            }
+            viewport.set(newMin, newMax);
+        });
+    }
+
+    /** 释放 ToolTipManager 注册防止组件泄漏。 */
+    void close() {
+        ToolTipManager.sharedInstance().unregisterComponent(this);
     }
 
     /** 事件列表：子类据此展开绘图数组。 */

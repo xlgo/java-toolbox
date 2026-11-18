@@ -1,19 +1,25 @@
 package com.aqishi.toolbox.feature.monitor.ui;
 
+import com.aqishi.toolbox.ui.kit.Buttons;
+import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.KitBorders;
+import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.Json;
-
 import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.util.UIUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import javax.swing.*;
 import javax.swing.text.DefaultCaret;
 import java.awt.*;
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import com.aqishi.toolbox.feature.monitor.domain.DesktopChannel;
@@ -24,9 +30,14 @@ import com.aqishi.toolbox.feature.monitor.domain.DesktopMessage;
  */
 public class RemoteTerminalDialog extends JDialog {
 
+    private static final int MAX_OUTPUT_CHARS = 65536;
+    private static final int TRIM_OUTPUT_CHARS = 16384;
+
     private final DesktopChannel channel;
     private final String sessionId;
     private final ObjectMapper mapper = Json.mapper();
+    private final List<String> commandHistory = new ArrayList<>();
+    private int historyCursor = -1;
 
     private JTextArea terminalArea;
     private JTextField inputField;
@@ -51,32 +62,31 @@ public class RemoteTerminalDialog extends JDialog {
 
         terminalArea = new JTextArea();
         terminalArea.setEditable(false);
-        terminalArea.setFont(UIUtils.monoFont().deriveFont(Font.PLAIN, 14f));
+        terminalArea.setFont(Tokens.fontMono().deriveFont(Font.PLAIN, 14f));
         terminalArea.setBackground(new Color(30, 30, 30));
         terminalArea.setForeground(new Color(220, 220, 220));
         terminalArea.setLineWrap(true);
         terminalArea.setWrapStyleWord(true);
-        terminalArea.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
+        terminalArea.setBorder(KitBorders.padding(8));
 
         DefaultCaret caret = (DefaultCaret) terminalArea.getCaret();
         caret.setUpdatePolicy(DefaultCaret.ALWAYS_UPDATE);
 
         JScrollPane scroll = new JScrollPane(terminalArea);
-        scroll.setBorder(BorderFactory.createMatteBorder(1, 0, 1, 0, UIManager.getColor("Component.borderColor")));
+        scroll.setBorder(KitBorders.lineSubtle(1, 0, 1, 0));
         add(scroll, BorderLayout.CENTER);
 
-        JPanel bottom = new JPanel(new BorderLayout(5, 5));
-        bottom.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
+        JPanel bottom = new JPanel(new BorderLayout(Tokens.SPACE_XS, Tokens.SPACE_XS));
+        bottom.setBorder(KitBorders.padding(8, 10, 8, 10));
 
-        JLabel promptLabel = new JLabel("CMD > ");
-        promptLabel.setFont(UIUtils.monoFont().deriveFont(Font.BOLD, 14f));
+        JLabel promptLabel = Fields.label("CMD > ");
+        promptLabel.setFont(Tokens.fontMono().deriveFont(Font.BOLD, 14f));
         bottom.add(promptLabel, BorderLayout.WEST);
 
-        inputField = new JTextField();
-        inputField.setFont(UIUtils.monoFont().deriveFont(Font.PLAIN, 14f));
+        inputField = Fields.mono("");
         bottom.add(inputField, BorderLayout.CENTER);
 
-        clearBtn = new JButton(I18n.get("remote_desktop.term_clear"));
+        clearBtn = Buttons.secondary(I18n.get("remote_desktop.term_clear"));
         bottom.add(clearBtn, BorderLayout.EAST);
 
         add(bottom, BorderLayout.SOUTH);
@@ -86,9 +96,34 @@ public class RemoteTerminalDialog extends JDialog {
         inputField.addActionListener(e -> {
             String cmd = inputField.getText().trim();
             if (!cmd.isEmpty()) {
+                if (commandHistory.isEmpty() || !commandHistory.get(commandHistory.size() - 1).equals(cmd)) {
+                    commandHistory.add(cmd);
+                }
+                historyCursor = commandHistory.size();
                 appendOutput("> " + cmd + "\n");
                 sendSystemCommand(cmd);
                 inputField.setText("");
+            }
+        });
+
+        inputField.addKeyListener(new KeyAdapter() {
+            @Override
+            public void keyPressed(KeyEvent e) {
+                if (commandHistory.isEmpty()) return;
+                if (e.getKeyCode() == KeyEvent.VK_UP) {
+                    if (historyCursor > 0) historyCursor--;
+                    inputField.setText(commandHistory.get(historyCursor));
+                    e.consume();
+                } else if (e.getKeyCode() == KeyEvent.VK_DOWN) {
+                    if (historyCursor < commandHistory.size() - 1) {
+                        historyCursor++;
+                        inputField.setText(commandHistory.get(historyCursor));
+                    } else {
+                        historyCursor = commandHistory.size();
+                        inputField.setText("");
+                    }
+                    e.consume();
+                }
             }
         });
 
@@ -112,6 +147,14 @@ public class RemoteTerminalDialog extends JDialog {
     private void appendOutput(String text) {
         SwingUtilities.invokeLater(() -> {
             terminalArea.append(text);
+            int len = terminalArea.getDocument().getLength();
+            if (len > MAX_OUTPUT_CHARS) {
+                try {
+                    terminalArea.getDocument().remove(0, Math.min(len, TRIM_OUTPUT_CHARS));
+                } catch (Exception ignored) {
+                    // 截断日志失败不影响终端继续输出
+                }
+            }
             terminalArea.setCaretPosition(terminalArea.getDocument().getLength());
         });
     }

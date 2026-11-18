@@ -63,7 +63,9 @@ final class K8sPortForwardDialog implements AutoCloseable {
         dialog.setLocationRelativeTo(parent); dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
         dialog.addWindowListener(new WindowAdapter() { @Override public void windowClosed(WindowEvent e) { close(); } });
         dialog.getRootPane().setDefaultButton(start);
-        timer = new Timer(300, e -> refresh()); timer.start();
+        timer = new Timer(300, e -> refresh());
+        com.aqishi.toolbox.ui.kit.Timers.bindToShowing(root, timer, () -> !closed, this::refresh);
+        timer.start();
     }
 
     void show() { dialog.setVisible(true); }

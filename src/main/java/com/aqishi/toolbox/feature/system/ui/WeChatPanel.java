@@ -9,12 +9,15 @@ import com.aqishi.toolbox.feature.system.domain.WeChatContactReader;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.kit.ActionBar;
+import com.aqishi.toolbox.ui.kit.Badges;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.UIUtils;
@@ -31,18 +34,23 @@ import javax.swing.RowFilter;
 import java.awt.*;
 import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.Transferable;
 import java.awt.event.KeyEvent;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 微信群发与通讯录面板：默认按控件定位发送文本并核对数据库记录，兼容模式支持 Robot 图片发送。
  * 支持手动录入、导入 Excel 以及导出模板。
  */
 public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
+
+    private static final String TPL_NICKNAME = "{昵称}";
+    private static final String TPL_REMARK = "{备注}";
 
     private JTable contactTable;
     private DefaultTableModel tableModel;
@@ -61,6 +69,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
     private JTextField wakeupDelayField;
     private JTextField searchDelayField;
     private JTextField intervalField;
+    private JSpinner jitterSpinner;
     private JComboBox<String> sendKeyCombo;
     private JCheckBox confirmBeforeSendCb;
     private JComboBox<String> sendModeCombo;
@@ -190,6 +199,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         wakeupDelayField = Fields.text("500");
         searchDelayField = Fields.text("800");
         intervalField = Fields.text("2000");
+        jitterSpinner = Fields.spinner(0, 0, 3000, 100);
 
         // 六项都是短取值（快捷键文本、三四位毫秒数），用 rowCompact 保持首选宽度，
         // 拉满半栏只会让「500」这样的输入横跨小半个窗口
@@ -207,6 +217,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         FormGrid form = new FormGrid(Tokens.SPACE_MD, Tokens.SPACE_SM);
         form.row(I18n.get("wechat.send.mode"), sendModeCombo);
         form.row(I18n.get("wechat.send.interval"), intervalField);
+        form.row(I18n.get("system.kit.wechat.jitterMs"), jitterSpinner);
         JPanel compatibility = Layouts.stack(Tokens.SPACE_SM,
                 Layouts.columns(Tokens.SPACE_XL, keys, delays), Layouts.wrapRow(confirmBeforeSendCb));
         compatibility.setVisible(false);
@@ -267,8 +278,8 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
     private Card buildGlobalImageCard() {
         enableGlobalImgCb = Fields.check("启用全局图片附件", false);
         addGlobalImgBtn = Buttons.secondary("添加图片");
-        delGlobalImgBtn = Buttons.secondary("删除");
-        clearGlobalImgBtn = Buttons.danger("清空");
+        delGlobalImgBtn = Buttons.secondary(I18n.get("docker.delete"));
+        clearGlobalImgBtn = Buttons.danger(I18n.get("devtools.clear"));
 
         globalImgListModel = new DefaultListModel<>();
         globalImgList = new JList<>(globalImgListModel);
@@ -299,6 +310,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
             }
         };
         contactTable = new JTable(tableModel);
+        Tables.style(contactTable);
         contactTable.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         int[] columnWidths = {50, 180, 320, 145, 170};
         for (int i = 0; i < columnWidths.length; i++)
@@ -317,7 +329,9 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         card.addHeaderAction(exportTplBtn);
         card.addHeaderAction(importBtn);
         card.setContent(Fields.scroll(contactTable));
-        card.setFooter(Layouts.wrapRow(addRowBtn, addImgRowBtn, deleteRowBtn, clearBtn));
+        card.setFooter(Layouts.stack(Tokens.SPACE_XS,
+                Fields.caption(I18n.get("system.kit.wechat.varHint")),
+                Layouts.wrapRow(addRowBtn, addImgRowBtn, deleteRowBtn, clearBtn)));
         return card;
     }
 
@@ -396,7 +410,8 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         };
 
         wxcTable = new JTable(wxcTableModel);
-        wxcTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        Tables.style(wxcTable);
+        wxcTable.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
         wxcTable.getTableHeader().setReorderingAllowed(false);
 
         // Setup table sorter and filtering
@@ -414,12 +429,28 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         wxcTable.getColumnModel().getColumn(5).setMaxWidth(0);
         wxcTable.getColumnModel().getColumn(5).setPreferredWidth(0);
 
+        JPopupMenu wxcPopup = new JPopupMenu();
+        JMenuItem checkSelItem = new JMenuItem(I18n.get("system.kit.wechat.checkSelected"));
+        checkSelItem.addActionListener(e -> setSelectedContactRowsChecked(true));
+        JMenuItem uncheckSelItem = new JMenuItem(I18n.get("system.kit.wechat.uncheckSelected"));
+        uncheckSelItem.addActionListener(e -> setSelectedContactRowsChecked(false));
+        wxcPopup.add(checkSelItem);
+        wxcPopup.add(uncheckSelItem);
+        wxcTable.setComponentPopupMenu(wxcPopup);
+
+        JButton checkSelBtn = Buttons.ghost(I18n.get("system.kit.wechat.checkSelected"));
+        checkSelBtn.addActionListener(e -> setSelectedContactRowsChecked(true));
+        JButton uncheckSelBtn = Buttons.ghost(I18n.get("system.kit.wechat.uncheckSelected"));
+        uncheckSelBtn.addActionListener(e -> setSelectedContactRowsChecked(false));
+
         // ===== 过滤条：贴着表格上沿，用细线与表格分开 =====
         ActionBar filterBar = new ActionBar();
         filterBar.left(Fields.label("搜索(昵称/备注/微信号):"));
         filterBar.left(wxcSearchField);
         filterBar.left(Fields.label("关系分类:"));
         filterBar.left(wxcFilterCombo);
+        filterBar.right(checkSelBtn);
+        filterBar.right(uncheckSelBtn);
 
         JPanel filterBox = Layouts.box();
         filterBox.setBorder(KitBorders.padding(
@@ -836,31 +867,75 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         filterWxcTable();
     }
 
+    /** 批量勾选或取消通讯录表格中当前高亮选中的行，并联动刷新统计计数 */
+    private void setSelectedContactRowsChecked(boolean checked) {
+        int[] viewRows = wxcTable.getSelectedRows();
+        if (viewRows == null || viewRows.length == 0) {
+            return;
+        }
+        for (int viewRow : viewRows) {
+            int modelRow = wxcTable.convertRowIndexToModel(viewRow);
+            wxcTableModel.setValueAt(checked, modelRow, 0);
+        }
+        updateWxcStats();
+    }
+
+    /** 渲染群发消息中的 {昵称}/{备注} 模板变量，图片路径或不含占位符时原样返回 */
+    private String renderMessageTemplate(String targetName, String rawMsg) {
+        if (rawMsg == null || rawMsg.isEmpty()
+                || (!rawMsg.contains(TPL_NICKNAME) && !rawMsg.contains(TPL_REMARK))
+                || isImagePath(rawMsg)) {
+            return rawMsg;
+        }
+        String displayName = targetName == null ? "" : targetName.trim();
+        String aliasHint = "";
+        int parenIdx = displayName.lastIndexOf(" (");
+        if (parenIdx > 0 && displayName.endsWith(")")) {
+            aliasHint = displayName.substring(parenIdx + 2, displayName.length() - 1).trim();
+            displayName = displayName.substring(0, parenIdx).trim();
+        }
+        String nickname = displayName;
+        String remark = displayName;
+        for (WeChatContactReader.ContactInfo info : allContacts) {
+            boolean matchAlias = !aliasHint.isEmpty()
+                    && (aliasHint.equals(info.alias) || aliasHint.equals(info.username));
+            boolean matchDisplay = !displayName.isEmpty()
+                    && (displayName.equals(info.remark) || displayName.equals(info.nickname)
+                    || displayName.equals(info.alias) || displayName.equals(info.username));
+            if (matchAlias || matchDisplay) {
+                if (info.nickname != null && !info.nickname.trim().isEmpty()) {
+                    nickname = info.nickname.trim();
+                }
+                if (info.remark != null && !info.remark.trim().isEmpty()) {
+                    remark = info.remark.trim();
+                } else {
+                    remark = nickname;
+                }
+                break;
+            }
+        }
+        return rawMsg.replace(TPL_NICKNAME, nickname).replace(TPL_REMARK, remark);
+    }
+
     private void showClipboardImportDialog() {
         Window ancestor = SwingUtilities.getWindowAncestor(this.getView());
-        JDialog dialog = new JDialog(ancestor instanceof Frame ? (Frame) ancestor : null, "从剪贴板/文本批量导入", true);
-        dialog.setSize(550, 420);
+        JDialog dialog = new JDialog(ancestor, "从剪贴板/文本批量导入", Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setSize(580, 440);
         dialog.setLocationRelativeTo(ancestor);
-        dialog.setLayout(new BorderLayout(8, 8));
 
-        JPanel top = new JPanel(new BorderLayout(4, 4));
-        top.setBorder(BorderFactory.createEmptyBorder(6, 8, 6, 8));
-        top.add(new JLabel("请将包含联系人信息的文本粘贴在下方输入框中："), BorderLayout.NORTH);
-        JLabel formatTip = new JLabel("<html>格式支持：<b>昵称 [制表符/逗号/空格] 微信号 [备注] [性别]</b>。每行对应一个联系人。</html>");
-        formatTip.setForeground(UIManager.getColor("Label.disabledForeground"));
-        top.add(formatTip, BorderLayout.SOUTH);
-        dialog.add(top, BorderLayout.NORTH);
+        JPanel root = Layouts.page();
+        JPanel top = Layouts.stack(Tokens.SPACE_XS,
+                Fields.label("请将包含联系人信息的文本粘贴在下方输入框中："),
+                Fields.note("<html>格式支持：<b>昵称 [制表符/逗号/空格] 微信号 [备注] [性别]</b>。每行对应一个联系人。</html>"));
+        root.add(top, BorderLayout.NORTH);
 
-        JTextArea textArea = new JTextArea();
-        textArea.setFont(UIUtils.monoFont());
-        dialog.add(new JScrollPane(textArea), BorderLayout.CENTER);
+        JTextArea textArea = Fields.area(12, 48);
+        root.add(CodeEditor.wrap(textArea, false), BorderLayout.CENTER);
 
-        JPanel bottom = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 10));
-        JButton okBtn = new JButton("确定导入");
-        JButton cancelBtn = new JButton("取消");
-        bottom.add(okBtn);
-        bottom.add(cancelBtn);
-        dialog.add(bottom, BorderLayout.SOUTH);
+        JButton okBtn = Buttons.primary("确定导入");
+        JButton cancelBtn = Buttons.ghost(I18n.get("tool.ssh.btn.cancel"));
+        root.add(Layouts.wrapRow(okBtn, cancelBtn), BorderLayout.SOUTH);
+        dialog.setContentPane(root);
 
         cancelBtn.addActionListener(e -> dialog.dispose());
         okBtn.addActionListener(e -> {
@@ -1124,8 +1199,9 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
             if (status.equals(I18n.get("wechat.send.confirmed")) || status.equals(I18n.get("wechat.send.pending"))
                     || status.equals(I18n.get("wechat.send.uncertain")) || status.equals(I18n.get("wechat.send.legacyTriggered"))) continue;
             String name = tableModel.getValueAt(row, 1) instanceof String value ? value.trim() : "";
-            String text = tableModel.getValueAt(row, 2) instanceof String value ? value : "";
-            if (isImagePath(text)) { UIUtils.error(getView(), I18n.get("wechat.send.imagesCompatibility")); return; }
+            String rawText = tableModel.getValueAt(row, 2) instanceof String value ? value : "";
+            if (isImagePath(rawText)) { UIUtils.error(getView(), I18n.get("wechat.send.imagesCompatibility")); return; }
+            String text = renderMessageTemplate(name, rawText);
             if (name.isBlank() || text.isBlank() || text.length() > 10000) {
                 UIUtils.error(getView(), I18n.get("wechat.send.invalid")); return;
             }
@@ -1207,10 +1283,12 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         final int delayWakeup;
         final int delaySearch;
         final int delayInterval;
+        final int delayJitter;
         try {
             delayWakeup = Integer.parseInt(wakeupDelayField.getText().trim());
             delaySearch = Integer.parseInt(searchDelayField.getText().trim());
             delayInterval = Integer.parseInt(intervalField.getText().trim());
+            delayJitter = jitterSpinner == null ? 0 : Math.max(0, ((Number) jitterSpinner.getValue()).intValue());
         } catch (Exception ex) {
             UIUtils.error(getView(), "请输入正确的延时或间隔毫秒数值！");
             return;
@@ -1231,6 +1309,8 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         progressBar.setValue(0);
 
         sendThread = new Thread(() -> {
+            Transferable originalClipboard = safeGetClipboard();
+            boolean clipboardModified = false;
             try {
                 Robot robot = new Robot();
                 log("微信群发助手即将启动，请在 3 秒内将微信客户端置于屏幕中显示...");
@@ -1257,7 +1337,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
                         rowData[2] = (String) tableModel.getValueAt(rowIndex, 3);
                     });
                     String name = rowData[0];
-                    String msg = rowData[1];
+                    String msg = renderMessageTemplate(name, rowData[1]);
                     String status = rowData[2];
 
                     if (I18n.get("wechat.send.legacyTriggered").equals(status) || I18n.get("wechat.send.confirmed").equals(status)
@@ -1305,6 +1385,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
 
                         // Copy Name to clipboard & Paste
                         setClipboardText(searchKey);
+                        clipboardModified = true;
                         simulateKeyCombo(robot, KeyEvent.VK_CONTROL, KeyEvent.VK_V);
                         robot.delay(delaySearch);
 
@@ -1316,34 +1397,32 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
                         // If confirmation mode is enabled
                         if (confirmBeforeSend) {
                             final int[] confirmResult = new int[]{-1};
-                            final String finalMsg = msg;
-                            final String finalName = name;
+                            final String finalMsg = msg == null ? "" : msg;
+                            final String finalName = name == null ? "" : name;
                             SwingUtilities.invokeAndWait(() -> {
-                                JDialog dialog = new JDialog((Frame) SwingUtilities.getWindowAncestor(getView()), "群发确认 - 请核对微信聊天窗口", true);
+                                JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(getView()),
+                                        "群发确认 - 请核对微信聊天窗口", Dialog.ModalityType.APPLICATION_MODAL);
                                 dialog.setAlwaysOnTop(true);
-                                dialog.setSize(400, 180);
+
+                                JPanel root = Layouts.page();
+                                JPanel headerRow = Layouts.wrapRow(
+                                        Fields.label("当前微信窗口是否已打开目标联系人："),
+                                        Badges.warning(finalName));
+                                String previewText = finalMsg.length() > 40 ? finalMsg.substring(0, 40) + "..." : finalMsg;
+                                JPanel content = Layouts.stack(Tokens.SPACE_SM,
+                                        headerRow,
+                                        Fields.label("待发消息: " + previewText),
+                                        Fields.caption("快捷键: Enter (确认发送) | Esc (跳过此人)"));
+                                root.add(content, BorderLayout.CENTER);
+
+                                JButton yesBtn = Buttons.primary("确认发送 (Enter)");
+                                JButton noBtn = Buttons.ghost("跳过此人 (Esc)");
+                                root.add(Layouts.wrapRow(yesBtn, noBtn), BorderLayout.SOUTH);
+                                dialog.setContentPane(root);
+                                dialog.pack();
+                                dialog.setMinimumSize(new Dimension(440, 200));
                                 dialog.setLocationRelativeTo(null);
-                                dialog.setLayout(new BorderLayout(8, 8));
-                                
-                                JPanel msgPanel = new JPanel(new GridLayout(3, 1, 4, 4));
-                                msgPanel.setBorder(new EmptyBorder(12, 16, 12, 16));
-                                JLabel l1 = new JLabel("<html>当前微信窗口是否已打开目标联系人：<b><font color='red'>" + finalName + "</font></b>？</html>");
-                                l1.setFont(new java.awt.Font(l1.getFont().getName(), java.awt.Font.BOLD, 14));
-                                JLabel l2 = new JLabel("待发消息: " + (finalMsg.length() > 30 ? finalMsg.substring(0, 30) + "..." : finalMsg));
-                                JLabel l3 = new JLabel("快捷键: Enter (确认发送) | Esc (跳过此人)");
-                                l3.setForeground(java.awt.Color.GRAY);
-                                msgPanel.add(l1);
-                                msgPanel.add(l2);
-                                msgPanel.add(l3);
-                                dialog.add(msgPanel, BorderLayout.CENTER);
-                                
-                                JPanel btnPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 8));
-                                JButton yesBtn = new JButton("确认发送 (Enter)");
-                                JButton noBtn = new JButton("跳过此人 (Esc)");
-                                btnPanel.add(yesBtn);
-                                btnPanel.add(noBtn);
-                                dialog.add(btnPanel, BorderLayout.SOUTH);
-                                
+
                                 yesBtn.addActionListener(ev -> {
                                     confirmResult[0] = JOptionPane.YES_OPTION;
                                     dialog.dispose();
@@ -1352,16 +1431,16 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
                                     confirmResult[0] = JOptionPane.NO_OPTION;
                                     dialog.dispose();
                                 });
-                                
+
                                 dialog.getRootPane().setDefaultButton(yesBtn);
                                 dialog.getRootPane().registerKeyboardAction(ev -> {
                                     confirmResult[0] = JOptionPane.NO_OPTION;
                                     dialog.dispose();
                                 }, KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), JComponent.WHEN_IN_FOCUSED_WINDOW);
-                                
+
                                 dialog.setVisible(true);
                             });
-                            
+
                             if (confirmResult[0] != JOptionPane.YES_OPTION) {
                                 updateRowStatus(i, "已跳过", "");
                                 log("已跳过向 [" + name + "] 发送消息。");
@@ -1386,6 +1465,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
                             } else {
                                 setClipboardText(msg);
                             }
+                            clipboardModified = true;
                             simulateKeyCombo(robot, KeyEvent.VK_CONTROL, KeyEvent.VK_V);
                             robot.delay(200);
 
@@ -1406,6 +1486,7 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
                                 java.awt.Image img = javax.imageio.ImageIO.read(new File(imgPath));
                                 if (img != null) {
                                     setClipboardImage(img);
+                                    clipboardModified = true;
                                     simulateKeyCombo(robot, KeyEvent.VK_CONTROL, KeyEvent.VK_V);
                                     robot.delay(200);
 
@@ -1442,9 +1523,11 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
 
                     SwingUtilities.invokeLater(() -> progressBar.setValue(rowIndex + 1));
 
-                    // Wait interval
+                    // Wait interval with optional jitter
                     if (i < rowCount - 1 && !stopRequested) {
-                        Thread.sleep(delayInterval);
+                        int actualInterval = delayInterval + (delayJitter > 0
+                                ? ThreadLocalRandom.current().nextInt(delayJitter + 1) : 0);
+                        Thread.sleep(actualInterval);
                     }
                 }
 
@@ -1453,6 +1536,9 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
             } catch (Exception ex) {
                 log("线程意外中止: " + ex.getMessage());
             } finally {
+                if (clipboardModified) {
+                    safeRestoreClipboard(originalClipboard);
+                }
                 SwingUtilities.invokeLater(() -> {
                     if (!closed) setBulkActionsEnabled(true);
                 });
@@ -1483,6 +1569,28 @@ public class WeChatPanel extends ToolPanel implements ManagedResourceOwner {
         for (int i = keys.length - 1; i >= 0; i--) {
             r.keyRelease(keys[i]);
             r.delay(30);
+        }
+    }
+
+    /** 发送前读取系统剪贴板原内容，异常或无内容时安全返回 null */
+    private static Transferable safeGetClipboard() {
+        try {
+            return Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null);
+        } catch (Exception ignored) {
+            Errors.ignored("clip-get", ignored);
+            return null;
+        }
+    }
+
+    /** 发送结束后尽力恢复原系统剪贴板内容，避免群发占用剪贴板 */
+    private static void safeRestoreClipboard(Transferable original) {
+        if (original == null) {
+            return;
+        }
+        try {
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(original, null);
+        } catch (Exception ignored) {
+            Errors.ignored("clip-restore", ignored);
         }
     }
 

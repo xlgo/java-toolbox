@@ -4,16 +4,21 @@ import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.catalog.ToolDescriptor;
 import com.aqishi.toolbox.feature.security.domain.WebhookSignatureService;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Timers;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.util.ArrayList;
 import java.util.List;
@@ -47,6 +52,11 @@ public class WebhookSignaturePanel extends ToolPanel {
     private JTextArea publicKeyArea;
     private JTextArea reportArea;
     private JLabel verdictLabel;
+    private Card keyCard;
+    private JSplitPane bodyKeySplit;
+    private StatusStrip statusStrip;
+    private Timers.Debouncer autoEvalDebouncer;
+    private String lastComputedSignature = "";
 
     /** 预设切换时抑制联动回调，避免把用户刚选的算法又覆盖回去。 */
     private boolean applyingPreset;
@@ -67,10 +77,15 @@ public class WebhookSignaturePanel extends ToolPanel {
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
+        autoEvalDebouncer = new Timers.Debouncer(200, this::evaluate);
+
         root.add(buildConfigCard(), BorderLayout.NORTH);
         root.add(Layouts.splitHorizontal(buildInputCard(), buildResultCard(), 0.5, 0.5),
                 BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         applyPreset("github");
+        installAutoEvaluateListeners();
         return root;
     }
 
@@ -107,17 +122,9 @@ public class WebhookSignaturePanel extends ToolPanel {
         prefixField = Fields.mono("");
         headerNameField = Fields.mono("");
 
-        JPanel algorithmRow = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        algorithmRow.setOpaque(false);
-        algorithmRow.add(schemeCombo);
-        algorithmRow.add(algorithmCombo);
-        algorithmRow.add(encodingCombo);
-
-        JPanel headerRow = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        headerRow.setOpaque(false);
-        headerRow.add(headerNameField);
-        headerRow.add(Fields.label(I18n.get("tool.webhook.label.prefix")));
-        headerRow.add(prefixField);
+        JPanel algorithmRow = Layouts.wrapRow(Tokens.SPACE_SM, 0, schemeCombo, algorithmCombo, encodingCombo);
+        JPanel headerRow = Layouts.wrapRow(Tokens.SPACE_SM, 0,
+                headerNameField, Fields.label(I18n.get("tool.webhook.label.prefix")), prefixField);
 
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.webhook.label.preset"), presetCombo);
@@ -126,7 +133,7 @@ public class WebhookSignaturePanel extends ToolPanel {
         form.row(I18n.get("tool.webhook.label.header"), headerRow);
         form.caption(I18n.get("tool.webhook.caption.placeholders"));
 
-        Card card = Card.titled(I18n.get("tool.webhook.card.config"));
+        Card card = Card.collapsible(I18n.get("tool.webhook.card.config"));
         card.setContent(form);
 
         presetCombo.addActionListener(event -> {
@@ -138,6 +145,7 @@ public class WebhookSignaturePanel extends ToolPanel {
         schemeCombo.addActionListener(event -> {
             if (!applyingPreset) {
                 syncAlgorithmChoices();
+                autoEvalDebouncer.trigger();
             }
         });
         return card;
@@ -145,6 +153,14 @@ public class WebhookSignaturePanel extends ToolPanel {
 
     private Card buildInputCard() {
         secretField = Fields.password();
+        char defaultEcho = secretField.getEchoChar();
+        JToggleButton showSecretBtn = new JToggleButton(WorkbenchIcons.eye(false));
+        showSecretBtn.setToolTipText(I18n.get("security.webhook.showSecret"));
+        showSecretBtn.addActionListener(e -> secretField.setEchoChar(showSecretBtn.isSelected() ? (char) 0 : defaultEcho));
+        JPanel secretRow = Layouts.box(Tokens.SPACE_XS, 0);
+        secretRow.add(secretField, BorderLayout.CENTER);
+        secretRow.add(showSecretBtn, BorderLayout.EAST);
+
         timestampField = Fields.mono("");
         nonceField = Fields.mono("");
         receivedField = Fields.mono("");
@@ -155,20 +171,15 @@ public class WebhookSignaturePanel extends ToolPanel {
         JButton nowBtn = Buttons.snug(I18n.get("tool.webhook.btn.now"));
         JButton parseBtn = Buttons.snug(I18n.get("tool.webhook.btn.parseHeader"));
 
-        JPanel timestampRow = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        timestampRow.setOpaque(false);
-        timestampRow.add(timestampField);
-        timestampRow.add(nowBtn);
-        timestampRow.add(Fields.label(I18n.get("tool.webhook.label.window")));
-        timestampRow.add(windowSpinner);
+        JPanel timestampRow = Layouts.wrapRow(Tokens.SPACE_SM, 0,
+                timestampField, nowBtn, Fields.label(I18n.get("tool.webhook.label.window")), windowSpinner);
 
-        JPanel receivedRow = new JPanel(new BorderLayout(Tokens.SPACE_SM, 0));
-        receivedRow.setOpaque(false);
+        JPanel receivedRow = Layouts.box(Tokens.SPACE_SM, 0);
         receivedRow.add(receivedField, BorderLayout.CENTER);
         receivedRow.add(parseBtn, BorderLayout.EAST);
 
         FormGrid form = new FormGrid();
-        form.row(I18n.get("tool.webhook.label.secret"), secretField);
+        form.row(I18n.get("tool.webhook.label.secret"), secretRow);
         form.row(I18n.get("tool.webhook.label.timestamp"), timestampRow);
         form.row(I18n.get("tool.webhook.label.nonce"), nonceField);
         form.row(I18n.get("tool.webhook.label.received"), receivedRow);
@@ -178,6 +189,13 @@ public class WebhookSignaturePanel extends ToolPanel {
         publicKeyArea = Fields.area(4, 28);
         publicKeyArea.putClientProperty("JTextField.placeholderText",
                 I18n.get("tool.webhook.placeholder.publicKey"));
+        DropZones.installSingleFileDrop(publicKeyArea, path -> {
+            try {
+                publicKeyArea.setText(java.nio.file.Files.readString(path, java.nio.charset.StandardCharsets.UTF_8).trim());
+            } catch (Exception ex) {
+                statusStrip.error(ex.getMessage());
+            }
+        });
 
         JPanel stack = new JPanel(new BorderLayout(0, Tokens.SPACE_SM));
         stack.setOpaque(false);
@@ -185,14 +203,15 @@ public class WebhookSignaturePanel extends ToolPanel {
 
         Card bodyCard = Card.flush(I18n.get("tool.webhook.card.body"));
         bodyCard.setContent(Fields.scroll(bodyArea));
-        Card keyCard = Card.flush(I18n.get("tool.webhook.card.publicKey"));
+        keyCard = Card.flush(I18n.get("tool.webhook.card.publicKey"));
         keyCard.setContent(Fields.scroll(publicKeyArea));
-        stack.add(Layouts.splitVertical(bodyCard, keyCard, 0.7, 0.7), BorderLayout.CENTER);
+        bodyKeySplit = Layouts.splitVertical(bodyCard, keyCard, 0.7, 0.7);
+        stack.add(bodyKeySplit, BorderLayout.CENTER);
 
         Card card = Card.titled(I18n.get("tool.webhook.card.request"));
         card.setContent(stack);
 
-        JButton verifyBtn = Buttons.primary(I18n.get("tool.webhook.btn.verify"));
+        JButton verifyBtn = Buttons.primary(I18n.get("tool.webhook.btn.verify"), WorkbenchIcons.play());
         card.addHeaderAction(verifyBtn);
 
         verifyBtn.addActionListener(event -> evaluate());
@@ -215,16 +234,21 @@ public class WebhookSignaturePanel extends ToolPanel {
         card.setContent(Fields.scroll(reportArea));
 
         verdictLabel = Fields.caption(I18n.get("tool.webhook.status.ready"));
-        JButton copyBtn = Buttons.snug(I18n.get("tool.webhook.btn.copy"));
-        card.addHeaderAction(verdictLabel);
-        card.addHeaderAction(copyBtn);
+        JButton copySigBtn = Buttons.snug(I18n.get("security.webhook.copySig"), WorkbenchIcons.copy());
+        JButton copyHdrBtn = Buttons.snug(I18n.get("security.webhook.copyHeader"), WorkbenchIcons.copy());
+        JButton copyCurlBtn = Buttons.snug(I18n.get("security.webhook.copyCurl"), WorkbenchIcons.copy());
+        JButton copyBtn = Buttons.snug(I18n.get("tool.webhook.btn.copy"), WorkbenchIcons.copy());
 
-        copyBtn.addActionListener(event -> {
-            String text = reportArea.getText();
-            if (text != null && !text.isEmpty()) {
-                UIUtils.copyToClipboard(text);
-            }
-        });
+        Buttons.bindCopy(copySigBtn, () -> lastComputedSignature, statusStrip);
+        Buttons.bindCopy(copyHdrBtn, () -> headerNameField.getText().trim() + ": " + lastComputedSignature, statusStrip);
+        Buttons.bindCopy(copyCurlBtn, this::buildCurlSample, statusStrip);
+        Buttons.bindCopy(copyBtn, reportArea::getText, statusStrip);
+
+        card.addHeaderAction(verdictLabel);
+        card.addHeaderAction(copySigBtn);
+        card.addHeaderAction(copyHdrBtn);
+        card.addHeaderAction(copyCurlBtn);
+        card.addHeaderAction(copyBtn);
         return card;
     }
 
@@ -274,8 +298,14 @@ public class WebhookSignaturePanel extends ToolPanel {
         }
         boolean needsKey = scheme == WebhookSignatureService.Scheme.RSA_VERIFY;
         boolean needsSecret = scheme != WebhookSignatureService.Scheme.RSA_VERIFY;
+        if (keyCard != null) {
+            keyCard.setVisible(needsKey);
+        }
         if (publicKeyArea != null) {
             publicKeyArea.setEnabled(needsKey);
+        }
+        if (bodyKeySplit != null) {
+            bodyKeySplit.setDividerLocation(needsKey ? 0.65 : 1.0);
         }
         if (secretField != null) {
             secretField.setEnabled(needsSecret);
@@ -303,6 +333,7 @@ public class WebhookSignaturePanel extends ToolPanel {
         StringBuilder report = new StringBuilder();
 
         if (!result.isSuccess()) {
+            lastComputedSignature = "";
             report.append(I18n.get("tool.webhook.report.failed")).append('\n')
                     .append(localizeError(result.getErrorCode()));
             if (result.getErrorDetail() != null) {
@@ -310,14 +341,21 @@ public class WebhookSignaturePanel extends ToolPanel {
             }
             reportArea.setText(report.toString());
             setVerdict(I18n.get("tool.webhook.status.error"), Tokens.danger());
+            if (statusStrip != null) {
+                statusStrip.error(localizeError(result.getErrorCode()));
+            }
             return;
         }
+
+        lastComputedSignature = result.getComputedSignature().isEmpty()
+                ? ""
+                : prefixField.getText() + result.getComputedSignature();
 
         report.append(I18n.get("tool.webhook.report.signedPayload")).append('\n')
                 .append(escape(result.getSignedPayload())).append("\n\n");
         if (!result.getComputedSignature().isEmpty()) {
             report.append(I18n.get("tool.webhook.report.computed")).append('\n')
-                    .append(prefixField.getText()).append(result.getComputedSignature())
+                    .append(lastComputedSignature)
                     .append("\n\n");
         }
         report.append(I18n.get("tool.webhook.report.timestamp")).append('\n')
@@ -340,6 +378,36 @@ public class WebhookSignaturePanel extends ToolPanel {
         }
         reportArea.setText(report.toString());
         reportArea.setCaretPosition(0);
+    }
+
+    private void installAutoEvaluateListeners() {
+        DocumentListener dl = new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { autoEvalDebouncer.trigger(); }
+            @Override public void removeUpdate(DocumentEvent e) { autoEvalDebouncer.trigger(); }
+            @Override public void changedUpdate(DocumentEvent e) { autoEvalDebouncer.trigger(); }
+        };
+        secretField.getDocument().addDocumentListener(dl);
+        timestampField.getDocument().addDocumentListener(dl);
+        nonceField.getDocument().addDocumentListener(dl);
+        receivedField.getDocument().addDocumentListener(dl);
+        bodyArea.getDocument().addDocumentListener(dl);
+        publicKeyArea.getDocument().addDocumentListener(dl);
+        templateField.getDocument().addDocumentListener(dl);
+        prefixField.getDocument().addDocumentListener(dl);
+        algorithmCombo.addActionListener(e -> {
+            if (!applyingPreset) autoEvalDebouncer.trigger();
+        });
+        encodingCombo.addActionListener(e -> {
+            if (!applyingPreset) autoEvalDebouncer.trigger();
+        });
+    }
+
+    private String buildCurlSample() {
+        String header = headerNameField.getText().trim();
+        String sigHeader = header.isEmpty() ? "" : " -H '" + header + ": " + lastComputedSignature + "'";
+        String body = bodyArea.getText().replace("'", "'\"'\"'");
+        return "curl -X POST https://example.com/webhook -H 'Content-Type: application/json'"
+                + sigHeader + " -d '" + body + "'";
     }
 
     private String describeFreshness(WebhookSignatureService.Result result) {

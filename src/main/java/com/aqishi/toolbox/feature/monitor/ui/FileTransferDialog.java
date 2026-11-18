@@ -1,6 +1,10 @@
 package com.aqishi.toolbox.feature.monitor.ui;
 
 import com.aqishi.toolbox.feature.monitor.domain.ReceivedFileNames;
+import com.aqishi.toolbox.ui.kit.Buttons;
+import com.aqishi.toolbox.ui.kit.DropZones;
+import com.aqishi.toolbox.ui.kit.KitBorders;
+import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.Json;
 
@@ -10,6 +14,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -55,7 +61,7 @@ public class FileTransferDialog extends JDialog {
 
         // 顶部操作栏
         JPanel topBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 8));
-        sendFileBtn = new JButton(I18n.get("remote_desktop.ft_btn_send"));
+        sendFileBtn = Buttons.primary(I18n.get("remote_desktop.ft_btn_send"));
         topBar.add(sendFileBtn);
         add(topBar, BorderLayout.NORTH);
 
@@ -63,8 +69,20 @@ public class FileTransferDialog extends JDialog {
         tasksPanel = new JPanel();
         tasksPanel.setLayout(new BoxLayout(tasksPanel, BoxLayout.Y_AXIS));
         JScrollPane scroll = new JScrollPane(tasksPanel);
-        scroll.setBorder(BorderFactory.createMatteBorder(1, 0, 0, 0, UIManager.getColor("Component.borderColor")));
+        scroll.setBorder(KitBorders.lineSubtle(1, 0, 0, 0));
         add(scroll, BorderLayout.CENTER);
+
+        DropZones.installFileDrop(scroll, paths -> {
+            for (java.nio.file.Path path : paths) {
+                File f = path.toFile();
+                if (f.isFile()) startSendFile(f);
+            }
+        });
+        addWindowListener(new WindowAdapter() {
+            @Override public void windowClosing(WindowEvent e) {
+                for (TransferTask t : activeTasks.values()) t.running = false;
+            }
+        });
 
         // 选择文件发送监听器
         sendFileBtn.addActionListener(e -> {
@@ -314,7 +332,7 @@ public class FileTransferDialog extends JDialog {
         nameLbl.setFont(new Font(Font.DIALOG, Font.BOLD, 13));
         JLabel sizeLbl = new JLabel(FormatUtils.bytes(task.fileSize));
         sizeLbl.setFont(new Font(Font.DIALOG, Font.PLAIN, 11));
-        sizeLbl.setForeground(Color.GRAY);
+        sizeLbl.setForeground(Tokens.mutedForeground());
         infoPanel.add(nameLbl);
         infoPanel.add(sizeLbl);
         container.add(infoPanel, BorderLayout.WEST);

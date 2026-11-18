@@ -17,8 +17,7 @@ import java.util.Objects;
 /**
  * JAR / Class 分析面板：查看单个 class 的版本与签名、分析 JAR/WAR/EAR、跨 JAR 找类与检测重复类。
  *
- * <p>三个页签各自持有后台任务与“代次”序号，结果回到 EDT 时序号过期就丢弃；
- * {@link #closeResources()} 统一作废并取消所有任务。</p>
+ * <p>分析服务在首次进入 {@link #build()} 时才按需实例化，零启动开销；默认停在最常用的 JAR 页签。</p>
  */
 public class JarInspectorPanel extends ToolPanel implements ManagedResourceOwner {
 
@@ -26,9 +25,9 @@ public class JarInspectorPanel extends ToolPanel implements ManagedResourceOwner
     static final int TAB_JAR = 1;
     static final int TAB_SEARCH = 2;
 
-    private final ClassFileParser parser;
-    private final JarInspector inspector;
-    private final ClassSearchService searchService;
+    private ClassFileParser parser;
+    private JarInspector inspector;
+    private ClassSearchService searchService;
 
     private JTabbedPane tabs;
     private ClassFileTab classTab;
@@ -36,7 +35,7 @@ public class JarInspectorPanel extends ToolPanel implements ManagedResourceOwner
     private ClassSearchTab searchTab;
 
     public JarInspectorPanel() {
-        this(ToolCatalog.JAR_INSPECTOR, new ClassFileParser(), new JarInspector(), new ClassSearchService());
+        super(ToolCatalog.JAR_INSPECTOR);
     }
 
     public JarInspectorPanel(ToolDescriptor descriptor, ClassFileParser parser, JarInspector inspector,
@@ -49,6 +48,10 @@ public class JarInspectorPanel extends ToolPanel implements ManagedResourceOwner
 
     @Override
     protected JComponent build() {
+        if (parser == null) parser = new ClassFileParser();
+        if (inspector == null) inspector = new JarInspector();
+        if (searchService == null) searchService = new ClassSearchService();
+
         classTab = new ClassFileTab(parser);
         jarTab = new JarTab(inspector);
         searchTab = new ClassSearchTab(searchService);
@@ -57,13 +60,13 @@ public class JarInspectorPanel extends ToolPanel implements ManagedResourceOwner
         tabs.addTab(I18n.get("tool.jarinspector.tab.class"), classTab.component());
         tabs.addTab(I18n.get("tool.jarinspector.tab.jar"), jarTab.component());
         tabs.addTab(I18n.get("tool.jarinspector.tab.search"), searchTab.component());
+        tabs.setSelectedIndex(TAB_JAR);
 
         JPanel root = Layouts.page();
         root.add(tabs, BorderLayout.CENTER);
         return root;
     }
 
-    /** 包内可见：测试直接驱动各页签。 */
     JTabbedPane tabs() {
         return tabs;
     }

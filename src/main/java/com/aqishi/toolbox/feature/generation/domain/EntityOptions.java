@@ -40,7 +40,33 @@ public record EntityOptions(
         boolean javadoc,
         boolean legacyDate,
         boolean unsignedBigintAsBigInteger,
-        boolean mybatisXml) {
+        boolean mybatisXml,
+        boolean jakartaValidation,
+        boolean openApiSchema) {
+
+    /** 兼容旧版 16 参数构造器：默认不附加 Validation 与 OpenAPI Schema 注解 */
+    public EntityOptions(
+            String packageName,
+            List<String> tablePrefixes,
+            String classSuffix,
+            Style style,
+            boolean lombokBuilder,
+            boolean lombokNoArgsConstructor,
+            boolean lombokAllArgsConstructor,
+            boolean plainToString,
+            Annotations annotations,
+            JpaNamespace jpaNamespace,
+            boolean jpaAlwaysColumn,
+            boolean serializable,
+            boolean javadoc,
+            boolean legacyDate,
+            boolean unsignedBigintAsBigInteger,
+            boolean mybatisXml) {
+        this(packageName, tablePrefixes, classSuffix, style, lombokBuilder,
+                lombokNoArgsConstructor, lombokAllArgsConstructor, plainToString, annotations,
+                jpaNamespace, jpaAlwaysColumn, serializable, javadoc, legacyDate,
+                unsignedBigintAsBigInteger, mybatisXml, false, false);
+    }
 
     /** 代码风格 */
     public enum Style {
@@ -111,6 +137,8 @@ public record EntityOptions(
         b.legacyDate = legacyDate;
         b.unsignedBigintAsBigInteger = unsignedBigintAsBigInteger;
         b.mybatisXml = mybatisXml;
+        b.jakartaValidation = jakartaValidation;
+        b.openApiSchema = openApiSchema;
         return b;
     }
 
@@ -148,6 +176,8 @@ public record EntityOptions(
         private boolean legacyDate;
         private boolean unsignedBigintAsBigInteger;
         private boolean mybatisXml;
+        private boolean jakartaValidation;
+        private boolean openApiSchema;
 
         private Builder() {
         }
@@ -236,11 +266,21 @@ public record EntityOptions(
             return this;
         }
 
+        public Builder jakartaValidation(boolean value) {
+            this.jakartaValidation = value;
+            return this;
+        }
+
+        public Builder openApiSchema(boolean value) {
+            this.openApiSchema = value;
+            return this;
+        }
+
         public EntityOptions build() {
             return new EntityOptions(packageName, tablePrefixes, classSuffix, style, lombokBuilder,
                     lombokNoArgsConstructor, lombokAllArgsConstructor, plainToString, annotations,
                     jpaNamespace, jpaAlwaysColumn, serializable, javadoc, legacyDate,
-                    unsignedBigintAsBigInteger, mybatisXml);
+                    unsignedBigintAsBigInteger, mybatisXml, jakartaValidation, openApiSchema);
         }
     }
 }

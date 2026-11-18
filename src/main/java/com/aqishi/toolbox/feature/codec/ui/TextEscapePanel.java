@@ -9,12 +9,15 @@ import com.aqishi.toolbox.feature.codec.domain.TextEscaper;
 import com.aqishi.toolbox.feature.codec.domain.UnescapeException;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
@@ -446,7 +449,7 @@ public class TextEscapePanel extends ToolPanel implements ManagedResourceOwner {
         acronymCheck.setToolTipText(I18n.get("tool.textescape.naming.acronyms.tip"));
 
         Card inputCard = Card.flush(I18n.get("tool.textescape.naming.card.input"));
-        inputCard.setContent(Fields.scroll(namingInput));
+        inputCard.setContent(CodeEditor.wrap(namingInput, false));
         inputCard.addHeaderAction(acronymCheck);
 
         styleModel = new DefaultTableModel(new Object[]{
@@ -458,8 +461,7 @@ public class TextEscapePanel extends ToolPanel implements ManagedResourceOwner {
             }
         };
         styleTable = new JTable(styleModel);
-        styleTable.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
-        styleTable.setFillsViewportHeight(true);
+        Tables.style(styleTable);
         styleTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         styleTable.getColumnModel().getColumn(0).setPreferredWidth(170);
         styleTable.getColumnModel().getColumn(1).setPreferredWidth(260);
@@ -473,8 +475,8 @@ public class TextEscapePanel extends ToolPanel implements ManagedResourceOwner {
             }
         });
 
-        namingStatus = Fields.caption(I18n.get("tool.textescape.naming.status.firstLine"));
-        JButton copyStyleBtn = Buttons.snug(I18n.get("tool.textescape.btn.copy"));
+        namingStatus = Fields.caption(I18n.get("codec.kit.escape.liveStyles"));
+        JButton copyStyleBtn = Buttons.snug(I18n.get("tool.textescape.btn.copy"), WorkbenchIcons.copy());
         copyStyleBtn.addActionListener(event -> copySelectedStyle());
         Card tableCard = Card.flush(I18n.get("tool.textescape.naming.card.styles"));
         tableCard.setContent(Fields.scroll(styleTable));
@@ -488,15 +490,10 @@ public class TextEscapePanel extends ToolPanel implements ManagedResourceOwner {
         batchStyleCombo = Fields.combo(styleLabels, 220);
         batchOutput = Fields.output(8, 24);
         batchOutput.setLineWrap(false);
-        JButton copyBatchBtn = Buttons.snug(I18n.get("tool.textescape.btn.copy"));
-        copyBatchBtn.addActionListener(event -> {
-            String text = batchOutput.getText();
-            if (text != null && !text.isEmpty()) {
-                UIUtils.copyToClipboard(text);
-            }
-        });
+        JButton copyBatchBtn = Buttons.snug(I18n.get("tool.textescape.btn.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBatchBtn, batchOutput::getText, null);
         Card batchCard = Card.flush(I18n.get("tool.textescape.naming.card.batch"));
-        batchCard.setContent(Fields.scroll(batchOutput));
+        batchCard.setContent(CodeEditor.wrap(batchOutput, false));
         batchCard.addHeaderAction(Fields.label(I18n.get("tool.textescape.naming.convertAllTo")));
         batchCard.addHeaderAction(batchStyleCombo);
         batchCard.addHeaderAction(copyBatchBtn);
@@ -507,6 +504,7 @@ public class TextEscapePanel extends ToolPanel implements ManagedResourceOwner {
         namingTimer = new Timer(LIVE_DELAY_MS / 2, event -> refreshNaming());
         namingTimer.setRepeats(false);
         namingInput.getDocument().addDocumentListener(onChange(namingTimer::restart));
+        namingInput.addCaretListener(event -> namingTimer.restart());
         acronymCheck.addActionListener(event -> refreshNaming());
         batchStyleCombo.addActionListener(event -> refreshNaming());
         return tab;
@@ -514,25 +512,31 @@ public class TextEscapePanel extends ToolPanel implements ManagedResourceOwner {
 
     private void refreshNaming() {
         boolean acronyms = acronymCheck.isSelected();
-        String[] lines = namingInput.getText().split("\\R", -1);
+        String fullText = namingInput.getText();
+        String[] lines = fullText.split("\\R", -1);
 
-        String first = null;
-        for (String line : lines) {
-            if (!line.trim().isEmpty()) {
-                first = line.trim();
-                break;
+        // 优先提取光标所在行的标识符；若当前行为空则回退到首条非空行
+        int[] pos = lineAndColumn(fullText, Math.min(namingInput.getCaretPosition(), fullText.length()));
+        int caretLineIdx = Math.max(0, Math.min(pos[0] - 1, lines.length - 1));
+        String activeLine = lines.length > 0 && !lines[caretLineIdx].trim().isEmpty() ? lines[caretLineIdx].trim() : null;
+        if (activeLine == null) {
+            for (String line : lines) {
+                if (!line.trim().isEmpty()) {
+                    activeLine = line.trim();
+                    break;
+                }
             }
         }
         int selected = styleTable.getSelectedRow();
         styleModel.setRowCount(0);
-        if (first != null) {
+        if (activeLine != null) {
             for (NamingStyle style : STYLES) {
-                styleModel.addRow(new Object[]{styleLabel(style), NamingConverter.convert(first, style, acronyms)});
+                styleModel.addRow(new Object[]{styleLabel(style), NamingConverter.convert(activeLine, style, acronyms)});
             }
             if (selected >= 0 && selected < styleModel.getRowCount()) {
                 styleTable.setRowSelectionInterval(selected, selected);
             }
-            namingStatus.setText(I18n.get("tool.textescape.naming.status.source", first));
+            namingStatus.setText(I18n.get("tool.textescape.naming.status.source", activeLine));
         } else {
             namingStatus.setText(I18n.get("tool.textescape.naming.status.firstLine"));
         }

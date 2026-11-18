@@ -65,15 +65,17 @@ public class TransparentOverlayWindow extends JWindow {
                     repaint();
                 }
 
-                // 如果已经没有线条，则在置顶层隐藏自己，避免潜在的鼠标遮挡
+                // 如果已经没有线条，则在置顶层隐藏自己并停止定时器，避免后台无效空转
                 synchronized (segments) {
-                    if (segments.isEmpty() && isShowing()) {
-                        setVisible(false);
+                    if (segments.isEmpty()) {
+                        fadeTimer.stop();
+                        if (isShowing()) {
+                            setVisible(false);
+                        }
                     }
                 }
             }
         });
-        fadeTimer.start();
     }
 
     /**
@@ -87,6 +89,9 @@ public class TransparentOverlayWindow extends JWindow {
 
         synchronized (segments) {
             segments.add(new LineSegment(new Point(sx1, sy1), new Point(sx2, sy2), color, thickness));
+            if (!fadeTimer.isRunning()) {
+                fadeTimer.start();
+            }
             if (!isShowing()) {
                 setVisible(true);
                 toFront();
@@ -101,6 +106,7 @@ public class TransparentOverlayWindow extends JWindow {
     public void clearLines() {
         synchronized (segments) {
             segments.clear();
+            fadeTimer.stop();
         }
         repaint();
         setVisible(false);

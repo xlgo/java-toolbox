@@ -30,7 +30,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
     private final LinkedHashMap<String, ScanProfile> profiles;
     private final Map<String, JCheckBox> presetChecks = new LinkedHashMap<>(),
             userChecks = new LinkedHashMap<>();
-    private final ExecutorService io = DaemonThreads.single("portscan-ui-io");
+    private ExecutorService io;
     private final Path cacheDirectory;
     private JTextField hostField, customRangeField, excludeTargets, excludePorts, searchField;
     private JCheckBox includeEdges;
@@ -124,8 +124,27 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
         refreshProfiles(null);
         updateActions();
         timer = new javax.swing.Timer(150, e -> poll());
-        timer.start();
+        Timers.bindToShowing(root, timer, this::active, this::poll);
         return root;
+    }
+
+    private synchronized ExecutorService io() {
+        if (io == null) {
+            io = DaemonThreads.single("portscan-ui-io");
+        }
+        return io;
+    }
+
+    private JButton quickPortButton(String i18nKey, String ports) {
+        JButton btn = Buttons.snug(I18n.get(i18nKey));
+        btn.setToolTipText(ports);
+        btn.addActionListener(e -> {
+            if (!active() && !exporting && customRangeField != null) {
+                customRangeField.setText(ports);
+                preview();
+            }
+        });
+        return btn;
     }
 
     private Card configCard() {
@@ -190,6 +209,14 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
         FormGrid form = new FormGrid();
         form.row(t("targets"), hostField, Layouts.wrapRow(batchBtn, importTargetsBtn));
         form.row(t("customPorts"), customRangeField, configBtn);
+        form.fullRow(Layouts.wrapRow(
+                Tokens.SPACE_XS,
+                Tokens.SPACE_XS,
+                Fields.caption(I18n.get("network.kit.net.quickPorts")),
+                quickPortButton("network.kit.net.webPorts", "80,443,8080,8443"),
+                quickPortButton("network.kit.net.dbPorts", "3306,5432,6379,27017"),
+                quickPortButton("network.kit.net.mqPorts", "5672,9092,1883"),
+                quickPortButton("network.kit.net.remotePorts", "22,3389,5900")));
         form.row(t("profiles"), Layouts.wrapRow(profileCombo, saveProfileBtn, deleteProfileBtn));
         planLabel = Fields.caption(t("targetHint"));
         form.fullRow(planLabel);
@@ -204,6 +231,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
     private Card hostCard() {
         hostModel = readOnly(t("host"), t("probed"), t("open"), t("errors"));
         hostTable = new JTable(hostModel);
+        Tables.style(hostTable);
         hostTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
         for (int i = 0; i < 4; i++)
             hostTable.getColumnModel().getColumn(i).setPreferredWidth(i == 0 ? 190 : 70);
@@ -226,7 +254,6 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
                     }
                 });
         hostTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        hostTable.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
         hostTable
                 .getSelectionModel()
                 .addListSelectionListener(
@@ -319,13 +346,49 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
                         t("service"),
                         t("detail"));
         resultTable = new JTable(resultTableModel);
+        Tables.style(resultTable);
         resultTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         resultTable.getSelectionModel().addListSelectionListener(e -> updateActions());
-        resultTable.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
         resultTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
         int[] widths = {160, 160, 65, 65, 120, 100, 170, 300};
         for (int i = 0; i < widths.length; i++)
             resultTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+        JPopupMenu resultMenu = new JPopupMenu();
+        JMenuItem copyEndpointItem = new JMenuItem(t("copy") + " (IP:Port)");
+        copyEndpointItem.addActionListener(e -> {
+            int row = resultTable.getSelectedRow();
+            if (row >= 0 && row < visibleResults.size()) {
+                ProbeOutcome selected = visibleResults.get(row);
+                UIUtils.copyToClipboard(selected.ip() + ":" + selected.port());
+                if (statusLabel != null) {
+                    statusLabel.setText(I18n.get("kit.editor.copied"));
+                }
+            }
+        });
+        JMenuItem diagnoseItem = new JMenuItem(t("diagnose"));
+        diagnoseItem.addActionListener(e -> diagnoseSelected());
+        resultMenu.add(copyEndpointItem);
+        resultMenu.add(diagnoseItem);
+        resultTable.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mousePressed(java.awt.event.MouseEvent e) { selectRowOnPopup(e); }
+            @Override
+            public void mouseReleased(java.awt.event.MouseEvent e) { selectRowOnPopup(e); }
+            private void selectRowOnPopup(java.awt.event.MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    int r = resultTable.rowAtPoint(e.getPoint());
+                    if (r >= 0 && r < visibleResults.size()) {
+                        resultTable.setRowSelectionInterval(r, r);
+                        diagnoseItem.setEnabled(!active()
+                                && visibleResults.get(r).state() == ProbeOutcome.State.OPEN);
+                    } else {
+                        diagnoseItem.setEnabled(false);
+                    }
+                    copyEndpointItem.setEnabled(r >= 0 && r < visibleResults.size());
+                }
+            }
+        });
+        resultTable.setComponentPopupMenu(resultMenu);
         previousBtn = Buttons.secondary(t("previous"));
         previousBtn.addActionListener(
                 e -> {
@@ -718,7 +781,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
         importing = true;
         long ticket = generation;
         updateActions();
-        io.execute(
+        io().execute(
                 () -> {
                     String text = null;
                     Exception failure = null;
@@ -821,6 +884,20 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
         if (closed || active() || row < 0 || row >= visibleResults.size()) return;
         ProbeOutcome selected = visibleResults.get(row);
         if (selected.state() != ProbeOutcome.State.OPEN) return;
+        int timeoutMs = session == null ? 5000 : session.plan().settings().timeoutMillis();
+        com.aqishi.toolbox.ui.MainFrame frame = com.aqishi.toolbox.ui.MainFrame.getMainFrame(getView());
+        if (frame != null) {
+            ToolPanel target = frame.findTool(ToolCatalog.NET_DIAGNOSTICS.getId());
+            if (target instanceof com.aqishi.toolbox.catalog.LazyToolPanel lazy) {
+                target = lazy.resolveDelegate();
+            }
+            if (target instanceof NetDiagnosticsPanel panel) {
+                panel.getView();
+                panel.useEndpoint(selected.ip(), selected.port(), selected.source(), timeoutMs);
+                frame.selectTool(ToolCatalog.NET_DIAGNOSTICS.getId());
+                return;
+            }
+        }
         NetDiagnosticsPanel diagnostic = new NetDiagnosticsPanel();
         JDialog dialog =
                 new JDialog(
@@ -834,7 +911,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
                 selected.ip(),
                 selected.port(),
                 selected.source(),
-                session == null ? 5000 : session.plan().settings().timeoutMillis());
+                timeoutMs);
         JButton done = Buttons.primary(t("done"));
         done.addActionListener(e -> dialog.dispose());
         content.add(Layouts.wrapRow(done), BorderLayout.SOUTH);
@@ -944,7 +1021,8 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
                         plan.settings().perHost(),
                         "rate",
                         plan.settings().rate());
-        io.execute(
+        if (timer != null && !timer.isRunning()) timer.start();
+        io().execute(
                 () -> {
                     if (previous != null) previous.close();
                     ScanSession created = null;
@@ -961,6 +1039,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
                                 if (closed || ticket != generation || cancelPreparation) {
                                     if (ready != null) ioCleanup(ready);
                                     preparing = false;
+                                    if (timer != null && !active()) timer.stop();
                                     if (!closed) {
                                         statusLabel.setText(t("cancelled"));
                                         updateActions();
@@ -969,12 +1048,14 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
                                 }
                                 preparing = false;
                                 if (error != null) {
+                                    if (timer != null && !active()) timer.stop();
                                     showError(error);
                                     updateActions();
                                     return;
                                 }
                                 session = ready;
                                 ready.start();
+                                if (timer != null && !timer.isRunning()) timer.start();
                                 updateFilter();
                                 updateActions();
                             });
@@ -1048,6 +1129,11 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
             refreshPage();
         }
         updateActions();
+        if (progress.finished() && !active() && timer != null && timer.isRunning()) {
+            lastStored = progress.stored();
+            refreshPage();
+            timer.stop();
+        }
     }
 
     private void updateFilter() {
@@ -1074,7 +1160,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
         long ticket = generation, start = offset;
         Filter filter = activeFilter;
         String preservedHost = selectedHost;
-        io.execute(
+        io().execute(
                 () -> {
                     ScanResultRepository.Page page = null;
                     List<ScanResultRepository.Host> hosts = List.of();
@@ -1183,7 +1269,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
         ScanSession current = session;
         long ticket = generation;
         Filter filter = activeFilter;
-        io.execute(
+        io().execute(
                 () -> {
                     try {
                         String text = current.repository().copyOpen(filter, 1024 * 1024);
@@ -1239,7 +1325,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
                         filter.search()));
         exporting = true;
         updateActions();
-        io.execute(
+        io().execute(
                 () -> {
                     Path temporary = null;
                     long count = 0;
@@ -1336,7 +1422,7 @@ public class PortScannerPanel extends ToolPanel implements ManagedResourceOwner 
         cancelPreparation = true;
         if (timer != null) timer.stop();
         if (session != null) ioCleanup(session);
-        io.shutdown();
+        if (io != null) io.shutdown();
         SwingUtilities.invokeLater(
                 () -> {
                     if (settingsDialog != null) settingsDialog.dispose();

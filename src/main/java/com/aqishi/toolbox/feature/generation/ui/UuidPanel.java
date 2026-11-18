@@ -1,84 +1,103 @@
 package com.aqishi.toolbox.feature.generation.ui;
 
-import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
+import com.aqishi.toolbox.ui.MainFrame;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Timers;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
 import java.awt.*;
-import java.awt.datatransfer.StringSelection;
+import java.util.Locale;
 import java.util.UUID;
 
 /**
- * UUID 生成面板：批量生成、可选去横线、可选大写、一键复制。
+ * 批量 UUID 生成面板：支持去连字符、大小写切换、无弹窗复制及跳转分布式 ID 工具箱。
  */
-public class UuidPanel {
+public class UuidPanel implements ManagedResourceOwner {
 
-    public UuidPanel() {
-    }
+    private Timers.Debouncer debouncer;
 
     public JComponent build() {
         JPanel root = Layouts.page();
+        StatusStrip statusStrip = new StatusStrip();
 
-        JSpinner count = Fields.spinner(5, 1, 1000, 1);
-        JCheckBox noDash = Fields.check("去横线", false);
-        JCheckBox upper = Fields.check("大写", false);
+        JSpinner countSpinner = Fields.spinner(5, 1, 1000, 1);
+        JCheckBox noDash = Fields.check(I18n.get("gen.kit.uuid.noHyphen"), false);
+        JCheckBox upper = Fields.check(I18n.get("gen.kit.uuid.uppercase"), false);
 
-        // 微调器自身宽度固定，用 BorderLayout.WEST 兜住，避免被表单列拉成整行宽
         JPanel countWrap = Layouts.box();
-        countWrap.add(count, BorderLayout.WEST);
-
-        JPanel switches = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_MD, 0));
-        switches.setOpaque(false);
-        switches.add(noDash);
-        switches.add(upper);
+        countWrap.add(countSpinner, BorderLayout.WEST);
 
         FormGrid form = new FormGrid();
-        form.row("数量", countWrap);
-        form.fullRow(switches);
+        form.row(I18n.get("gen.kit.uuid.count"), countWrap);
+        form.fullRow(Layouts.wrapRow(noDash, upper));
 
-        // 主操作提到卡片标题栏：配置只有两行，单独留一条按钮行会把结果区无谓地往下推
-        JButton gen = Buttons.primary("生成");
-        Card config = Card.titled("生成选项");
+        JButton genBtn = Buttons.primary(I18n.get("gen.kit.uuid.generate"), WorkbenchIcons.refresh());
+        JButton openToolkitBtn = Buttons.ghost(I18n.get("gen.kit.uuid.openToolkit"));
+
+        Card config = Card.titled(I18n.get("gen.kit.data.tabUuid"));
         config.setContent(form);
-        config.addHeaderAction(gen);
+        config.addHeaderAction(openToolkitBtn);
+        config.addHeaderAction(genBtn);
 
-        // 行数只作为首选高度的下限，取小值让窄窗口下短列表不会平白出现滚动条
-        JTextArea out = Fields.output(8, 36);
-        JButton copyAll = Buttons.ghost("全部复制");
-        Card result = Card.flush("UUID 列表");
-        result.setContent(Fields.scroll(out));
+        JTextArea out = Fields.output(10, 40);
+        JButton copyAll = Buttons.secondary(I18n.get("tool.idtoolkit.btn.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyAll, out::getText, statusStrip);
+
+        Card result = Card.flush("UUID");
         result.addHeaderAction(copyAll);
+        result.setContent(CodeEditor.wrap(out, true));
 
-        // 配置固定高度贴顶，列表吸收剩余高度：批量 1000 条时才有足够的展开空间
         root.add(config, BorderLayout.NORTH);
         root.add(result, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         Runnable generate = () -> {
-            int n = (Integer) count.getValue();
-            StringBuilder sb = new StringBuilder();
+            int n = ((Number) countSpinner.getValue()).intValue();
+            boolean dashless = noDash.isSelected();
+            boolean isUpper = upper.isSelected();
+            StringBuilder sb = new StringBuilder(n * 38);
             for (int i = 0; i < n; i++) {
+                if (i > 0) sb.append('\n');
                 String u = UUID.randomUUID().toString();
-                if (noDash.isSelected()) u = u.replace("-", "");
-                if (upper.isSelected()) u = u.toUpperCase();
-                sb.append(u).append('\n');
+                if (dashless) u = u.replace("-", "");
+                if (isUpper) u = u.toUpperCase(Locale.ROOT);
+                sb.append(u);
             }
             out.setText(sb.toString());
+            out.setCaretPosition(0);
+            statusStrip.info(I18n.get("tool.idtoolkit.gen.status.done", String.valueOf(n)));
         };
-        gen.addActionListener(e -> generate.run());
-        generate.run();
 
-        copyAll.addActionListener(e -> {
-            StringSelection sel = new StringSelection(out.getText());
-            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(sel, null);
-            UIUtils.info(root, "已复制到剪贴板");
+        debouncer = new Timers.Debouncer(90, generate);
+        countSpinner.addChangeListener(e -> debouncer.trigger());
+        noDash.addActionListener(e -> debouncer.trigger());
+        upper.addActionListener(e -> debouncer.trigger());
+        genBtn.addActionListener(e -> generate.run());
+        openToolkitBtn.addActionListener(e -> {
+            Window ancestor = SwingUtilities.getWindowAncestor(root);
+            if (ancestor instanceof MainFrame frame) {
+                frame.selectTool(ToolCatalog.ID_TOOLKIT.getId());
+            }
         });
 
+        generate.run();
         return root;
+    }
+
+    @Override
+    public void closeResources() {
+        if (debouncer != null) {
+            debouncer.cancel();
+        }
     }
 }

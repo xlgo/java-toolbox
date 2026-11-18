@@ -5,6 +5,7 @@ import com.aqishi.toolbox.feature.network.domain.BenchRequest;
 import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
+import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.I18n;
 
@@ -75,12 +76,7 @@ final class BenchLoadForm {
     }
 
     private static JPanel row(Component... children) {
-        JPanel panel = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        panel.setOpaque(false);
-        for (Component child : children) {
-            panel.add(child);
-        }
-        return panel;
+        return Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS, children);
     }
 
     private void syncMode() {

@@ -1,9 +1,11 @@
 package com.aqishi.toolbox.feature.cloud.ui;
 
 import com.aqishi.toolbox.feature.cloud.domain.StreamingUtf8Decoder;
+import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.UIUtils;
 import com.jediterm.terminal.Questioner;
+import com.jediterm.terminal.TerminalColor;
 import com.jediterm.terminal.TtyConnector;
 import com.jediterm.terminal.ui.JediTermWidget;
 import com.jediterm.terminal.ui.settings.DefaultSettingsProvider;
@@ -30,7 +32,7 @@ final class K8sExecTerminal {
                      String ns, String podName, String containerName) {
         Window ancestor = parent == null ? null : SwingUtilities.getWindowAncestor(parent);
         JDialog dialog = new JDialog(ancestor instanceof Frame ? (Frame) ancestor : (Frame) null,
-                "容器控制台 (Exec) - " + podName + " / " + containerName, true);
+                "容器控制台 (Exec) - " + podName + " / " + containerName, false);
         dialog.setSize(850, 520);
         dialog.setLocationRelativeTo(ancestor);
         dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
@@ -163,7 +165,23 @@ final class K8sExecTerminal {
         DefaultSettingsProvider settingsProvider = new DefaultSettingsProvider() {
             @Override
             public Font getTerminalFont() {
-                return new Font("Monospaced", Font.PLAIN, 14);
+                return Tokens.fontMono().deriveFont(Font.PLAIN, 14f);
+            }
+
+            @Override
+            public TerminalColor getDefaultBackground() {
+                return new TerminalColor(() -> {
+                    Color c = Tokens.cardBackground();
+                    return new com.jediterm.core.Color(c.getRed(), c.getGreen(), c.getBlue());
+                });
+            }
+
+            @Override
+            public TerminalColor getDefaultForeground() {
+                return new TerminalColor(() -> {
+                    Color c = Tokens.foreground();
+                    return new com.jediterm.core.Color(c.getRed(), c.getGreen(), c.getBlue());
+                });
             }
 
             @Override

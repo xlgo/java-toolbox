@@ -15,11 +15,15 @@ import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
@@ -29,6 +33,8 @@ import javax.swing.event.DocumentListener;
 import javax.swing.table.AbstractTableModel;
 import java.awt.*;
 import java.awt.event.MouseEvent;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -105,12 +111,13 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
     private static final String CARD_NANOID = "nanoid";
     private static final String CARD_NONE = "none";
 
-    private final UuidCodec uuidCodec = new UuidCodec();
-    private final UlidCodec ulidCodec = new UlidCodec();
-    private final ObjectIdCodec objectIdCodec = new ObjectIdCodec();
-    private final KsuidCodec ksuidCodec = new KsuidCodec();
-    private final NanoIdGenerator nanoIdGenerator = new NanoIdGenerator();
-    private final List<SnowflakeLayout.Preset> knownPresets = SnowflakeLayout.Preset.known();
+    private UuidCodec uuidCodec;
+    private UlidCodec ulidCodec;
+    private ObjectIdCodec objectIdCodec;
+    private KsuidCodec ksuidCodec;
+    private NanoIdGenerator nanoIdGenerator;
+    private List<SnowflakeLayout.Preset> knownPresets;
+    private StatusStrip statusStrip;
 
     // ---------------------------------------------------------------- 解码页
     private JTextArea decodeInput;
@@ -183,10 +190,18 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         super(Objects.requireNonNull(descriptor, "descriptor"));
     }
 
+    private UuidCodec uuidCodec() { return uuidCodec == null ? (uuidCodec = new UuidCodec()) : uuidCodec; }
+    private UlidCodec ulidCodec() { return ulidCodec == null ? (ulidCodec = new UlidCodec()) : ulidCodec; }
+    private ObjectIdCodec objectIdCodec() { return objectIdCodec == null ? (objectIdCodec = new ObjectIdCodec()) : objectIdCodec; }
+    private KsuidCodec ksuidCodec() { return ksuidCodec == null ? (ksuidCodec = new KsuidCodec()) : ksuidCodec; }
+    private NanoIdGenerator nanoIdGenerator() { return nanoIdGenerator == null ? (nanoIdGenerator = new NanoIdGenerator()) : nanoIdGenerator; }
+    private List<SnowflakeLayout.Preset> knownPresets() { return knownPresets == null ? (knownPresets = SnowflakeLayout.Preset.known()) : knownPresets; }
+
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
         root.setBorder(KitBorders.padding(4));
+        statusStrip = new StatusStrip();
 
         // 生成页的「自定义布局」引用布局页状态，所以布局页先构建
         JComponent decodeTab = buildDecodeTab();
@@ -201,6 +216,7 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         tabs.addTab(I18n.get("tool.idtoolkit.tab.generate"), generateTab);
         tabs.addTab(I18n.get("tool.idtoolkit.tab.layout"), layoutTab);
         root.add(tabs, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         return root;
     }
 
@@ -226,9 +242,8 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         inputCard.addHeaderAction(clearBtn);
 
         decodeTable = new JTable(decodeModel);
-        decodeTable.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
+        Tables.style(decodeTable);
         decodeTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        decodeTable.setFillsViewportHeight(true);
         int[] widths = {220, 170, 170, 200, 120, 220};
         for (int i = 0; i < widths.length; i++) {
             decodeTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
@@ -242,8 +257,9 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         decodeDetail = Fields.output(10, 30);
         decodeDetail.setLineWrap(false);
         JButton copyDetail = Buttons.snug(I18n.get("tool.idtoolkit.btn.copy"));
+        Buttons.bindCopy(copyDetail, decodeDetail::getText, statusStrip);
         Card detailCard = Card.flush(I18n.get("tool.idtoolkit.decode.card.detail"));
-        detailCard.setContent(Fields.scroll(decodeDetail));
+        detailCard.setContent(CodeEditor.wrap(decodeDetail, false));
         detailCard.addHeaderAction(copyDetail);
 
         JPanel page = Layouts.box(0, Tokens.SPACE_MD);
@@ -272,7 +288,6 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         });
         exampleBtn.addActionListener(event -> decodeInput.setText(EXAMPLES));
         clearBtn.addActionListener(event -> decodeInput.setText(""));
-        copyDetail.addActionListener(event -> copy(decodeDetail.getText()));
         return page;
     }
 
@@ -707,11 +722,12 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         genNoHyphens = Fields.check(I18n.get("tool.idtoolkit.gen.noHyphens"), false);
 
         // 雪花：预设 + 节点字段
-        String[] presetLabels = new String[knownPresets.size() + 1];
-        for (int i = 0; i < knownPresets.size(); i++) {
-            presetLabels[i] = presetLabel(knownPresets.get(i));
+        List<SnowflakeLayout.Preset> presets = knownPresets();
+        String[] presetLabels = new String[presets.size() + 1];
+        for (int i = 0; i < presets.size(); i++) {
+            presetLabels[i] = presetLabel(presets.get(i));
         }
-        presetLabels[knownPresets.size()] = I18n.get("tool.idtoolkit.gen.customLayout");
+        presetLabels[presets.size()] = I18n.get("tool.idtoolkit.gen.customLayout");
         genPresetCombo = Fields.combo(presetLabels);
         genNodeHost = Layouts.wrapRow();
         genSnowflakeCaption = Fields.caption("");
@@ -784,10 +800,13 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         genOutput.setLineWrap(false);
         genStatus = Fields.caption("");
         JButton copyBtn = Buttons.snug(I18n.get("tool.idtoolkit.btn.copy"));
+        JButton saveBtn = Buttons.snug(I18n.get("gen.kit.id.saveFile"));
         JButton clearBtn = Buttons.snug(I18n.get("tool.idtoolkit.btn.clear"));
+        Buttons.bindCopy(copyBtn, genOutput::getText, statusStrip);
         Card output = Card.flush(I18n.get("tool.idtoolkit.gen.card.output"));
-        output.setContent(Fields.scroll(genOutput));
+        output.setContent(CodeEditor.wrap(genOutput, false));
         output.addHeaderAction(genStatus);
+        output.addHeaderAction(saveBtn);
         output.addHeaderAction(copyBtn);
         output.addHeaderAction(clearBtn);
 
@@ -803,7 +822,7 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         genAlphabet.getDocument().addDocumentListener(onChange(this::updateNanoCaption));
         genNanoSize.addChangeListener(event -> updateNanoCaption());
         genButton.addActionListener(event -> generate());
-        copyBtn.addActionListener(event -> copy(genOutput.getText()));
+        saveBtn.addActionListener(event -> saveGeneratedToFile(page));
         clearBtn.addActionListener(event -> {
             genOutput.setText("");
             genStatus.setText("");
@@ -872,9 +891,10 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
 
     /** 生成页当前选中的雪花布局；选「自定义」且布局页配置非法时为 null */
     private SnowflakeLayout selectedGenerateLayout() {
+        List<SnowflakeLayout.Preset> presets = knownPresets();
         int index = genPresetCombo.getSelectedIndex();
-        if (index >= 0 && index < knownPresets.size()) {
-            return knownPresets.get(index).layout();
+        if (index >= 0 && index < presets.size()) {
+            return presets.get(index).layout();
         }
         return currentLayout;
     }
@@ -997,13 +1017,13 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
                 return () -> repeat(count, () -> Long.toString(generator.next()));
             }
             case UUID_V4:
-                return () -> repeat(count, () -> UuidCodec.format(uuidCodec.v4(), upper, hyphens));
+                return () -> repeat(count, () -> UuidCodec.format(uuidCodec().v4(), upper, hyphens));
             case UUID_V7:
-                return () -> repeat(count, () -> UuidCodec.format(uuidCodec.v7(), upper, hyphens));
+                return () -> repeat(count, () -> UuidCodec.format(uuidCodec().v7(), upper, hyphens));
             case UUID_V1:
-                return () -> repeat(count, () -> UuidCodec.format(uuidCodec.v1(), upper, hyphens));
+                return () -> repeat(count, () -> UuidCodec.format(uuidCodec().v1(), upper, hyphens));
             case UUID_V6:
-                return () -> repeat(count, () -> UuidCodec.format(uuidCodec.v6(), upper, hyphens));
+                return () -> repeat(count, () -> UuidCodec.format(uuidCodec().v6(), upper, hyphens));
             case UUID_V5:
             case UUID_V3: {
                 UUID namespace = resolveNamespace();
@@ -1029,20 +1049,20 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
             }
             case ULID: {
                 boolean monotonic = genMonotonic.isSelected();
-                return () -> repeat(count, monotonic ? ulidCodec::generateMonotonic : ulidCodec::generate);
+                return () -> repeat(count, monotonic ? ulidCodec()::generateMonotonic : ulidCodec()::generate);
             }
             case OBJECT_ID:
                 return () -> repeat(count, () -> {
-                    String id = objectIdCodec.generate();
+                    String id = objectIdCodec().generate();
                     return upper ? id.toUpperCase(Locale.ROOT) : id;
                 });
             case KSUID:
-                return () -> repeat(count, ksuidCodec::generate);
+                return () -> repeat(count, ksuidCodec()::generate);
             default: {
                 String alphabet = genAlphabet.getText();
                 int size = ((Number) genNanoSize.getValue()).intValue();
                 NanoIdGenerator.validate(alphabet, size);
-                return () -> repeat(count, () -> nanoIdGenerator.generate(alphabet, size));
+                return () -> repeat(count, () -> nanoIdGenerator().generate(alphabet, size));
             }
         }
     }
@@ -1177,7 +1197,7 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         nowBtn.addActionListener(event ->
                 encodeInstantField.setText(Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()));
         encodeBtn.addActionListener(event -> encode());
-        copyResult.addActionListener(event -> copy(encodeResultField.getText()));
+        Buttons.bindCopy(copyResult, encodeResultField::getText, statusStrip);
         layoutDecodeField.getDocument().addDocumentListener(onChange(this::decodeWithLayout));
 
         JPanel page = Layouts.box();
@@ -1275,7 +1295,7 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         updateCapacity(layout, error);
         rebuildEncodeFields(layout);
         decodeWithLayout();
-        if (genPresetCombo != null && genPresetCombo.getSelectedIndex() == knownPresets.size()) {
+        if (genPresetCombo != null && genPresetCombo.getSelectedIndex() == knownPresets().size()) {
             rebuildGenerateNodeFields();
         }
     }
@@ -1468,6 +1488,26 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         }
     }
 
+    private void saveGeneratedToFile(Component parent) {
+        String content = genOutput == null ? "" : genOutput.getText();
+        if (content.isEmpty()) {
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new java.io.File("ids.txt"));
+        if (chooser.showSaveDialog(parent) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        java.io.File selected = chooser.getSelectedFile();
+        try {
+            Files.writeString(selected.toPath(), content, StandardCharsets.UTF_8);
+            statusStrip.success(selected.getName());
+        } catch (java.io.IOException ex) {
+            Errors.ignored("IdToolkitPanel.saveGeneratedToFile", ex);
+            statusStrip.error(String.valueOf(ex.getMessage()));
+        }
+    }
+
     private static void setStatus(JLabel label, String text, Color color) {
         label.setText(text);
         label.setForeground(color);
@@ -1528,6 +1568,9 @@ public class IdToolkitPanel extends ToolPanel implements ManagedResourceOwner {
         SwingWorker<List<String>, Void> worker = genWorker;
         if (worker != null && !worker.isDone()) {
             worker.cancel(true);
+        }
+        if (diagram != null) {
+            ToolTipManager.sharedInstance().unregisterComponent(diagram);
         }
     }
 

@@ -6,15 +6,10 @@ import com.aqishi.toolbox.feature.network.domain.NetDiagnosticsService;
 import com.aqishi.toolbox.feature.network.domain.ScanTargetParser;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.FormGrid;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
@@ -32,15 +27,16 @@ import java.util.function.Supplier;
 /**
  * DNS / TLS / HTTP 诊断面板。
  *
- * <p>三个页签共用一个「目标」输入：查域名、看证书、测耗时通常是同一个排查动作的三步，
- * 换页签时不必把主机名再敲一遍。</p>
+ * <p>三个页签共用独立超时控件同步（修复单实例 Spinner 仅在最后添加的页签可见的问题），
+ * 主执行与取消按钮置顶于可折叠配置卡 Header，配合状态栏与无弹窗复制实现清晰高效的排查流。</p>
  */
 public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwner {
 
     private static final DateTimeFormatter TIMESTAMP_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());
 
-    private final NetDiagnosticsService service;
+    private volatile NetDiagnosticsService service;
+    private StatusStrip statusStrip;
 
     // DNS
     private JTextField dnsHostField;
@@ -50,6 +46,8 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
     private DefaultTableModel dnsModel;
     private JLabel dnsStatusLabel;
     private JButton dnsQueryBtn;
+    private JButton dnsCancelBtn;
+    private JSpinner dnsTimeoutSpinner;
     private final AtomicReference<SwingWorker<?, ?>> dnsWorker = new AtomicReference<>();
 
     // TLS
@@ -59,6 +57,8 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
     private JTextArea tlsReportArea;
     private JLabel tlsStatusLabel;
     private JButton tlsInspectBtn;
+    private JButton tlsCancelBtn;
+    private JSpinner tlsTimeoutSpinner;
     private final AtomicReference<SwingWorker<?, ?>> tlsWorker = new AtomicReference<>();
 
     // HTTP
@@ -69,27 +69,46 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
     private JTextArea httpDetailArea;
     private JLabel httpStatusLabel;
     private JButton httpProbeBtn;
+    private JButton httpCancelBtn;
+    private JSpinner httpTimeoutSpinner;
     private final AtomicReference<SwingWorker<?, ?>> httpWorker = new AtomicReference<>();
 
-    private JSpinner timeoutSpinner;
-
     public NetDiagnosticsPanel() {
-        this(ToolCatalog.NET_DIAGNOSTICS, new NetDiagnosticsService());
+        this(ToolCatalog.NET_DIAGNOSTICS, null);
     }
 
     public NetDiagnosticsPanel(NetDiagnosticsService service) {
-        this(ToolCatalog.NET_DIAGNOSTICS, service);
+        this(ToolCatalog.NET_DIAGNOSTICS, Objects.requireNonNull(service, "service"));
     }
 
     public NetDiagnosticsPanel(ToolDescriptor descriptor, NetDiagnosticsService service) {
         super(Objects.requireNonNull(descriptor, "descriptor"));
-        this.service = Objects.requireNonNull(service, "service");
+        this.service = service;
+    }
+
+    private NetDiagnosticsService getService() {
+        NetDiagnosticsService s = this.service;
+        if (s == null) {
+            synchronized (this) {
+                s = this.service;
+                if (s == null) {
+                    s = new NetDiagnosticsService();
+                    this.service = s;
+                }
+            }
+        }
+        return s;
     }
 
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
-        timeoutSpinner = Fields.spinner(5000, 500, 60000, 500);
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("tool.netdiag.status.ready"));
+
+        dnsTimeoutSpinner = Fields.spinner(5000, 500, 60000, 500);
+        tlsTimeoutSpinner = Fields.spinner(5000, 500, 60000, 500);
+        httpTimeoutSpinner = Fields.spinner(5000, 500, 60000, 500);
 
         JTabbedPane tabs = new JTabbedPane();
         tabs.addTab(I18n.get("tool.netdiag.tab.dns"), buildDnsTab());
@@ -100,6 +119,7 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
         tabs.addChangeListener(event -> syncTarget(tabs.getSelectedIndex()));
 
         root.add(tabs, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         return root;
     }
 
@@ -128,7 +148,10 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
         boolean https = port == 443 || port == 8443;
         httpUrlField.setText((https ? "https://" : "http://")
                 + (ip.contains(":") ? "[" + ip + "]" : ip) + ":" + port + "/");
-        timeoutSpinner.setValue(Math.max(500, Math.min(60000, timeoutMillis)));
+        int clamped = Math.max(500, Math.min(60000, timeoutMillis));
+        dnsTimeoutSpinner.setValue(clamped);
+        tlsTimeoutSpinner.setValue(clamped);
+        httpTimeoutSpinner.setValue(clamped);
     }
 
     // ==========================================
@@ -144,8 +167,7 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
         reverseCheck = Fields.check(I18n.get("tool.netdiag.dns.reverse"), false);
         reverseCheck.setToolTipText(I18n.get("tool.netdiag.dns.reverse.tip"));
 
-        JPanel typesRow = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        typesRow.setOpaque(false);
+        List<JCheckBox> checks = new ArrayList<>();
         recordChecks = new LinkedHashMap<>();
         for (String type : NetDiagnosticsService.RECORD_TYPES) {
             if ("PTR".equals(type)) {
@@ -154,24 +176,26 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
             JCheckBox check = Fields.check(type,
                     NetDiagnosticsService.DEFAULT_RECORD_TYPES.contains(type));
             recordChecks.put(type, check);
-            typesRow.add(check);
+            checks.add(check);
         }
+        JPanel typesRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS, checks.toArray(Component[]::new));
 
-        dnsQueryBtn = Buttons.primary(I18n.get("tool.netdiag.btn.query"));
-        JPanel resolverRow = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        resolverRow.setOpaque(false);
-        resolverRow.add(resolverCombo);
-        resolverRow.add(reverseCheck);
-        resolverRow.add(Fields.label(I18n.get("tool.netdiag.label.timeout")));
-        resolverRow.add(timeoutSpinner);
-        resolverRow.add(dnsQueryBtn);
+        dnsQueryBtn = Buttons.primary(I18n.get("tool.netdiag.btn.query"), WorkbenchIcons.play());
+        dnsCancelBtn = Buttons.ghost(I18n.get("network.kit.cancel"), WorkbenchIcons.stop());
+        dnsCancelBtn.setEnabled(false);
+
+        JPanel resolverRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
+                resolverCombo, reverseCheck,
+                Fields.label(I18n.get("tool.netdiag.label.timeout")), dnsTimeoutSpinner);
 
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.netdiag.label.host"), dnsHostField);
         form.row(I18n.get("tool.netdiag.label.resolver"), resolverRow);
         form.row(I18n.get("tool.netdiag.label.recordTypes"), typesRow);
 
-        Card configCard = Card.titled(I18n.get("tool.netdiag.card.dnsConfig")).setCollapsible(true);
+        Card configCard = Card.collapsible(I18n.get("tool.netdiag.card.dnsConfig"));
+        configCard.addHeaderAction(dnsCancelBtn);
+        configCard.addHeaderAction(dnsQueryBtn);
         configCard.setContent(form);
 
         dnsModel = new DefaultTableModel(new Object[]{
@@ -184,19 +208,20 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
             }
         };
         JTable table = new JTable(dnsModel);
-        table.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
+        Tables.style(table);
         table.getColumnModel().getColumn(0).setMaxWidth(90);
         table.getColumnModel().getColumn(2).setMaxWidth(160);
 
         Card resultCard = Card.flush(I18n.get("tool.netdiag.card.dnsResult"));
         resultCard.setContent(Fields.scroll(table));
         dnsStatusLabel = Fields.caption(I18n.get("tool.netdiag.status.ready"));
-        resultCard.addHeaderAction(dnsStatusLabel);
+        resultCard.addHeaderStatus(dnsStatusLabel);
 
         panel.add(configCard, BorderLayout.NORTH);
         panel.add(resultCard, BorderLayout.CENTER);
 
         dnsQueryBtn.addActionListener(event -> runDnsQuery());
+        dnsCancelBtn.addActionListener(event -> cancelTask(dnsWorker, dnsQueryBtn, dnsCancelBtn, dnsStatusLabel));
         dnsHostField.addActionListener(event -> runDnsQuery());
         return panel;
     }
@@ -204,7 +229,7 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
     private void runDnsQuery() {
         String host = dnsHostField.getText().trim();
         if (host.isEmpty()) {
-            UIUtils.warn(null, I18n.get("tool.netdiag.error.emptyHost"), getLabel());
+            statusStrip.warn(I18n.get("tool.netdiag.error.emptyHost"));
             return;
         }
         List<String> types = new ArrayList<>();
@@ -214,23 +239,27 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
             }
         }
         String resolver = String.valueOf(resolverCombo.getEditor().getItem()).trim();
-        int timeout = timeoutValue();
+        int timeout = ((Number) dnsTimeoutSpinner.getValue()).intValue();
         boolean reverse = reverseCheck.isSelected();
 
         dnsModel.setRowCount(0);
-        runAsync(dnsWorker, dnsQueryBtn, dnsStatusLabel,
+        runAsync(dnsWorker, dnsQueryBtn, dnsCancelBtn, dnsStatusLabel,
                 () -> reverse
-                        ? service.reverseLookup(host, resolver, timeout)
-                        : service.lookup(host, types, resolver, timeout),
+                        ? getService().reverseLookup(host, resolver, timeout)
+                        : getService().lookup(host, types, resolver, timeout),
                 result -> {
                     for (NetDiagnosticsService.DnsRecord record : result.records()) {
                         dnsModel.addRow(new Object[]{record.type(), record.value(), record.source()});
                     }
                     if (result.isSuccess()) {
-                        setStatus(dnsStatusLabel, I18n.get("tool.netdiag.status.dnsDone",
-                                result.records().size(), result.elapsedMs()), Tokens.mutedForeground());
+                        String msg = I18n.get("tool.netdiag.status.dnsDone",
+                                result.records().size(), result.elapsedMs());
+                        setStatus(dnsStatusLabel, msg, Tokens.mutedForeground());
+                        statusStrip.success(msg);
                     } else {
-                        setStatus(dnsStatusLabel, localizeError(result.error()), Tokens.danger());
+                        String err = localizeError(result.error());
+                        setStatus(dnsStatusLabel, err, Tokens.danger());
+                        statusStrip.error(err);
                     }
                 });
     }
@@ -246,36 +275,39 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
         tlsSniField = Fields.mono("");
         tlsSniField.putClientProperty("JTextField.placeholderText",
                 I18n.get("tool.netdiag.placeholder.sni"));
-        tlsInspectBtn = Buttons.primary(I18n.get("tool.netdiag.btn.inspect"));
+        tlsInspectBtn = Buttons.primary(I18n.get("tool.netdiag.btn.inspect"), WorkbenchIcons.play());
+        tlsCancelBtn = Buttons.ghost(I18n.get("network.kit.cancel"), WorkbenchIcons.stop());
+        tlsCancelBtn.setEnabled(false);
 
-        JPanel hostRow = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        hostRow.setOpaque(false);
-        hostRow.add(tlsPortSpinner);
-        hostRow.add(Fields.label(I18n.get("tool.netdiag.label.sni")));
-        hostRow.add(tlsSniField);
-        hostRow.add(tlsInspectBtn);
+        JPanel hostRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
+                tlsPortSpinner,
+                Fields.label(I18n.get("tool.netdiag.label.sni")), tlsSniField,
+                Fields.label(I18n.get("tool.netdiag.label.timeout")), tlsTimeoutSpinner);
 
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.netdiag.label.host"), tlsHostField);
         form.row(I18n.get("tool.netdiag.label.port"), hostRow);
         form.caption(I18n.get("tool.netdiag.caption.tls"));
 
-        Card configCard = Card.titled(I18n.get("tool.netdiag.card.tlsConfig")).setCollapsible(true);
+        Card configCard = Card.collapsible(I18n.get("tool.netdiag.card.tlsConfig"));
+        configCard.addHeaderAction(tlsCancelBtn);
+        configCard.addHeaderAction(tlsInspectBtn);
         configCard.setContent(form);
 
         tlsReportArea = Fields.output(16, 30);
         Card resultCard = Card.flush(I18n.get("tool.netdiag.card.tlsResult"));
-        resultCard.setContent(Fields.scroll(tlsReportArea));
+        resultCard.setContent(CodeEditor.wrap(tlsReportArea, true));
         tlsStatusLabel = Fields.caption(I18n.get("tool.netdiag.status.ready"));
-        JButton copyBtn = Buttons.snug(I18n.get("tool.netdiag.btn.copy"));
-        resultCard.addHeaderAction(tlsStatusLabel);
+        JButton copyBtn = Buttons.snug(I18n.get("tool.netdiag.btn.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, tlsReportArea::getText, statusStrip);
+        resultCard.addHeaderStatus(tlsStatusLabel);
         resultCard.addHeaderAction(copyBtn);
-        copyBtn.addActionListener(event -> copy(tlsReportArea));
 
         panel.add(configCard, BorderLayout.NORTH);
         panel.add(resultCard, BorderLayout.CENTER);
 
         tlsInspectBtn.addActionListener(event -> runTlsInspect());
+        tlsCancelBtn.addActionListener(event -> cancelTask(tlsWorker, tlsInspectBtn, tlsCancelBtn, tlsStatusLabel));
         tlsHostField.addActionListener(event -> runTlsInspect());
         return panel;
     }
@@ -283,27 +315,31 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
     private void runTlsInspect() {
         String host = tlsHostField.getText().trim();
         if (host.isEmpty()) {
-            UIUtils.warn(null, I18n.get("tool.netdiag.error.emptyHost"), getLabel());
+            statusStrip.warn(I18n.get("tool.netdiag.error.emptyHost"));
             return;
         }
         int port = ((Number) tlsPortSpinner.getValue()).intValue();
         String sni = tlsSniField.getText().trim();
-        int timeout = timeoutValue();
+        int timeout = ((Number) tlsTimeoutSpinner.getValue()).intValue();
 
         tlsReportArea.setText("");
-        runAsync(tlsWorker, tlsInspectBtn, tlsStatusLabel,
-                () -> service.inspectTls(host, port, sni, timeout),
+        runAsync(tlsWorker, tlsInspectBtn, tlsCancelBtn, tlsStatusLabel,
+                () -> getService().inspectTls(host, port, sni, timeout),
                 result -> {
                     tlsReportArea.setText(renderTls(result));
                     tlsReportArea.setCaretPosition(0);
                     if (!result.isSuccess()) {
-                        setStatus(tlsStatusLabel, localizeError(result.error()), Tokens.danger());
+                        String err = localizeError(result.error());
+                        setStatus(tlsStatusLabel, err, Tokens.danger());
+                        statusStrip.error(err);
                     } else if (!result.trusted()) {
-                        setStatus(tlsStatusLabel, I18n.get("tool.netdiag.status.untrusted"),
-                                Tokens.warning());
+                        String msg = I18n.get("tool.netdiag.status.untrusted");
+                        setStatus(tlsStatusLabel, msg, Tokens.warning());
+                        statusStrip.warn(msg);
                     } else {
-                        setStatus(tlsStatusLabel, I18n.get("tool.netdiag.status.tlsDone",
-                                result.handshakeMs()), Tokens.success());
+                        String msg = I18n.get("tool.netdiag.status.tlsDone", result.handshakeMs());
+                        setStatus(tlsStatusLabel, msg, Tokens.success());
+                        statusStrip.success(msg);
                     }
                 });
     }
@@ -362,21 +398,23 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
         httpUrlField = Fields.mono("https://example.com");
         httpMethodCombo = Fields.combo(new String[]{"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"});
         httpRedirectSpinner = Fields.spinner(5, 0, 20, 1);
-        httpProbeBtn = Buttons.primary(I18n.get("tool.netdiag.btn.probe"));
+        httpProbeBtn = Buttons.primary(I18n.get("tool.netdiag.btn.probe"), WorkbenchIcons.play());
+        httpCancelBtn = Buttons.ghost(I18n.get("network.kit.cancel"), WorkbenchIcons.stop());
+        httpCancelBtn.setEnabled(false);
 
-        JPanel optionsRow = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        optionsRow.setOpaque(false);
-        optionsRow.add(httpMethodCombo);
-        optionsRow.add(Fields.label(I18n.get("tool.netdiag.label.maxRedirects")));
-        optionsRow.add(httpRedirectSpinner);
-        optionsRow.add(httpProbeBtn);
+        JPanel optionsRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
+                httpMethodCombo,
+                Fields.label(I18n.get("tool.netdiag.label.maxRedirects")), httpRedirectSpinner,
+                Fields.label(I18n.get("tool.netdiag.label.timeout")), httpTimeoutSpinner);
 
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.netdiag.label.url"), httpUrlField);
         form.row(I18n.get("tool.netdiag.label.options"), optionsRow);
         form.caption(I18n.get("tool.netdiag.caption.http"));
 
-        Card configCard = Card.titled(I18n.get("tool.netdiag.card.httpConfig")).setCollapsible(true);
+        Card configCard = Card.collapsible(I18n.get("tool.netdiag.card.httpConfig"));
+        configCard.addHeaderAction(httpCancelBtn);
+        configCard.addHeaderAction(httpProbeBtn);
         configCard.setContent(form);
 
         httpTimingModel = new DefaultTableModel(new Object[]{
@@ -388,25 +426,26 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
             }
         };
         JTable timingTable = new JTable(httpTimingModel);
-        timingTable.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
+        Tables.style(timingTable);
         timingTable.getColumnModel().getColumn(1).setMaxWidth(140);
 
         Card timingCard = Card.flush(I18n.get("tool.netdiag.card.timing"));
         timingCard.setContent(Fields.scroll(timingTable));
         httpStatusLabel = Fields.caption(I18n.get("tool.netdiag.status.ready"));
-        timingCard.addHeaderAction(httpStatusLabel);
+        timingCard.addHeaderStatus(httpStatusLabel);
 
         httpDetailArea = Fields.output(10, 30);
         Card detailCard = Card.flush(I18n.get("tool.netdiag.card.httpDetail"));
-        detailCard.setContent(Fields.scroll(httpDetailArea));
-        JButton copyBtn = Buttons.snug(I18n.get("tool.netdiag.btn.copy"));
+        detailCard.setContent(CodeEditor.wrap(httpDetailArea, true));
+        JButton copyBtn = Buttons.snug(I18n.get("tool.netdiag.btn.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, httpDetailArea::getText, statusStrip);
         detailCard.addHeaderAction(copyBtn);
-        copyBtn.addActionListener(event -> copy(httpDetailArea));
 
         panel.add(configCard, BorderLayout.NORTH);
         panel.add(Layouts.splitHorizontal(timingCard, detailCard, 0.4, 0.4), BorderLayout.CENTER);
 
         httpProbeBtn.addActionListener(event -> runHttpProbe());
+        httpCancelBtn.addActionListener(event -> cancelTask(httpWorker, httpProbeBtn, httpCancelBtn, httpStatusLabel));
         httpUrlField.addActionListener(event -> runHttpProbe());
         return panel;
     }
@@ -414,17 +453,17 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
     private void runHttpProbe() {
         String url = httpUrlField.getText().trim();
         if (url.isEmpty()) {
-            UIUtils.warn(null, I18n.get("tool.netdiag.error.emptyUrl"), getLabel());
+            statusStrip.warn(I18n.get("tool.netdiag.error.emptyUrl"));
             return;
         }
         String method = String.valueOf(httpMethodCombo.getSelectedItem());
         int redirects = ((Number) httpRedirectSpinner.getValue()).intValue();
-        int timeout = timeoutValue();
+        int timeout = ((Number) httpTimeoutSpinner.getValue()).intValue();
 
         httpTimingModel.setRowCount(0);
         httpDetailArea.setText("");
-        runAsync(httpWorker, httpProbeBtn, httpStatusLabel,
-                () -> service.probeHttp(url, method, timeout, redirects),
+        runAsync(httpWorker, httpProbeBtn, httpCancelBtn, httpStatusLabel,
+                () -> getService().probeHttp(url, method, timeout, redirects),
                 result -> {
                     addTiming("tool.netdiag.phase.dns", result.dnsMs());
                     addTiming("tool.netdiag.phase.tcp", result.tcpMs());
@@ -435,11 +474,19 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
                     httpDetailArea.setText(renderHttp(result));
                     httpDetailArea.setCaretPosition(0);
                     if (result.isSuccess()) {
-                        setStatus(httpStatusLabel, I18n.get("tool.netdiag.status.httpDone",
-                                        result.statusCode(), result.totalMs()),
+                        String msg = I18n.get("tool.netdiag.status.httpDone",
+                                result.statusCode(), result.totalMs());
+                        setStatus(httpStatusLabel, msg,
                                 result.statusCode() < 400 ? Tokens.success() : Tokens.warning());
+                        if (result.statusCode() < 400) {
+                            statusStrip.success(msg);
+                        } else {
+                            statusStrip.warn(msg);
+                        }
                     } else {
-                        setStatus(httpStatusLabel, localizeError(result.error()), Tokens.danger());
+                        String err = localizeError(result.error());
+                        setStatus(httpStatusLabel, err, Tokens.danger());
+                        statusStrip.error(err);
                     }
                 });
     }
@@ -488,12 +535,14 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
     // 公共
     // ==========================================
 
-    /** 把上一次还没跑完的查询取消掉，再起新的；按钮在执行期间禁用，避免叠加请求。 */
-    private <T> void runAsync(AtomicReference<SwingWorker<?, ?>> slot, JButton trigger,
+    /** 把上一次还没跑完的查询取消掉，再起新的；支持中途手动取消。 */
+    private <T> void runAsync(AtomicReference<SwingWorker<?, ?>> slot, JButton trigger, JButton cancelBtn,
                               JLabel status, Supplier<T> task, java.util.function.Consumer<T> onDone) {
         cancel(slot);
         trigger.setEnabled(false);
+        cancelBtn.setEnabled(true);
         setStatus(status, I18n.get("tool.netdiag.status.running"), Tokens.mutedForeground());
+        statusStrip.info(I18n.get("tool.netdiag.status.running"));
         SwingWorker<T, Void> worker = new SwingWorker<>() {
             @Override
             protected T doInBackground() {
@@ -503,18 +552,30 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
             @Override
             protected void done() {
                 trigger.setEnabled(true);
+                cancelBtn.setEnabled(false);
                 if (isCancelled()) {
                     return;
                 }
                 try {
                     onDone.accept(get());
                 } catch (Exception error) {
-                    setStatus(status, Errors.describeRoot(error), Tokens.danger());
+                    String msg = Errors.describeRoot(error);
+                    setStatus(status, msg, Tokens.danger());
+                    statusStrip.error(msg);
                 }
             }
         };
         slot.set(worker);
         worker.execute();
+    }
+
+    private void cancelTask(AtomicReference<SwingWorker<?, ?>> slot, JButton trigger,
+                            JButton cancelBtn, JLabel status) {
+        cancel(slot);
+        trigger.setEnabled(true);
+        cancelBtn.setEnabled(false);
+        setStatus(status, I18n.get("tool.netdiag.status.ready"), Tokens.mutedForeground());
+        statusStrip.neutral(I18n.get("network.kit.cancel"));
     }
 
     private void cancel(AtomicReference<SwingWorker<?, ?>> slot) {
@@ -574,19 +635,8 @@ public class NetDiagnosticsPanel extends ToolPanel implements ManagedResourceOwn
         return text;
     }
 
-    private int timeoutValue() {
-        return ((Number) timeoutSpinner.getValue()).intValue();
-    }
-
     private String line(String labelKey, String value) {
         return "  " + I18n.get(labelKey) + ": " + (value == null ? "" : value) + "\n";
-    }
-
-    private void copy(JTextArea area) {
-        String text = area.getText();
-        if (text != null && !text.isEmpty()) {
-            UIUtils.copyToClipboard(text);
-        }
     }
 
     private void setStatus(JLabel label, String text, Color color) {

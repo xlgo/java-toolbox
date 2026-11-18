@@ -4,95 +4,218 @@ import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.codec.domain.RegexMatchService;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
-import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.Badges;
+import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import javax.swing.text.DefaultHighlighter;
+import javax.swing.text.Highlighter;
 import java.awt.*;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * 正则表达式测试面板：实时匹配高亮、分组捕获、匹配计数。
+ * 正则表达式测试工作台：
+ * 懒初始化后台匹配线程（防 ReDoS 卡死 EDT）、输入区实时背景色块高亮、替换预览、捕获组明细表与常用模板下拉。
  */
 public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
-    private final ExecutorService executor = DaemonThreads.single("regex-match");
+
+    private static final String[][] TEMPLATES = {
+            {"-- Select Template --", ""},
+            {"Email", "[\\w.-]+@[\\w.-]+\\.[a-zA-Z]{2,}"},
+            {"IPv4", "\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b"},
+            {"URL", "https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+"},
+            {"CN Mobile", "1[3-9]\\d{9}"},
+            {"ISO Date", "\\d{4}-\\d{2}-\\d{2}"},
+            {"UUID", "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"},
+            {"Chinese", "[\\u4e00-\\u9fa5]+"}
+    };
+
+    private volatile ExecutorService executor;
     private final AtomicLong generation = new AtomicLong();
     private volatile Future<?> task;
     private Timer debounce;
     private volatile boolean closed;
+    private StatusStrip statusStrip;
 
     public RegexPanel() {
         super(ToolCatalog.REGEX_TESTER);
     }
 
+    private ExecutorService getExecutor() {
+        ExecutorService current = executor;
+        if (current == null || current.isShutdown()) {
+            synchronized (this) {
+                current = executor;
+                if (current == null || current.isShutdown()) {
+                    current = DaemonThreads.single("regex-match");
+                    executor = current;
+                }
+            }
+        }
+        return current;
+    }
+
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
-        // ===== 配置卡片：正则与开关 =====
-        // 本工具是输入即匹配，没有「执行」按钮，所以配置卡不设标题栏动作
+        // fields.get(0) 必须是正则输入框（不可改变顺序）
         JTextField pattern = Fields.mono("\\d+");
 
         JCheckBox global = Fields.check("全局", true);
         JCheckBox multiline = Fields.check("多行", false);
         JCheckBox caseIns = Fields.check("忽略大小写", false);
-        // flags 只装 AbstractButton：下方按 getComponents() 统一挂监听依赖这一点
+
+        JComboBox<String> templateCombo = Fields.combo(templateLabels(), 150);
+        templateCombo.addActionListener(e -> {
+            int idx = templateCombo.getSelectedIndex();
+            if (idx > 0 && idx < TEMPLATES.length) {
+                pattern.setText(TEMPLATES[idx][1]);
+            }
+        });
+
         JPanel flags = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_MD, 0));
         flags.setOpaque(false);
         flags.add(global);
         flags.add(multiline);
         flags.add(caseIns);
 
-        // 开关是正则本身的修饰符，作为行尾控件跟输入框同行：
-        // 配置区因此只占一行，把省下的高度全部让给下方的文本区
-        FormGrid form = new FormGrid();
-        form.row("正则", pattern, flags);
+        JPanel suffixControls = Layouts.wrapRow(Tokens.SPACE_SM, 0,
+                flags, Fields.label(I18n.get("codec.kit.regex.templates")), templateCombo);
 
+        JTextField replaceField = Fields.mono("");
+
+        FormGrid form = new FormGrid();
+        form.row("正则", pattern, suffixControls);
+        form.row(I18n.get("codec.kit.regex.replaceWith"), replaceField);
+
+        Badges.BadgeLabel countBadge = Badges.neutral("0 matches");
         Card config = Card.titled("正则表达式");
+        config.addHeaderStatus(countBadge);
         config.setContent(form);
 
-        // ===== 文本区：上下分隔，两侧都铺满各自的卡片 =====
-        // 行数只作为首选高度的下限；取小值可让窄窗口下的短样本文本不出现多余滚动条
-        JTextArea input = Fields.area(3, 40);
+        // areas.get(0) 待匹配源文本（叠加 Highlighter 背景高亮）
+        JTextArea input = Fields.area(4, 40);
         input.setText("订单A123，金额45.6元，日期2024-01-01；订单B456，金额78.9元。");
         Card inputCard = Card.flush("待匹配文本");
-        inputCard.setContent(Fields.scroll(input));
+        inputCard.setContent(CodeEditor.wrap(input, true).enableFileDrop(1_000_000, statusStrip::error));
 
+        // areas.get(1) 必须保持结果输出框（含 【...】 与超时提示文本契约）
         JTextArea out = Fields.output(6, 40);
+        JButton copyMatchBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyMatchBtn, out::getText, statusStrip);
         Card outCard = Card.flush("匹配结果（高亮用【】标记）");
+        outCard.addHeaderAction(copyMatchBtn);
         outCard.setContent(Fields.scroll(out));
 
-        // 结果通常比原文长（附带分组明细），把多余空间偏向下半区
-        JSplitPane split = Layouts.splitVertical(inputCard, outCard, 0.4);
+        // areas.get(2) 替换预览区
+        JTextArea replaceOut = Fields.output(6, 40);
+        JButton copyReplaceBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyReplaceBtn, replaceOut::getText, statusStrip);
+        Card replaceCard = Card.flush(I18n.get("codec.kit.regex.tabReplace"));
+        replaceCard.addHeaderAction(copyReplaceBtn);
+        replaceCard.setContent(Fields.scroll(replaceOut));
 
+        DefaultTableModel groupModel = new DefaultTableModel(
+                new String[]{"#", "Group 0", "Group 1", "Group 2", "Span"}, 0) {
+            @Override public boolean isCellEditable(int row, int column) { return false; }
+        };
+        JTable groupTable = new JTable(groupModel);
+        Tables.style(groupTable);
+        Card groupCard = Card.flush(I18n.get("codec.kit.regex.tabGroups"));
+        groupCard.setContent(Fields.scroll(groupTable));
+
+        JTabbedPane resultTabs = new JTabbedPane();
+        resultTabs.setBorder(null);
+        resultTabs.addTab(I18n.get("codec.kit.regex.tabMatch"), outCard);
+        resultTabs.addTab(I18n.get("codec.kit.regex.tabReplace"), replaceCard);
+        resultTabs.addTab(I18n.get("codec.kit.regex.tabGroups"), groupCard);
+
+        JSplitPane split = Layouts.splitVertical(inputCard, resultTabs, 0.38);
         root.add(config, BorderLayout.NORTH);
         root.add(split, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
+        List<Object> highlightTags = new ArrayList<>();
 
         Runnable doMatch = () -> {
             if (closed) return;
             long ticket = generation.get();
             String p = pattern.getText();
             String text = input.getText();
+            String rep = replaceField.getText();
             int opts = (multiline.isSelected() ? Pattern.MULTILINE : 0)
                     | (caseIns.isSelected() ? Pattern.CASE_INSENSITIVE : 0);
             boolean matchAll = global.isSelected();
-            task = executor.submit(() -> {
+
+            task = getExecutor().submit(() -> {
                 String result;
-                try { result = new RegexMatchService().match(p, text, opts, matchAll); }
-                catch (CancellationException cancelled) { return; }
-                catch (Exception error) { result = I18n.get("regex.failed", error.getMessage()); }
-                String output = result;
+                List<int[]> spans = new ArrayList<>();
+                List<Object[]> rows = new ArrayList<>();
+                String replacedText = "";
+                try {
+                    result = new RegexMatchService().match(p, text, opts, matchAll);
+                    if (!p.isEmpty() && !result.contains(I18n.get("regex.timeout"))) {
+                        Pattern compiled = Pattern.compile(p, opts);
+                        Matcher matcher = compiled.matcher(new InterruptibleCharSequence(text));
+                        int idx = 0;
+                        while (matcher.find()) {
+                            if (Thread.currentThread().isInterrupted() || idx >= 500) break;
+                            idx++;
+                            spans.add(new int[]{matcher.start(), matcher.end()});
+                            rows.add(new Object[]{
+                                    idx,
+                                    matcher.group(0),
+                                    matcher.groupCount() >= 1 ? safeGroup(matcher, 1) : "",
+                                    matcher.groupCount() >= 2 ? safeGroup(matcher, 2) : "",
+                                    matcher.start() + ".." + matcher.end()
+                            });
+                            if (!matchAll) break;
+                        }
+                        try {
+                            replacedText = matchAll ? matcher.replaceAll(rep) : compiled.matcher(text).replaceFirst(rep);
+                        } catch (Exception repEx) {
+                            replacedText = Errors.describeRoot(repEx);
+                        }
+                    }
+                } catch (CancellationException cancelled) {
+                    return;
+                } catch (Exception error) {
+                    result = I18n.get("regex.failed", error.getMessage());
+                }
+
+                final String finalOut = result;
+                final String finalRep = replacedText;
                 SwingUtilities.invokeLater(() -> {
-                    if (!closed && ticket == generation.get()) out.setText(output);
+                    if (closed || ticket != generation.get()) return;
+                    out.setText(finalOut);
+                    replaceOut.setText(finalRep);
+                    groupModel.setRowCount(0);
+                    for (Object[] r : rows) groupModel.addRow(r);
+                    countBadge.setBadge(rows.size() + " matches",
+                            rows.isEmpty() ? Badges.Tone.NEUTRAL : Badges.Tone.ACCENT);
+                    applyHighlights(input, spans, highlightTags);
                 });
             });
         };
@@ -106,15 +229,50 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
         };
 
         pattern.addActionListener(e -> schedule.run());
-        for (Component c : flags.getComponents()) ((AbstractButton) c).addItemListener(e -> schedule.run());
+        for (Component c : flags.getComponents()) {
+            ((AbstractButton) c).addItemListener(e -> schedule.run());
+        }
         input.getDocument().addDocumentListener(new SimpleDocListener(schedule));
         pattern.getDocument().addDocumentListener(new SimpleDocListener(schedule));
+        replaceField.getDocument().addDocumentListener(new SimpleDocListener(schedule));
         schedule.run();
 
         return root;
     }
 
-    @Override public void closeResources() {
+    private static String[] templateLabels() {
+        String[] labels = new String[TEMPLATES.length];
+        for (int i = 0; i < TEMPLATES.length; i++) {
+            labels[i] = TEMPLATES[i][0];
+        }
+        return labels;
+    }
+
+    private static String safeGroup(Matcher m, int group) {
+        String val = m.group(group);
+        return val == null ? "" : val;
+    }
+
+    private static void applyHighlights(JTextArea input, List<int[]> spans, List<Object> tags) {
+        Highlighter highlighter = input.getHighlighter();
+        for (Object tag : tags) {
+            highlighter.removeHighlight(tag);
+        }
+        tags.clear();
+        Color bg = Tokens.blend(Tokens.accent(), Tokens.cardBackground(), Tokens.isDark() ? 0.65f : 0.78f);
+        Highlighter.HighlightPainter painter = new DefaultHighlighter.DefaultHighlightPainter(bg);
+        for (int[] span : spans) {
+            if (span[0] < span[1]) {
+                try {
+                    tags.add(highlighter.addHighlight(span[0], span[1], painter));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    @Override
+    public void closeResources() {
         closed = true;
         generation.incrementAndGet();
         if (debounce != null) debounce.stop();
@@ -122,7 +280,20 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
         DaemonThreads.shutdownQuietly(executor);
     }
 
-    /** 文档变化即触发，简易适配器 */
+    private static final class InterruptibleCharSequence implements CharSequence {
+        private final CharSequence delegate;
+        InterruptibleCharSequence(CharSequence delegate) { this.delegate = delegate; }
+        @Override public int length() { return delegate.length(); }
+        @Override public char charAt(int index) {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+            return delegate.charAt(index);
+        }
+        @Override public CharSequence subSequence(int start, int end) {
+            return new InterruptibleCharSequence(delegate.subSequence(start, end));
+        }
+        @Override public String toString() { return delegate.toString(); }
+    }
+
     private static class SimpleDocListener implements javax.swing.event.DocumentListener {
         private final Runnable r;
         SimpleDocListener(Runnable r) { this.r = r; }

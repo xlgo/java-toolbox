@@ -1,8 +1,10 @@
 package com.aqishi.toolbox.feature.security.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.VaultAccessPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
@@ -10,7 +12,10 @@ import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 import com.aqishi.toolbox.vault.PasswordAccount;
@@ -28,11 +33,15 @@ import javax.swing.JComboBox;
 import javax.swing.JComponent;
 import javax.swing.JDialog;
 import javax.swing.JLabel;
-import javax.swing.JOptionPane;
+import javax.swing.JMenuItem;
 import javax.swing.JPanel;
 import javax.swing.JPasswordField;
+import javax.swing.JPopupMenu;
 import javax.swing.JTable;
 import javax.swing.JTextField;
+import javax.swing.JToggleButton;
+import javax.swing.KeyStroke;
+import javax.swing.ListSelectionModel;
 import javax.swing.RowFilter;
 import javax.swing.SwingUtilities;
 import javax.swing.event.DocumentEvent;
@@ -42,7 +51,11 @@ import javax.swing.table.TableRowSorter;
 import java.awt.BorderLayout;
 import java.awt.Desktop;
 import java.awt.Dialog;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.net.URI;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -52,11 +65,11 @@ import java.util.concurrent.CompletionException;
 import java.util.regex.Pattern;
 
 /** Password records UI backed exclusively by the shared encrypted vault. */
-public final class AccountManagerPanel extends ToolPanel {
-    /** 密码列的掩码：详情区与表格用同一份，明文永远不进入界面 */
+public final class AccountManagerPanel extends ToolPanel implements ManagedResourceOwner {
     private static final String MASK = "********";
-    /** 未选中任何账号时详情区显示的占位符 */
     private static final String NO_VALUE = "—";
+    private static final String PASSWORD_CHARS =
+            "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
 
     private final VaultService service;
     private final SecureClipboard clipboard;
@@ -78,6 +91,7 @@ public final class AccountManagerPanel extends ToolPanel {
     private JLabel detailUsername;
     private JLabel detailPassword;
     private JLabel detailUrl;
+    private StatusStrip statusStrip;
     private boolean updatingCategory;
 
     public AccountManagerPanel(VaultService service, SecureClipboard clipboard) {
@@ -88,20 +102,24 @@ public final class AccountManagerPanel extends ToolPanel {
 
     @Override
     protected JComponent build() {
+        statusStrip = new StatusStrip();
         JPanel root = Layouts.page();
-        // 左表格右详情：账号条数多时列表要占大头，右侧只承担「看选中项 + 取值」两件事
-        root.add(Layouts.splitHorizontal(buildListCard(), buildDetailCard(), 0.7),
-                BorderLayout.CENTER);
+        root.add(Layouts.splitHorizontal(buildListCard(), buildDetailCard(), 0.7), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         service.addListener(listener);
         refreshFromService();
         return new VaultAccessPanel(service, root);
     }
 
-    /** 账号列表卡片：标题右侧放增删改，卡片内顶部放搜索与分类过滤，表格铺满剩余空间 */
+    @Override
+    public void closeResources() {
+        service.removeListener(listener);
+    }
+
     private JComponent buildListCard() {
         search = Fields.text("", "搜索名称、账号或网址");
         search.getAccessibleContext().setAccessibleName("搜索账号");
-        category = Fields.combo(new String[0], 128);
+        category = Fields.combo(new String[0], 140);
 
         ActionBar filters = new ActionBar();
         filters.left(Fields.label("搜索："));
@@ -110,7 +128,6 @@ public final class AccountManagerPanel extends ToolPanel {
         filters.right(category);
         JPanel filterRow = Layouts.box();
         filterRow.add(filters, BorderLayout.CENTER);
-        // 过滤条属于列表卡片的一部分，用细线跟表格分开；卡片是 flush 型，内边距得自己补
         filterRow.setBorder(BorderFactory.createCompoundBorder(
                 KitBorders.lineSubtle(0, 0, 1, 0),
                 KitBorders.padding(Tokens.SPACE_SM, Tokens.CARD_PADDING,
@@ -121,7 +138,8 @@ public final class AccountManagerPanel extends ToolPanel {
             @Override public boolean isCellEditable(int row, int column) { return false; }
         };
         table = new JTable(model);
-        table.setSelectionMode(javax.swing.ListSelectionModel.SINGLE_SELECTION);
+        Tables.style(table);
+        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         sorter = new TableRowSorter<>(model);
         table.setRowSorter(sorter);
         table.getSelectionModel().addListSelectionListener(event -> {
@@ -130,6 +148,7 @@ public final class AccountManagerPanel extends ToolPanel {
                 service.touch();
             }
         });
+        installTableContextMenu();
 
         JPanel body = Layouts.box();
         body.add(filterRow, BorderLayout.NORTH);
@@ -139,15 +158,11 @@ public final class AccountManagerPanel extends ToolPanel {
         edit = Buttons.secondary("编辑");
         delete = Buttons.danger("删除");
         add.addActionListener(event -> showEditor(null, -1));
-        edit.addActionListener(event -> {
-            int row = selectedModelRow();
-            if (row >= 0) showEditor(accounts.get(row), row);
-        });
+        edit.addActionListener(event -> editSelected());
         delete.addActionListener(event -> deleteSelected());
 
         Card card = Card.flush("账号列表");
         card.setContent(body);
-        // addHeaderAction 从左往右排，主操作最后添加才落在最右侧
         card.addHeaderAction(delete);
         card.addHeaderAction(edit);
         card.addHeaderAction(add);
@@ -163,12 +178,51 @@ public final class AccountManagerPanel extends ToolPanel {
         return card;
     }
 
-    /**
-     * 账号详情卡片：只读展示选中行，密码位始终是掩码。
-     *
-     * <p>取值动作全部走剪贴板（{@link SecureClipboard}），所以四个按钮排成 2×2，
-     * 分栏被拖窄时也不会被裁掉。</p>
-     */
+    private void installTableContextMenu() {
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem miCopyUser = new JMenuItem(I18n.get("security.account.copyUser"));
+        miCopyUser.addActionListener(e -> copySelected(1));
+        JMenuItem miCopyPass = new JMenuItem(I18n.get("security.account.copyPass"));
+        miCopyPass.addActionListener(e -> copySelected(2));
+        JMenuItem miCopyUrl = new JMenuItem(I18n.get("security.account.copyUrl"));
+        miCopyUrl.addActionListener(e -> copySelected(3));
+        JMenuItem miEdit = new JMenuItem("编辑");
+        miEdit.addActionListener(e -> editSelected());
+        JMenuItem miDelete = new JMenuItem("删除");
+        miDelete.addActionListener(e -> deleteSelected());
+        menu.add(miCopyUser);
+        menu.add(miCopyPass);
+        menu.add(miCopyUrl);
+        menu.addSeparator();
+        menu.add(miEdit);
+        menu.add(miDelete);
+
+        table.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    editSelected();
+                }
+            }
+
+            @Override
+            public void mousePressed(MouseEvent e) { maybePopup(e); }
+
+            @Override
+            public void mouseReleased(MouseEvent e) { maybePopup(e); }
+
+            private void maybePopup(MouseEvent e) {
+                if (e.isPopupTrigger()) {
+                    int row = table.rowAtPoint(e.getPoint());
+                    if (row >= 0) {
+                        table.setRowSelectionInterval(row, row);
+                        menu.show(table, e.getX(), e.getY());
+                    }
+                }
+            }
+        });
+    }
+
     private JComponent buildDetailCard() {
         detailName = detailValue();
         detailUsername = detailValue();
@@ -181,9 +235,9 @@ public final class AccountManagerPanel extends ToolPanel {
         form.row("密码：", detailPassword);
         form.row("网址：", detailUrl);
 
-        copyUser = Buttons.secondary("复制账号");
-        copyPassword = Buttons.secondary("复制密码");
-        copyUrl = Buttons.secondary("复制网址");
+        copyUser = Buttons.secondary("复制账号", WorkbenchIcons.copy());
+        copyPassword = Buttons.secondary("复制密码", WorkbenchIcons.copy());
+        copyUrl = Buttons.secondary("复制网址", WorkbenchIcons.copy());
         visit = Buttons.secondary("打开网址");
         copyUser.addActionListener(event -> copySelected(1));
         copyPassword.addActionListener(event -> copySelected(2));
@@ -193,8 +247,6 @@ public final class AccountManagerPanel extends ToolPanel {
                 Layouts.columns(Tokens.SPACE_SM, copyUser, copyPassword),
                 Layouts.columns(Tokens.SPACE_SM, copyUrl, visit));
 
-        // 表单和取值按钮一起贴顶：分栏把卡片拉高时空白落在下方，
-        // 按钮不会被吊到卡片底部、离开它所描述的字段
         JPanel body = Layouts.box();
         body.add(Layouts.stack(Tokens.SPACE_LG, form, actions), BorderLayout.NORTH);
 
@@ -235,31 +287,64 @@ public final class AccountManagerPanel extends ToolPanel {
     private void refreshCategories() {
         if (category == null) return;
         Object selected = category.getSelectedItem();
-        TreeSet<String> names = new TreeSet<>();
-        for (PasswordAccount account : accounts) names.add(account.getName());
+        TreeSet<String> domains = new TreeSet<>();
+        for (PasswordAccount account : accounts) {
+            String host = extractCategoryKey(account);
+            if (!host.isEmpty()) {
+                domains.add(host);
+            }
+        }
+        String allLabel = I18n.get("security.account.allCategory");
         DefaultComboBoxModel<String> categories = new DefaultComboBoxModel<>();
-        categories.addElement("全部");
-        for (String name : names) categories.addElement(name);
+        categories.addElement(allLabel);
+        for (String domain : domains) {
+            categories.addElement(domain);
+        }
         updatingCategory = true;
         category.setModel(categories);
-        category.setSelectedItem(selected == null ? "全部" : selected);
+        category.setSelectedItem(selected == null ? allLabel : selected);
         if (category.getSelectedIndex() < 0) category.setSelectedIndex(0);
         updatingCategory = false;
         applyFilter();
+    }
+
+    private static String extractCategoryKey(PasswordAccount account) {
+        String url = account.getUrl() == null ? "" : account.getUrl().trim();
+        if (!url.isEmpty()) {
+            try {
+                URI uri = new URI(url.contains("://") ? url : "https://" + url);
+                if (uri.getHost() != null && !uri.getHost().isBlank()) {
+                    return uri.getHost().toLowerCase();
+                }
+            } catch (Exception ignored) {
+                // 回落至账号前缀分类
+            }
+        }
+        return account.getName() == null ? "" : account.getName().trim();
     }
 
     private void applyFilter() {
         if (sorter == null) return;
         List<RowFilter<Object, Object>> filters = new ArrayList<>();
         String query = search == null ? "" : search.getText().trim();
-        if (!query.isEmpty()) filters.add(RowFilter.regexFilter(
-                "(?i)" + Pattern.quote(query), 0, 1, 3));
+        if (!query.isEmpty()) {
+            filters.add(RowFilter.regexFilter("(?i)" + Pattern.quote(query), 0, 1, 3));
+        }
+        String allLabel = I18n.get("security.account.allCategory");
         Object selected = category == null ? null : category.getSelectedItem();
-        if (selected != null && !"全部".equals(selected)) {
-            filters.add(RowFilter.regexFilter("^" + Pattern.quote(selected.toString()) + "$", 0));
+        if (selected != null && !allLabel.equals(selected)) {
+            String token = selected.toString();
+            filters.add(RowFilter.regexFilter("(?i)" + Pattern.quote(token), 0, 3));
         }
         sorter.setRowFilter(filters.isEmpty() ? null : RowFilter.andFilter(filters));
         service.touch();
+    }
+
+    private void editSelected() {
+        int row = selectedModelRow();
+        if (row >= 0) {
+            showEditor(accounts.get(row), row);
+        }
     }
 
     private void showEditor(PasswordAccount account, int index) {
@@ -271,18 +356,36 @@ public final class AccountManagerPanel extends ToolPanel {
         form.setBorder(KitBorders.padding(Tokens.SPACE_LG));
         JTextField name = new JTextField(account == null ? "" : account.getName(), 22);
         JTextField username = new JTextField(account == null ? "" : account.getUsername(), 22);
-        JPasswordField password = new JPasswordField(account == null ? "" : account.getPassword(), 22);
+        JPasswordField password = new JPasswordField(account == null ? "" : account.getPassword(), 20);
+        char defaultEcho = password.getEchoChar();
+        JToggleButton showPassBtn = new JToggleButton(WorkbenchIcons.eye(false));
+        showPassBtn.setToolTipText(I18n.get("security.webhook.showSecret"));
+        showPassBtn.addActionListener(e -> password.setEchoChar(showPassBtn.isSelected() ? (char) 0 : defaultEcho));
+        JButton genPassBtn = Buttons.snug(I18n.get("security.account.generatePass"), WorkbenchIcons.refresh());
+        genPassBtn.addActionListener(e -> {
+            password.setText(generateStrongPassword(16));
+            showPassBtn.setSelected(true);
+            password.setEchoChar((char) 0);
+        });
+        JPanel passRow = Layouts.wrapRow(Tokens.SPACE_XS, 0, password, showPassBtn, genPassBtn);
+
         JTextField url = new JTextField(account == null ? "" : account.getUrl(), 22);
         FormGrid fields = new FormGrid();
         fields.row("名称：", name);
         fields.row("账号：", username);
-        fields.row("密码：", password);
+        fields.row("密码：", passRow);
         fields.row("网址：", url);
         form.add(fields, BorderLayout.CENTER);
         JButton save = Buttons.primary("保存");
         ActionBar actions = new ActionBar();
         actions.right(save);
         form.add(actions, BorderLayout.SOUTH);
+        dialog.getRootPane().setDefaultButton(save);
+        dialog.getRootPane().registerKeyboardAction(
+                e -> dialog.dispose(),
+                KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
+                JComponent.WHEN_IN_FOCUSED_WINDOW);
+
         save.addActionListener(event -> {
             String label = name.getText().trim();
             if (label.isEmpty()) {
@@ -314,6 +417,15 @@ public final class AccountManagerPanel extends ToolPanel {
         dialog.setVisible(true);
     }
 
+    private static String generateStrongPassword(int length) {
+        SecureRandom random = new SecureRandom();
+        StringBuilder sb = new StringBuilder(length);
+        for (int i = 0; i < length; i++) {
+            sb.append(PASSWORD_CHARS.charAt(random.nextInt(PASSWORD_CHARS.length())));
+        }
+        return sb.toString();
+    }
+
     private void deleteSelected() {
         int row = selectedModelRow();
         if (row < 0) return;
@@ -337,6 +449,9 @@ public final class AccountManagerPanel extends ToolPanel {
         try {
             clipboard.copySensitive(value);
             service.touch();
+            if (statusStrip != null) {
+                statusStrip.success(I18n.get("kit.editor.copied"));
+            }
         } catch (VaultException error) {
             UIUtils.error(getView(), I18n.get("vault.clipboard.error"));
         }
@@ -371,7 +486,6 @@ public final class AccountManagerPanel extends ToolPanel {
         updateDetail(selected ? accounts.get(row) : null);
     }
 
-    /** 详情区跟随选中行刷新；密码位固定为掩码，明文只经由 SecureClipboard 流出 */
     private void updateDetail(PasswordAccount account) {
         if (detailName == null) return;
         detailName.setText(account == null ? NO_VALUE : account.getName());
@@ -381,8 +495,9 @@ public final class AccountManagerPanel extends ToolPanel {
     }
 
     private void showSaveError(Throwable error) {
-        Throwable cause = error instanceof CompletionException ? error.getCause() : error;
-        UIUtils.error(getView(), cause == null
-                ? I18n.get("vault.error.generic") : I18n.get("vault.error.generic"));
+        Throwable cause = error instanceof CompletionException && error.getCause() != null
+                ? error.getCause() : error;
+        String detail = cause == null ? "" : Errors.describeRoot(cause);
+        UIUtils.error(getView(), detail.isBlank() ? I18n.get("vault.error.generic") : detail);
     }
 }

@@ -1,13 +1,16 @@
 package com.aqishi.toolbox.feature.network.ssh.ui;
 
+import com.aqishi.toolbox.feature.network.ssh.infra.SshSessionInstance;
+import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
+import com.aqishi.toolbox.ui.kit.Buttons;
+import com.aqishi.toolbox.ui.kit.DropZones;
+import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.Tables;
+import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.FormatUtils;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
-
-import com.aqishi.toolbox.feature.network.ssh.infra.SshSessionInstance;
-import com.aqishi.toolbox.util.FormatUtils;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.Tokens;
 import com.jcraft.jsch.ChannelSftp;
 import com.jcraft.jsch.SftpATTRS;
 
@@ -20,22 +23,23 @@ import java.awt.event.MouseEvent;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.nio.file.Path;
 import java.text.SimpleDateFormat;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
-import com.aqishi.toolbox.feature.network.ssh.infra.SshSessionInstance;
+import java.util.Vector;
+import java.util.concurrent.ExecutorService;
 
 /**
- * SFTP 远程文件传输与目录管理面板
+ * SFTP 远程文件传输与目录管理面板，支持拖放本地文件上传与内联状态提示。
  */
 public class SftpPanel extends JPanel {
 
     /**
-     * 所有 SFTP 操作都排进这一个线程：JSch 的 {@code ChannelSftp} 不是线程安全的，
-     * 连接成功时状态监听与连接回调会各触发一次刷新，并发使用同一通道会得到错乱的回包或卡死。
+     * 所有 SFTP 操作都排进这一个线程：JSch 的 {@code ChannelSftp} 不是线程安全的。
      */
-    private final java.util.concurrent.ExecutorService sftpExecutor =
-            com.aqishi.toolbox.infra.concurrency.DaemonThreads.single("sftp");
+    private final ExecutorService sftpExecutor = DaemonThreads.single("sftp");
 
     private final SshSessionInstance sessionInstance;
     private final JTextField pathField;
@@ -48,16 +52,21 @@ public class SftpPanel extends JPanel {
 
     public SftpPanel(SshSessionInstance sessionInstance) {
         this.sessionInstance = sessionInstance;
-        setLayout(new BorderLayout(8, 8));
-        setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
+        setLayout(new BorderLayout(Tokens.SPACE_SM, Tokens.SPACE_SM));
+        setBorder(BorderFactory.createEmptyBorder(Tokens.SPACE_SM, Tokens.SPACE_SM,
+                Tokens.SPACE_SM, Tokens.SPACE_SM));
+        setOpaque(false);
 
         // 1. 顶部路径栏与操作按钮
-        JPanel topPanel = new JPanel(new BorderLayout(6, 6));
+        JPanel topPanel = new JPanel(new BorderLayout(Tokens.SPACE_SM, Tokens.SPACE_SM));
+        topPanel.setOpaque(false);
 
-        JPanel pathBox = new JPanel(new BorderLayout(4, 4));
-        JLabel pathLabel = new JLabel(" 远程路径: ");
+        JPanel pathBox = new JPanel(new BorderLayout(Tokens.SPACE_XS, 0));
+        pathBox.setOpaque(false);
+        JLabel pathLabel = new JLabel(I18n.get("tool.sftp.remotePath"));
         pathLabel.setFont(Tokens.fontSectionTitle());
         pathField = Fields.text("/");
+        pathField.addActionListener(e -> loadDirectory(pathField.getText()));
 
         JButton goBtn = Buttons.secondary("Go");
         goBtn.addActionListener(e -> loadDirectory(pathField.getText()));
@@ -66,31 +75,33 @@ public class SftpPanel extends JPanel {
         pathBox.add(pathField, BorderLayout.CENTER);
         pathBox.add(goBtn, BorderLayout.EAST);
 
-        JPanel btnBox = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
-        JButton upBtn = Buttons.secondary("上一级");
+        JButton upBtn = Buttons.secondary(I18n.get("tool.sftp.upDir"));
         upBtn.addActionListener(e -> goUpDirectory());
 
-        JButton refreshBtn = Buttons.secondary("刷新");
+        JButton refreshBtn = Buttons.secondary(I18n.get("tool.sftp.refresh"));
         refreshBtn.addActionListener(e -> refresh());
 
-        JButton mkdirBtn = Buttons.secondary("新建文件夹");
+        JButton mkdirBtn = Buttons.secondary(I18n.get("tool.sftp.mkdir"));
         mkdirBtn.addActionListener(e -> createDirectoryDialog());
 
-        JButton uploadBtn = Buttons.primary("上传文件");
+        JButton uploadBtn = Buttons.primary(I18n.get("tool.sftp.upload"));
         uploadBtn.addActionListener(e -> uploadFileDialog());
 
-        btnBox.add(upBtn);
-        btnBox.add(refreshBtn);
-        btnBox.add(mkdirBtn);
-        btnBox.add(uploadBtn);
+        JPanel btnBox = Layouts.wrapRow(Tokens.SPACE_XS, Tokens.SPACE_XS,
+                upBtn, refreshBtn, mkdirBtn, uploadBtn);
 
         topPanel.add(pathBox, BorderLayout.CENTER);
         topPanel.add(btnBox, BorderLayout.EAST);
-
         add(topPanel, BorderLayout.NORTH);
 
         // 2. 文件列表表格
-        String[] headers = {"类型", "名称", "大小", "修改时间", "权限"};
+        String[] headers = {
+                I18n.get("tool.sftp.col.type"),
+                I18n.get("tool.sftp.col.name"),
+                I18n.get("tool.sftp.col.size"),
+                I18n.get("tool.sftp.col.mtime"),
+                I18n.get("tool.sftp.col.perms")
+        };
         tableModel = new DefaultTableModel(headers, 0) {
             @Override
             public boolean isCellEditable(int row, int column) {
@@ -99,23 +110,19 @@ public class SftpPanel extends JPanel {
         };
 
         fileTable = new JTable(tableModel);
-        fileTable.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
-        fileTable.setFont(Tokens.fontBody());
-        fileTable.getTableHeader().setFont(Tokens.fontSectionTitle());
+        Tables.style(fileTable);
         fileTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        fileTable.setToolTipText(I18n.get("network.kit.ssh.dropHint"));
 
-        // 自定义单元格对齐与外观
         DefaultTableCellRenderer centerRenderer = new DefaultTableCellRenderer();
         centerRenderer.setHorizontalAlignment(JLabel.CENTER);
-        fileTable.getColumnModel().getColumn(0).setPreferredWidth(60);
+        fileTable.getColumnModel().getColumn(0).setPreferredWidth(64);
         fileTable.getColumnModel().getColumn(0).setCellRenderer(centerRenderer);
-
         fileTable.getColumnModel().getColumn(1).setPreferredWidth(300);
         fileTable.getColumnModel().getColumn(2).setPreferredWidth(100);
         fileTable.getColumnModel().getColumn(3).setPreferredWidth(160);
         fileTable.getColumnModel().getColumn(4).setPreferredWidth(120);
 
-        // 双击进入子目录
         fileTable.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
@@ -137,17 +144,17 @@ public class SftpPanel extends JPanel {
             }
         });
 
-        // 右键上下文菜单
         fileTable.setComponentPopupMenu(createPopupMenu());
 
-        JScrollPane scrollPane = new JScrollPane(fileTable);
-        scrollPane.setBorder(BorderFactory.createLineBorder(Tokens.border(), 1));
+        JScrollPane scrollPane = Fields.scroll(fileTable);
+        DropZones.installFileDrop(fileTable, this::uploadDroppedFiles);
+        DropZones.installFileDrop(scrollPane, this::uploadDroppedFiles);
         add(scrollPane, BorderLayout.CENTER);
 
         // 3. 底部状态与进度条
-        JPanel bottomPanel = new JPanel(new BorderLayout(8, 4));
-        statusLabel = new JLabel("就绪");
-        statusLabel.setFont(Tokens.fontCaption());
+        JPanel bottomPanel = new JPanel(new BorderLayout(Tokens.SPACE_SM, Tokens.SPACE_XS));
+        bottomPanel.setOpaque(false);
+        statusLabel = Fields.caption(I18n.get("network.kit.ssh.dropHint"));
 
         progressBar = new JProgressBar(0, 100);
         progressBar.setStringPainted(true);
@@ -162,16 +169,16 @@ public class SftpPanel extends JPanel {
     private JPopupMenu createPopupMenu() {
         JPopupMenu menu = new JPopupMenu();
 
-        JMenuItem downloadItem = new JMenuItem("下载到本地...");
+        JMenuItem downloadItem = new JMenuItem(I18n.get("tool.sftp.menu.download"));
         downloadItem.addActionListener(e -> downloadSelectedFile());
 
-        JMenuItem renameItem = new JMenuItem("重命名...");
+        JMenuItem renameItem = new JMenuItem(I18n.get("tool.sftp.menu.rename"));
         renameItem.addActionListener(e -> renameSelectedFile());
 
-        JMenuItem deleteItem = new JMenuItem("删除");
+        JMenuItem deleteItem = new JMenuItem(I18n.get("tool.sftp.menu.delete"));
         deleteItem.addActionListener(e -> deleteSelectedFile());
 
-        JMenuItem refreshItem = new JMenuItem("刷新列表");
+        JMenuItem refreshItem = new JMenuItem(I18n.get("tool.sftp.menu.refresh"));
         refreshItem.addActionListener(e -> refresh());
 
         menu.add(downloadItem);
@@ -201,10 +208,10 @@ public class SftpPanel extends JPanel {
      */
     public void loadDirectory(String path) {
         if (!sessionInstance.isConnected()) {
-            statusLabel.setText("提示：SSH 会话未连接，请先建立连接。");
+            statusLabel.setText(I18n.get("tool.sftp.notConnected"));
             return;
         }
-        statusLabel.setText("正在读取目录: " + path + "...");
+        statusLabel.setText(I18n.get("tool.sftp.loading", path));
 
         sftpExecutor.execute(() -> {
             try {
@@ -235,7 +242,6 @@ public class SftpPanel extends JPanel {
                     rows.add(new Object[]{type, filename, sizeStr, mtime, permissions});
                 }
 
-                // 排序：目录在前，文件在后
                 rows.sort((a, b) -> {
                     boolean isDirA = "<DIR>".equals(a[0]);
                     boolean isDirB = "<DIR>".equals(b[0]);
@@ -251,17 +257,17 @@ public class SftpPanel extends JPanel {
                     for (Object[] r : rows) {
                         tableModel.addRow(r);
                     }
-                    statusLabel.setText("已加载 " + rows.size() + " 个项 (" + pwd + ")");
+                    statusLabel.setText(I18n.get("tool.sftp.loaded", rows.size(), pwd));
                 });
 
             } catch (Exception e) {
-                SwingUtilities.invokeLater(() -> statusLabel.setText("加载目录失败: " + e.getMessage()));
+                SwingUtilities.invokeLater(() -> statusLabel.setText(I18n.get("tool.sftp.loadFailed", e.getMessage())));
             }
         });
     }
 
     private void createDirectoryDialog() {
-        String name = UIUtils.input(this, "输入新建文件夹名称:", "新建文件夹", null);
+        String name = UIUtils.input(this, I18n.get("tool.sftp.mkdir.prompt"), I18n.get("tool.sftp.mkdir"), null);
         if (name == null || name.trim().isEmpty()) return;
 
         sftpExecutor.execute(() -> {
@@ -273,29 +279,124 @@ public class SftpPanel extends JPanel {
                     SwingUtilities.invokeLater(this::refresh);
                 }
             } catch (Exception e) {
-                SwingUtilities.invokeLater(() -> UIUtils.error(this, "创建失败: " + e.getMessage()));
+                SwingUtilities.invokeLater(() -> statusLabel.setText(I18n.get("tool.sftp.mkdirFailed", e.getMessage())));
             }
         });
     }
 
     private void uploadFileDialog() {
         JFileChooser chooser = new JFileChooser();
-        chooser.setDialogTitle("选择要上传的本地文件");
+        chooser.setDialogTitle(I18n.get("tool.sftp.upload.title"));
         int res = chooser.showOpenDialog(this);
-        if (res == JFileChooser.APPROVE_OPTION) {
-            File selectedFile = chooser.getSelectedFile();
-            if (selectedFile != null && selectedFile.isFile()) {
-                String remoteFile = currentPath.endsWith("/") ? currentPath + selectedFile.getName() : currentPath + "/" + selectedFile.getName();
-                
-                progressBar.setVisible(true);
-                progressBar.setValue(0);
-                statusLabel.setText("正在上传: " + selectedFile.getName() + "...");
+        if (res == JFileChooser.APPROVE_OPTION && chooser.getSelectedFile() != null) {
+            uploadSingleFile(chooser.getSelectedFile());
+        }
+    }
 
-                sftpExecutor.execute(() -> {
-                    try (FileInputStream fis = new FileInputStream(selectedFile)) {
-                        ChannelSftp sftp = sessionInstance.getSftpChannel();
-                        long fileSize = selectedFile.length();
-                        sftp.put(fis, remoteFile, new com.jcraft.jsch.SftpProgressMonitor() {
+    private void uploadDroppedFiles(List<Path> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return;
+        }
+        for (Path p : paths) {
+            if (p != null) {
+                File f = p.toFile();
+                if (f.isFile()) {
+                    uploadSingleFile(f);
+                }
+            }
+        }
+    }
+
+    private void uploadSingleFile(File selectedFile) {
+        if (selectedFile == null || !selectedFile.isFile()) {
+            return;
+        }
+        if (!sessionInstance.isConnected()) {
+            statusLabel.setText(I18n.get("tool.sftp.notConnected"));
+            return;
+        }
+        String remoteFile = currentPath.endsWith("/") ? currentPath + selectedFile.getName()
+                : currentPath + "/" + selectedFile.getName();
+
+        progressBar.setVisible(true);
+        progressBar.setValue(0);
+        statusLabel.setText(I18n.get("tool.sftp.uploading", selectedFile.getName()));
+
+        sftpExecutor.execute(() -> {
+            try (FileInputStream fis = new FileInputStream(selectedFile)) {
+                ChannelSftp sftp = sessionInstance.getSftpChannel();
+                long fileSize = selectedFile.length();
+                sftp.put(fis, remoteFile, new com.jcraft.jsch.SftpProgressMonitor() {
+                    private long count = 0;
+                    private int lastPercent = -1;
+                    @Override
+                    public void init(int op, String src, String dest, long max) {}
+                    @Override
+                    public boolean count(long count) {
+                        this.count += count;
+                        int percent = fileSize > 0 ? (int) ((this.count * 100) / fileSize) : 100;
+                        if (percent != lastPercent) {
+                            lastPercent = percent;
+                            SwingUtilities.invokeLater(() -> progressBar.setValue(percent));
+                        }
+                        return true;
+                    }
+                    @Override
+                    public void end() {}
+                });
+                SwingUtilities.invokeLater(() -> {
+                    progressBar.setVisible(false);
+                    statusLabel.setText(I18n.get("tool.sftp.uploadSuccess", selectedFile.getName()));
+                    refresh();
+                });
+            } catch (Exception e) {
+                SwingUtilities.invokeLater(() -> {
+                    progressBar.setVisible(false);
+                    statusLabel.setText(I18n.get("tool.sftp.uploadFailed", e.getMessage()));
+                    UIUtils.error(this, I18n.get("tool.sftp.uploadFailed", e.getMessage()));
+                });
+            }
+        });
+    }
+
+    private void downloadSelectedFile() {
+        int row = fileTable.getSelectedRow();
+        if (row < 0) return;
+        String type = (String) tableModel.getValueAt(row, 0);
+        String name = (String) tableModel.getValueAt(row, 1);
+        if ("<DIR>".equals(type)) {
+            statusLabel.setText(I18n.get("tool.sftp.singleFileOnly"));
+            return;
+        }
+
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new File(name));
+        chooser.setDialogTitle(I18n.get("tool.sftp.download.title"));
+        int res = chooser.showSaveDialog(this);
+        if (res == JFileChooser.APPROVE_OPTION) {
+            File saveFile = chooser.getSelectedFile();
+            if (saveFile.exists() && !UIUtils.confirm(this,
+                    I18n.get("tool.sftp.overwriteConfirm", saveFile.getAbsolutePath()),
+                    I18n.get("tool.sftp.overwriteConfirm.title"))) {
+                return;
+            }
+            String remoteFile = currentPath.endsWith("/") ? currentPath + name : currentPath + "/" + name;
+
+            progressBar.setVisible(true);
+            progressBar.setValue(0);
+            statusLabel.setText(I18n.get("tool.sftp.downloading", name));
+
+            sftpExecutor.execute(() -> {
+                File partial = new File(saveFile.getAbsoluteFile().getParentFile(), saveFile.getName() + ".part");
+                try {
+                    ChannelSftp sftp = sessionInstance.getSftpChannel();
+                    if (sftp == null) {
+                        throw new IllegalStateException(I18n.get("tool.sftp.channelFailed"));
+                    }
+                    SftpATTRS attrs = sftp.stat(remoteFile);
+                    long fileSize = attrs.getSize();
+                    try (FileOutputStream fos = new FileOutputStream(partial)) {
+                        sftp.get(remoteFile, fos, new com.jcraft.jsch.SftpProgressMonitor() {
                             private long count = 0;
                             private int lastPercent = -1;
                             @Override
@@ -313,88 +414,13 @@ public class SftpPanel extends JPanel {
                             @Override
                             public void end() {}
                         });
-                        SwingUtilities.invokeLater(() -> {
-                            progressBar.setVisible(false);
-                            statusLabel.setText("上传成功: " + selectedFile.getName());
-                            refresh();
-                        });
-                    } catch (Exception e) {
-                        SwingUtilities.invokeLater(() -> {
-                            progressBar.setVisible(false);
-                            statusLabel.setText("上传失败: " + e.getMessage());
-                            UIUtils.error(this, "上传失败: " + e.getMessage());
-                        });
-                    }
-                });
-            }
-        }
-    }
-
-    private void downloadSelectedFile() {
-        int row = fileTable.getSelectedRow();
-        if (row < 0) return;
-        String type = (String) tableModel.getValueAt(row, 0);
-        String name = (String) tableModel.getValueAt(row, 1);
-        if ("<DIR>".equals(type)) {
-            UIUtils.info(this, "目前仅支持单个文件下载");
-            return;
-        }
-
-        JFileChooser chooser = new JFileChooser();
-        chooser.setSelectedFile(new File(name));
-        chooser.setDialogTitle("保存文件到本地");
-        int res = chooser.showSaveDialog(this);
-        if (res == JFileChooser.APPROVE_OPTION) {
-            File saveFile = chooser.getSelectedFile();
-            if (saveFile.exists() && !UIUtils.confirm(this,
-                    I18n.get("tool.sftp.overwriteConfirm", saveFile.getAbsolutePath()),
-                    I18n.get("tool.sftp.overwriteConfirm.title"))) {
-                return;
-            }
-            String remoteFile = currentPath.endsWith("/") ? currentPath + name : currentPath + "/" + name;
-
-            progressBar.setVisible(true);
-            progressBar.setValue(0);
-            statusLabel.setText("正在下载: " + name + "...");
-
-            sftpExecutor.execute(() -> {
-                // 先写到同目录下的临时文件，完整下载后再替换目标：下载失败不会把已有的本地文件清空。
-                File partial = new File(saveFile.getAbsoluteFile().getParentFile(), saveFile.getName() + ".part");
-                try {
-                    ChannelSftp sftp = sessionInstance.getSftpChannel();
-                    if (sftp == null) {
-                        throw new IllegalStateException(I18n.get("tool.sftp.channelFailed"));
-                    }
-                    SftpATTRS attrs = sftp.stat(remoteFile);
-                    long fileSize = attrs.getSize();
-                    try (FileOutputStream fos = new FileOutputStream(partial)) {
-
-                    sftp.get(remoteFile, fos, new com.jcraft.jsch.SftpProgressMonitor() {
-                        private long count = 0;
-                        private int lastPercent = -1;
-                        @Override
-                        public void init(int op, String src, String dest, long max) {}
-                        @Override
-                        public boolean count(long count) {
-                            this.count += count;
-                            int percent = fileSize > 0 ? (int) ((this.count * 100) / fileSize) : 100;
-                            if (percent != lastPercent) {
-                                lastPercent = percent;
-                                SwingUtilities.invokeLater(() -> progressBar.setValue(percent));
-                            }
-                            return true;
-                        }
-                        @Override
-                        public void end() {}
-                    });
                     }
                     java.nio.file.Files.move(partial.toPath(), saveFile.toPath(),
                             java.nio.file.StandardCopyOption.REPLACE_EXISTING);
 
                     SwingUtilities.invokeLater(() -> {
                         progressBar.setVisible(false);
-                        statusLabel.setText("下载成功: " + saveFile.getAbsolutePath());
-                        UIUtils.info(this, "下载成功！文件保存在: " + saveFile.getAbsolutePath(), "成功");
+                        statusLabel.setText(I18n.get("network.kit.ssh.downloaded", saveFile.getAbsolutePath()));
                     });
                 } catch (Exception e) {
                     if (!partial.delete() && partial.exists()) {
@@ -402,8 +428,8 @@ public class SftpPanel extends JPanel {
                     }
                     SwingUtilities.invokeLater(() -> {
                         progressBar.setVisible(false);
-                        statusLabel.setText("下载失败: " + e.getMessage());
-                        UIUtils.error(this, "下载失败: " + e.getMessage());
+                        statusLabel.setText(I18n.get("tool.sftp.downloadFailed", e.getMessage()));
+                        UIUtils.error(this, I18n.get("tool.sftp.downloadFailed", e.getMessage()));
                     });
                 }
             });
@@ -415,7 +441,7 @@ public class SftpPanel extends JPanel {
         if (row < 0) return;
         String oldName = (String) tableModel.getValueAt(row, 1);
         if (isNavigationEntry(oldName)) return;
-        String newName = UIUtils.input(this, "修改名称:", oldName);
+        String newName = UIUtils.input(this, I18n.get("tool.sftp.rename.prompt"), oldName);
         if (newName == null || newName.trim().isEmpty() || newName.equals(oldName)) return;
 
         sftpExecutor.execute(() -> {
@@ -428,7 +454,7 @@ public class SftpPanel extends JPanel {
                     SwingUtilities.invokeLater(this::refresh);
                 }
             } catch (Exception e) {
-                SwingUtilities.invokeLater(() -> UIUtils.error(this, "重命名失败: " + e.getMessage()));
+                SwingUtilities.invokeLater(() -> UIUtils.error(this, I18n.get("tool.sftp.renameFailed", e.getMessage())));
             }
         });
     }
@@ -438,12 +464,12 @@ public class SftpPanel extends JPanel {
         if (row < 0) return;
         String type = (String) tableModel.getValueAt(row, 0);
         String name = (String) tableModel.getValueAt(row, 1);
-        // ".." 指向上级目录：递归删除它等于删掉当前目录及所有同级内容。
         if (isNavigationEntry(name)) return;
 
         boolean confirm = UIUtils.confirm(this,
-                "<DIR>".equals(type) ? I18n.get("tool.sftp.deleteDirConfirm", name) : "确定删除 " + name + " ?",
-                "确认删除");
+                "<DIR>".equals(type) ? I18n.get("tool.sftp.deleteDirConfirm", name)
+                        : I18n.get("tool.sftp.deleteFileConfirm", name),
+                I18n.get("tool.sftp.deleteConfirm.title"));
         if (!confirm) return;
 
         sftpExecutor.execute(() -> {
@@ -459,7 +485,7 @@ public class SftpPanel extends JPanel {
                     SwingUtilities.invokeLater(this::refresh);
                 }
             } catch (Exception e) {
-                SwingUtilities.invokeLater(() -> UIUtils.error(this, "删除失败: " + e.getMessage()));
+                SwingUtilities.invokeLater(() -> UIUtils.error(this, I18n.get("tool.sftp.deleteFailed", e.getMessage())));
             }
         });
     }
@@ -485,6 +511,6 @@ public class SftpPanel extends JPanel {
 
     /** 由所属会话标签页在关闭时调用，结束排队中的 SFTP 操作。 */
     public void dispose() {
-        com.aqishi.toolbox.infra.concurrency.DaemonThreads.shutdownQuietly(sftpExecutor);
+        DaemonThreads.shutdownQuietly(sftpExecutor);
     }
 }

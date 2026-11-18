@@ -90,16 +90,20 @@ public final class JwksFetcher implements AutoCloseable {
         }
     }
 
-    private final HttpClient client;
+    private volatile HttpClient client;
     private final int maxBodyBytes;
     private final Object executorLock = new Object();
     private ExecutorService executor;
 
     public JwksFetcher() {
-        this(HttpClient.newBuilder()
-                .connectTimeout(CONNECT_TIMEOUT)
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .build(), DEFAULT_MAX_BODY_BYTES);
+        this(DEFAULT_MAX_BODY_BYTES);
+    }
+
+    private JwksFetcher(int maxBodyBytes) {
+        if (maxBodyBytes < 1) {
+            throw new IllegalArgumentException("maxBodyBytes must be >= 1");
+        }
+        this.maxBodyBytes = maxBodyBytes;
     }
 
     public JwksFetcher(HttpClient client, int maxBodyBytes) {
@@ -108,6 +112,23 @@ public final class JwksFetcher implements AutoCloseable {
             throw new IllegalArgumentException("maxBodyBytes must be >= 1");
         }
         this.maxBodyBytes = maxBodyBytes;
+    }
+
+    private HttpClient getClient() {
+        HttpClient cached = client;
+        if (cached == null) {
+            synchronized (this) {
+                cached = client;
+                if (cached == null) {
+                    cached = HttpClient.newBuilder()
+                            .connectTimeout(CONNECT_TIMEOUT)
+                            .followRedirects(HttpClient.Redirect.NORMAL)
+                            .build();
+                    client = cached;
+                }
+            }
+        }
+        return cached;
     }
 
     /**
@@ -199,7 +220,7 @@ public final class JwksFetcher implements AutoCloseable {
                 .build();
         HttpResponse<InputStream> response;
         try {
-            response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            response = getClient().send(request, HttpResponse.BodyHandlers.ofInputStream());
         } catch (HttpConnectTimeoutException error) {
             throw new FetchException("connectTimeout", uri.getHost());
         } catch (HttpTimeoutException error) {

@@ -3,23 +3,27 @@ package com.aqishi.toolbox.feature.security.ui;
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.security.domain.SymmetricUtils;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
 import java.awt.*;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.Base64;
 
 /**
- * 对称加密面板（支持 AES / DES / 3DES / SM4）。
+ * 对称加密工作台（支持 AES / DES / 3DES / SM4，含 GCM AAD、IV/输出编码显式控制及非阻塞状态反馈）。
  */
 public class SymmetricPanel extends ToolPanel {
 
@@ -29,12 +33,16 @@ public class SymmetricPanel extends ToolPanel {
     private JComboBox<String> modeCombo;
     private JComboBox<String> paddingCombo;
     private JComboBox<Integer> keySizeCombo;
-    private JComboBox<String> encodingCombo; // Base64 或 Hex
+    private JComboBox<String> encodingCombo;
+    private JComboBox<String> ivEncodingCombo;
+    private JComboBox<String> outEncodingCombo;
     private JTextArea keyArea;
     private JTextField ivField;
+    private JTextField aadField;
     private JCheckBox customIvCheckbox;
     private JTextArea inputArea;
     private JTextArea outputArea;
+    private StatusStrip statusStrip;
 
     public SymmetricPanel() {
         super(ToolCatalog.SYMMETRIC_CRYPTO);
@@ -43,198 +51,203 @@ public class SymmetricPanel extends ToolPanel {
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
         algoCombo = Fields.combo(new String[]{"AES", "DES", "3DES", "SM4"});
-        // GCM first: it authenticates the ciphertext, so it is the right
-        // default. ECB stays only to decrypt data produced by older versions.
         modeCombo = Fields.combo(SymmetricUtils.MODES);
         paddingCombo = Fields.combo(SymmetricUtils.PADDINGS);
         keySizeCombo = Fields.combo(new Integer[0]);
-        encodingCombo = Fields.combo(new String[]{"Base64", "Hex", I18n.get("tool.symmetric.encoding.utf8")});
+        String utf8Label = I18n.get("tool.symmetric.encoding.utf8");
+        encodingCombo = Fields.combo(new String[]{"Base64", "Hex", utf8Label});
+        ivEncodingCombo = Fields.combo(new String[]{"Base64", "Hex", utf8Label});
+        outEncodingCombo = Fields.combo(new String[]{"Base64", "Hex"});
 
-        // 五个参数下拉各占一行会把配置卡片撑到半屏高，
-        // 拆成左右两列后卡片只有两行，明密文区才有空间展开。
-        FormGrid cipherParams = new FormGrid();
-        cipherParams.row(I18n.get("tool.symmetric.label.algorithm"), algoCombo);
-        cipherParams.row(I18n.get("tool.symmetric.label.padding"), paddingCombo);
+        FormGrid leftParams = new FormGrid();
+        leftParams.row(I18n.get("tool.symmetric.label.algorithm"), algoCombo);
+        leftParams.row(I18n.get("tool.symmetric.label.padding"), paddingCombo);
+        leftParams.row(I18n.get("security.symmetric.ivEncoding"), ivEncodingCombo);
 
-        FormGrid modeParams = new FormGrid();
-        modeParams.row(I18n.get("tool.symmetric.label.mode"), modeCombo);
-        modeParams.row(I18n.get("tool.symmetric.label.keySize"), keySizeCombo);
+        FormGrid rightParams = new FormGrid();
+        rightParams.row(I18n.get("tool.symmetric.label.mode"), modeCombo);
+        rightParams.row(I18n.get("tool.symmetric.label.keySize"), keySizeCombo);
+        rightParams.row(I18n.get("security.symmetric.outEncoding"), outEncodingCombo);
 
         keyArea = Fields.area(2, 40);
         ivField = Fields.mono("");
         ivField.setEnabled(false);
+        aadField = Fields.mono("");
+        aadField.setToolTipText(I18n.get("security.symmetric.aadTip"));
         customIvCheckbox = Fields.check(I18n.get("tool.symmetric.label.customIv"), false);
 
-        // 密钥格式 / 密钥 / IV 是同一组「密钥材料」，用整宽表单让输入列一起拉伸；
-        // IV 的开关放行尾，勾选状态与输入框保持在同一视线上。
         FormGrid keyForm = new FormGrid();
         keyForm.row(I18n.get("tool.symmetric.label.keyFormat"), encodingCombo);
         keyForm.row(I18n.get("tool.symmetric.label.key"), boxedScroll(keyArea));
         keyForm.row(I18n.get("tool.symmetric.label.iv"), ivField, customIvCheckbox);
+        keyForm.row(I18n.get("security.symmetric.aad"), aadField);
 
-        JButton genKeyBtn = Buttons.secondary(I18n.get("tool.symmetric.button.generateKey"));
-        JButton copyKeyBtn = Buttons.ghost(I18n.get("tool.symmetric.button.copyKey"));
+        JButton genKeyBtn = Buttons.secondary(I18n.get("tool.symmetric.button.generateKey"), WorkbenchIcons.refresh());
+        JButton copyKeyBtn = Buttons.ghost(I18n.get("tool.symmetric.button.copyKey"), WorkbenchIcons.copy());
 
-        Card configCard = Card.titled(I18n.get("tool.symmetric.card.config"));
-        JPanel configBody = Layouts.box(0, Tokens.SPACE_MD);
-        configBody.add(Layouts.columns(Tokens.SPACE_XL, cipherParams, modeParams), BorderLayout.NORTH);
+        Card configCard = Card.collapsible(I18n.get("tool.symmetric.card.config"));
+        JPanel configBody = Layouts.box(0, Tokens.SPACE_SM);
+        configBody.add(Layouts.columns(Tokens.SPACE_XL, leftParams, rightParams), BorderLayout.NORTH);
         configBody.add(keyForm, BorderLayout.CENTER);
         configCard.setContent(configBody);
-        // 密钥动作只作用于本卡片，放标题右侧，避免页面中央再多一条按钮行
         configCard.addHeaderAction(genKeyBtn);
         configCard.addHeaderAction(copyKeyBtn);
 
-        // ===== 明文 / 密文：上下分栏，两个大文本域都能拖动分配高度 =====
-        inputArea = Fields.area(4, 40);
-        outputArea = Fields.output(6, 40);
+        inputArea = Fields.area(5, 45);
+        outputArea = Fields.output(6, 45);
+        CodeEditor inputEditor = CodeEditor.wrap(inputArea, true)
+                .enableFileDrop(2_000_000, statusStrip::error);
+        CodeEditor outputEditor = CodeEditor.wrap(outputArea, false);
 
-        JButton encryptBtn = Buttons.primary(I18n.get("tool.symmetric.button.encrypt"));
+        JButton encryptBtn = Buttons.primary(I18n.get("tool.symmetric.button.encrypt"), WorkbenchIcons.play());
         JButton decryptBtn = Buttons.secondary(I18n.get("tool.symmetric.button.decrypt"));
-        JButton clearBtn = Buttons.ghost(I18n.get("tool.symmetric.button.clear"));
+        JButton clearBtn = Buttons.ghost(I18n.get("tool.symmetric.button.clear"), WorkbenchIcons.clear());
 
         Card inputCard = Card.flush(I18n.get("tool.symmetric.card.input"));
-        inputCard.setContent(Fields.scroll(inputArea));
+        inputCard.setContent(inputEditor);
         inputCard.addHeaderAction(encryptBtn);
         inputCard.addHeaderAction(decryptBtn);
         inputCard.addHeaderAction(clearBtn);
 
+        JButton copyOutBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyOutBtn, outputArea::getText, statusStrip);
+        JButton swapBtn = Buttons.snug(I18n.get("security.crypto.swap"), WorkbenchIcons.swap());
+        swapBtn.setToolTipText(I18n.get("security.symmetric.swapTip"));
+
         Card outputCard = Card.flush(I18n.get("tool.symmetric.card.output"));
-        outputCard.setContent(Fields.scroll(outputArea));
+        outputCard.setContent(outputEditor);
+        outputCard.addHeaderAction(swapBtn);
+        outputCard.addHeaderAction(copyOutBtn);
 
         root.add(configCard, BorderLayout.NORTH);
-        root.add(Layouts.splitVertical(inputCard, outputCard, 0.4), BorderLayout.CENTER);
+        root.add(Layouts.splitVertical(inputCard, outputCard, 0.45), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        // ===== 逻辑与事件绑定 =====
         updateKeySizeOptions();
+        updateIvStatus();
 
         algoCombo.addActionListener(e -> {
             updateKeySizeOptions();
             updateIvStatus();
         });
-
         modeCombo.addActionListener(e -> updateIvStatus());
+        customIvCheckbox.addActionListener(e -> updateIvStatus());
 
-        customIvCheckbox.addActionListener(e -> {
-            String mode = (String) modeCombo.getSelectedItem();
-            ivField.setEnabled(customIvCheckbox.isSelected() && SymmetricUtils.requiresIv(mode));
-            if (!ivField.isEnabled()) {
-                ivField.setText("");
-            }
-        });
+        genKeyBtn.addActionListener(e -> generateKey());
+        Buttons.bindCopy(copyKeyBtn, () -> keyArea.getText().trim(), statusStrip);
 
-        genKeyBtn.addActionListener(e -> {
-            try {
-                String algo = getSelectedAlgo();
-                int size = (int) keySizeCombo.getSelectedItem();
-                String encoding = (String) encodingCombo.getSelectedItem();
+        encryptBtn.addActionListener(e -> runEncrypt());
+        decryptBtn.addActionListener(e -> runDecrypt());
 
-                if (encodingCombo.getSelectedIndex() == UTF8_ENCODING_INDEX) {
-                    // 生成纯 ASCII 字符的文本密钥，避免乱码
-                    String charSource = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-                    java.security.SecureRandom random = new java.security.SecureRandom();
-                    int charCount = size / 8; // 128位->16字节, 192位->24字节, 256位->32字节
-                    StringBuilder sb = new StringBuilder();
-                    for (int i = 0; i < charCount; i++) {
-                        sb.append(charSource.charAt(random.nextInt(charSource.length())));
-                    }
-                    keyArea.setText(sb.toString());
-                } else {
-                    String keyStr = SymmetricUtils.generateKey(algo, size);
-                    byte[] raw = Base64.getDecoder().decode(keyStr);
-                    if ("Hex".equals(encoding)) {
-                        keyArea.setText(SymmetricUtils.bytesToHex(raw));
-                    } else {
-                        keyArea.setText(keyStr);
-                    }
-                }
-                outputArea.setText(I18n.get("tool.symmetric.status.keyGenerated", algo, size));
-            } catch (Exception ex) {
-                UIUtils.error(root, I18n.get("tool.symmetric.error.keyGenerate", ex.getMessage()));
-            }
-        });
-
-        copyKeyBtn.addActionListener(e -> {
-            String key = keyArea.getText().trim();
-            if (key.isEmpty()) {
-                UIUtils.error(root, I18n.get("tool.symmetric.error.keyEmpty"));
-                return;
-            }
-            UIUtils.copyToClipboard(key);
-            outputArea.setText(I18n.get("tool.symmetric.status.keyCopied"));
-        });
-
-        encryptBtn.addActionListener(e -> {
-            try {
-                String text = inputArea.getText();
-                if (text.isEmpty()) {
-                    UIUtils.error(root, I18n.get("tool.symmetric.error.encryptInput"));
-                    return;
-                }
-                byte[] keyBytes = getKeyBytes();
-                if (keyBytes == null) {
-                    UIUtils.error(root, I18n.get("tool.symmetric.error.invalidKey"));
-                    return;
-                }
-
-                String algo = getSelectedAlgo();
-                String mode = (String) modeCombo.getSelectedItem();
-                String padding = (String) paddingCombo.getSelectedItem();
-                byte[] ivBytes = getIvBytes();
-
-                String cipher = SymmetricUtils.encrypt(algo, mode, padding, text, keyBytes, ivBytes, false);
-                String header = I18n.get("tool.symmetric.status.encryptSuccess", algo, mode,
-                        SymmetricUtils.isAuthenticated(mode) ? "NoPadding" : padding);
-                if ("ECB".equalsIgnoreCase(mode)) {
-                    header += "\n" + I18n.get("tool.symmetric.warning.ecb");
-                }
-                outputArea.setText(header + "\n" + I18n.get("tool.symmetric.status.ciphertext") + "\n" + cipher);
-            } catch (Exception ex) {
-                UIUtils.error(root, I18n.get("tool.symmetric.error.encrypt", ex.getMessage()));
-            }
-        });
-
-        decryptBtn.addActionListener(e -> {
-            try {
-                String text = inputArea.getText().trim();
-                if (text.isEmpty()) {
-                    UIUtils.error(root, I18n.get("tool.symmetric.error.decryptInput"));
-                    return;
-                }
-                byte[] keyBytes = getKeyBytes();
-                if (keyBytes == null) {
-                    UIUtils.error(root, I18n.get("tool.symmetric.error.invalidKey"));
-                    return;
-                }
-
-                String algo = getSelectedAlgo();
-                String mode = (String) modeCombo.getSelectedItem();
-                String padding = (String) paddingCombo.getSelectedItem();
-                byte[] ivBytes = getIvBytes();
-
-                String plain = SymmetricUtils.decrypt(algo, mode, padding, text, keyBytes, ivBytes, false);
-                outputArea.setText(I18n.get("tool.symmetric.status.decryptSuccess") + "\n"
-                        + I18n.get("tool.symmetric.status.plaintext") + "\n" + plain);
-            } catch (Exception ex) {
-                UIUtils.error(root, I18n.get("tool.symmetric.error.decrypt", ex.getMessage()));
+        swapBtn.addActionListener(e -> {
+            String out = outputArea.getText();
+            if (!out.isEmpty()) {
+                inputArea.setText(out);
+                inputArea.setCaretPosition(0);
             }
         });
 
         clearBtn.addActionListener(e -> {
             inputArea.setText("");
             outputArea.setText("");
+            statusStrip.clear();
         });
 
         return root;
     }
 
-    /**
-     * 卡片内部嵌的文本域滚动区。
-     *
-     * <p>卡片底色与文本域底色相同，不描一条细线的话密钥框会整个「消失」在卡片里；
-     * 这里只用最弱的分隔色画 1px，不会和卡片描边叠成双层边框。</p>
-     */
+    private void generateKey() {
+        try {
+            String algo = getSelectedAlgo();
+            Integer selectedSize = (Integer) keySizeCombo.getSelectedItem();
+            int size = selectedSize == null ? 128 : selectedSize;
+            String encoding = (String) encodingCombo.getSelectedItem();
+
+            if (encodingCombo.getSelectedIndex() == UTF8_ENCODING_INDEX) {
+                String chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+                SecureRandom random = new SecureRandom();
+                int count = size / 8;
+                StringBuilder sb = new StringBuilder(count);
+                for (int i = 0; i < count; i++) {
+                    sb.append(chars.charAt(random.nextInt(chars.length())));
+                }
+                keyArea.setText(sb.toString());
+            } else {
+                String keyStr = SymmetricUtils.generateKey(algo, size);
+                byte[] raw = Base64.getDecoder().decode(keyStr);
+                keyArea.setText("Hex".equals(encoding) ? SymmetricUtils.bytesToHex(raw) : keyStr);
+            }
+            statusStrip.success(I18n.get("tool.symmetric.status.keyGenerated", algo, size));
+        } catch (Exception ex) {
+            statusStrip.error(I18n.get("tool.symmetric.error.keyGenerate", Errors.describeRoot(ex)));
+        }
+    }
+
+    private void runEncrypt() {
+        try {
+            String text = inputArea.getText();
+            if (text.isEmpty()) {
+                statusStrip.warn(I18n.get("tool.symmetric.error.encryptInput"));
+                return;
+            }
+            byte[] keyBytes = getKeyBytes();
+            if (keyBytes == null) {
+                statusStrip.error(I18n.get("tool.symmetric.error.invalidKey"));
+                return;
+            }
+            String algo = getSelectedAlgo();
+            String mode = (String) modeCombo.getSelectedItem();
+            String padding = (String) paddingCombo.getSelectedItem();
+            byte[] ivBytes = getIvBytes();
+            boolean useHex = "Hex".equals(outEncodingCombo.getSelectedItem());
+            byte[] aad = getAadBytes(mode);
+
+            String cipher = SymmetricUtils.encrypt(algo, mode, padding, text, keyBytes, ivBytes, useHex, aad);
+            outputArea.setText(cipher);
+            outputArea.setCaretPosition(0);
+
+            String effectivePad = SymmetricUtils.isAuthenticated(mode) ? "NoPadding" : padding;
+            if ("ECB".equalsIgnoreCase(mode)) {
+                statusStrip.warn(I18n.get("tool.symmetric.warning.ecb"));
+            } else {
+                statusStrip.success(I18n.get("tool.symmetric.status.encryptSuccess", algo, mode, effectivePad));
+            }
+        } catch (Exception ex) {
+            statusStrip.error(I18n.get("tool.symmetric.error.encrypt", Errors.describeRoot(ex)));
+        }
+    }
+
+    private void runDecrypt() {
+        try {
+            String text = inputArea.getText().trim();
+            if (text.isEmpty()) {
+                statusStrip.warn(I18n.get("tool.symmetric.error.decryptInput"));
+                return;
+            }
+            byte[] keyBytes = getKeyBytes();
+            if (keyBytes == null) {
+                statusStrip.error(I18n.get("tool.symmetric.error.invalidKey"));
+                return;
+            }
+            String algo = getSelectedAlgo();
+            String mode = (String) modeCombo.getSelectedItem();
+            String padding = (String) paddingCombo.getSelectedItem();
+            byte[] ivBytes = getIvBytes();
+            boolean isHex = "Hex".equals(outEncodingCombo.getSelectedItem());
+            byte[] aad = getAadBytes(mode);
+
+            String plain = SymmetricUtils.decrypt(algo, mode, padding, text, keyBytes, ivBytes, isHex, aad);
+            outputArea.setText(plain);
+            outputArea.setCaretPosition(0);
+            statusStrip.success(I18n.get("tool.symmetric.status.decryptSuccess"));
+        } catch (Exception ex) {
+            statusStrip.error(I18n.get("tool.symmetric.error.decrypt", Errors.describeRoot(ex)));
+        }
+    }
+
     private static JScrollPane boxedScroll(JTextArea area) {
         JScrollPane scroll = Fields.scroll(area);
         scroll.setBorder(KitBorders.lineSubtle(1, 1, 1, 1));
@@ -243,8 +256,7 @@ public class SymmetricPanel extends ToolPanel {
 
     private String getSelectedAlgo() {
         String sel = (String) algoCombo.getSelectedItem();
-        if ("3DES".equals(sel)) return "DESede";
-        return sel;
+        return "3DES".equals(sel) ? "DESede" : sel;
     }
 
     private void updateKeySizeOptions() {
@@ -263,43 +275,46 @@ public class SymmetricPanel extends ToolPanel {
         }
     }
 
-    /**
-     * IV 只在 CBC / GCM 下有意义；GCM 自带认证标签，padding 对它不适用。
-     *
-     * <p>ECB 保留可解密能力，但它不使用 IV，也不提供语义安全——相同的明文块
-     * 永远得到相同的密文块——所以这里同时把它标注出来。</p>
-     */
     private void updateIvStatus() {
         String mode = (String) modeCombo.getSelectedItem();
         boolean needsIv = SymmetricUtils.requiresIv(mode);
         boolean authenticated = SymmetricUtils.isAuthenticated(mode);
 
         paddingCombo.setEnabled(!authenticated);
-        paddingCombo.setToolTipText(authenticated
-                ? I18n.get("tool.symmetric.tooltip.gcmPadding")
-                : null);
+        paddingCombo.setToolTipText(authenticated ? I18n.get("tool.symmetric.tooltip.gcmPadding") : null);
 
+        aadField.setEnabled(authenticated);
         customIvCheckbox.setEnabled(needsIv);
         if (!needsIv) {
             customIvCheckbox.setSelected(false);
             ivField.setText("");
         }
         ivField.setEnabled(needsIv && customIvCheckbox.isSelected());
+        ivEncodingCombo.setEnabled(needsIv && customIvCheckbox.isSelected());
+    }
+
+    private byte[] getAadBytes(String mode) {
+        if (!SymmetricUtils.isAuthenticated(mode)) {
+            return null;
+        }
+        String aad = aadField.getText();
+        return aad == null || aad.isEmpty() ? null : aad.getBytes(StandardCharsets.UTF_8);
     }
 
     private byte[] getKeyBytes() {
         String keyText = keyArea.getText().trim();
-        if (keyText.isEmpty()) return null;
-        String format = (String) encodingCombo.getSelectedItem();
+        if (keyText.isEmpty()) {
+            return null;
+        }
         try {
-            if ("Hex".equals(format)) {
+            int idx = encodingCombo.getSelectedIndex();
+            if (idx == 1) {
                 return SymmetricUtils.hexToBytes(keyText);
-            } else if (encodingCombo.getSelectedIndex() == UTF8_ENCODING_INDEX) {
-                return keyText.getBytes(StandardCharsets.UTF_8);
-            } else {
-                // Base64
-                return Base64.getDecoder().decode(keyText);
             }
+            if (idx == UTF8_ENCODING_INDEX) {
+                return keyText.getBytes(StandardCharsets.UTF_8);
+            }
+            return Base64.getDecoder().decode(keyText);
         } catch (Exception e) {
             return null;
         }
@@ -310,13 +325,16 @@ public class SymmetricPanel extends ToolPanel {
             return null;
         }
         String ivText = ivField.getText().trim();
-        if (ivText.isEmpty()) return null;
-        // 支持 Hex 或直接普通字符串，这里优先将其作为 Base64 解码，失败则直接取字节
-        try {
-            return Base64.getDecoder().decode(ivText);
-        } catch (Exception e) {
+        if (ivText.isEmpty()) {
+            return null;
+        }
+        int idx = ivEncodingCombo.getSelectedIndex();
+        if (idx == 1) {
+            return SymmetricUtils.hexToBytes(ivText);
+        }
+        if (idx == UTF8_ENCODING_INDEX) {
             return ivText.getBytes(StandardCharsets.UTF_8);
         }
+        return Base64.getDecoder().decode(ivText);
     }
-
 }

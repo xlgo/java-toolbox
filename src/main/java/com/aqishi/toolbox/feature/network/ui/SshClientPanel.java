@@ -1,10 +1,8 @@
 package com.aqishi.toolbox.feature.network.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
-import com.aqishi.toolbox.util.UIUtils;
-
-import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.domain.SshConnectionConfig;
+import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.ui.SshConfigDialog;
 import com.aqishi.toolbox.feature.network.ssh.ui.SshSessionTabPanel;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
@@ -12,9 +10,15 @@ import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.TreePath;
@@ -26,23 +30,30 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * SSH 客户端工具面板：支持服务器连接管理、分组树展示、多会话交互终端与 SFTP 文件传输
+ * SSH 客户端工具面板：支持服务器连接管理、分组树过滤、多会话交互终端与 SFTP 文件传输。
  */
 public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
 
-    private final SshConfigStore configStore;
+    private SshConfigStore configStore;
 
     private JTextField searchField;
     private JTree serverTree;
     private DefaultTreeModel treeModel;
     private DefaultMutableTreeNode rootNode;
+    private StatusStrip statusStrip;
 
     private JTabbedPane sessionTabbedPane;
     private JPanel welcomeTabPanel;
 
     public SshClientPanel() {
         super(ToolCatalog.SSH);
-        this.configStore = SshConfigStore.getInstance();
+    }
+
+    private SshConfigStore getConfigStore() {
+        if (configStore == null) {
+            configStore = SshConfigStore.getInstance();
+        }
+        return configStore;
     }
 
     /** Closes all interactive SSH sessions when the main window exits. */
@@ -50,8 +61,8 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         if (sessionTabbedPane == null) return;
         for (int i = 0; i < sessionTabbedPane.getTabCount(); i++) {
             Component component = sessionTabbedPane.getComponentAt(i);
-            if (component instanceof SshSessionTabPanel) {
-                ((SshSessionTabPanel) component).closeSession();
+            if (component instanceof SshSessionTabPanel tab) {
+                tab.closeSession();
             }
         }
     }
@@ -63,38 +74,33 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
 
     @Override
     protected JComponent build() {
-        JSplitPane mainSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
-        mainSplit.setDividerLocation(260);
-        mainSplit.setContinuousLayout(true);
+        statusStrip = new StatusStrip();
 
         // 1. 左侧：服务器连接列表与分组树
-        JPanel leftPanel = new JPanel(new BorderLayout(6, 6));
-        leftPanel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
+        JPanel leftPanel = Layouts.box(0, Tokens.SPACE_SM);
 
-        // 搜索框
-        JPanel searchBox = new JPanel(new BorderLayout(4, 4));
-        searchField = Fields.text("", "搜索服务器名称、Host...");
-        JButton searchBtn = Buttons.secondary("搜索");
+        JPanel searchBox = Layouts.box(Tokens.SPACE_XS, 0);
+        searchField = Fields.text("", I18n.get("network.kit.filterPlaceholder"));
+        JButton searchBtn = Buttons.secondary(I18n.get("tool.ssh.btn.search"));
         searchBtn.addActionListener(e -> refreshServerTree());
+        searchField.addActionListener(e -> refreshServerTree());
+        searchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { refreshServerTree(); }
+            @Override public void removeUpdate(DocumentEvent e) { refreshServerTree(); }
+            @Override public void changedUpdate(DocumentEvent e) { refreshServerTree(); }
+        });
         searchBox.add(searchField, BorderLayout.CENTER);
         searchBox.add(searchBtn, BorderLayout.EAST);
 
-        // 绑定按键回车即搜索
-        searchField.addActionListener(e -> refreshServerTree());
-
-        // 服务器 JTree
-        rootNode = new DefaultMutableTreeNode("服务器配置");
+        rootNode = new DefaultMutableTreeNode(I18n.get("tool.ssh.tree.root"));
         treeModel = new DefaultTreeModel(rootNode);
         serverTree = new JTree(treeModel);
         serverTree.setFont(Tokens.fontBody());
-        serverTree.setRowHeight(24);
+        serverTree.setRowHeight(26);
         serverTree.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);
         serverTree.setShowsRootHandles(true);
-
-        // 展开根节点
         serverTree.setRootVisible(false);
 
-        // 双击连接节点触发连接
         serverTree.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
@@ -107,67 +113,52 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
                 }
             }
         });
-
-        // 树节点右键菜单
         serverTree.setComponentPopupMenu(createTreePopupMenu());
 
-        JScrollPane treeScroll = new JScrollPane(serverTree);
-        treeScroll.setBorder(BorderFactory.createLineBorder(Tokens.border(), 1));
-
-        // 底部工具栏按钮
-        JPanel treeToolBar = new JPanel(new GridLayout(2, 2, 4, 4));
-        JButton addBtn = Buttons.primary("+ 新增");
+        JButton addBtn = Buttons.primary(I18n.get("tool.ssh.btn.add"));
         addBtn.addActionListener(e -> openConfigDialog(null));
-
-        JButton editBtn = Buttons.secondary("修改");
+        JButton editBtn = Buttons.secondary(I18n.get("tool.ssh.btn.edit"));
         editBtn.addActionListener(e -> editSelectedServer());
-
-        JButton delBtn = Buttons.secondary("删除");
+        JButton delBtn = Buttons.danger(I18n.get("tool.ssh.btn.delete"));
         delBtn.addActionListener(e -> deleteSelectedServer());
-
-        JButton connBtn = Buttons.primary("⚡ 发起连接");
+        JButton connBtn = Buttons.primary(I18n.get("tool.ssh.btn.connect"));
         connBtn.addActionListener(e -> connectSelectedServer());
 
-        treeToolBar.add(addBtn);
-        treeToolBar.add(editBtn);
-        treeToolBar.add(delBtn);
-        treeToolBar.add(connBtn);
+        JPanel treeToolBar = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
+                addBtn, editBtn, delBtn, connBtn);
 
         leftPanel.add(searchBox, BorderLayout.NORTH);
-        leftPanel.add(treeScroll, BorderLayout.CENTER);
+        leftPanel.add(Fields.scroll(serverTree), BorderLayout.CENTER);
         leftPanel.add(treeToolBar, BorderLayout.SOUTH);
 
-        mainSplit.setLeftComponent(leftPanel);
-
-        // 2. 右侧：多会话页签区 JTabbedPane
+        // 2. 右侧：多会话页签区
         sessionTabbedPane = new JTabbedPane();
         sessionTabbedPane.setFont(Tokens.fontSectionTitle());
-
-        // 创建默认引导页
+        sessionTabbedPane.setTabLayoutPolicy(JTabbedPane.SCROLL_TAB_LAYOUT);
         welcomeTabPanel = createWelcomePanel();
-        sessionTabbedPane.addTab("起始页", welcomeTabPanel);
+        sessionTabbedPane.addTab(I18n.get("tool.ssh.tab.welcome"), welcomeTabPanel);
 
-        mainSplit.setRightComponent(sessionTabbedPane);
-
-        // 加载服务器数据
         refreshServerTree();
 
-        return mainSplit;
+        JPanel root = Layouts.page();
+        root.add(Layouts.splitHorizontal(leftPanel, sessionTabbedPane, 0.25, 0.24), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+        return root;
     }
 
     private JPopupMenu createTreePopupMenu() {
         JPopupMenu menu = new JPopupMenu();
 
-        JMenuItem connItem = new JMenuItem("⚡ 发起 SSH 连接");
+        JMenuItem connItem = new JMenuItem(I18n.get("tool.ssh.menu.connect"));
         connItem.addActionListener(e -> connectSelectedServer());
 
-        JMenuItem editItem = new JMenuItem("修改配置...");
+        JMenuItem editItem = new JMenuItem(I18n.get("tool.ssh.menu.edit"));
         editItem.addActionListener(e -> editSelectedServer());
 
-        JMenuItem copyItem = new JMenuItem("复制/克隆配置");
+        JMenuItem copyItem = new JMenuItem(I18n.get("tool.ssh.menu.clone"));
         copyItem.addActionListener(e -> cloneSelectedServer());
 
-        JMenuItem delItem = new JMenuItem("删除服务器");
+        JMenuItem delItem = new JMenuItem(I18n.get("tool.ssh.menu.delete"));
         delItem.addActionListener(e -> deleteSelectedServer());
 
         menu.add(connItem);
@@ -182,16 +173,14 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         rootNode.removeAllChildren();
 
         String filter = searchField != null ? searchField.getText().trim().toLowerCase() : "";
-        Map<String, List<SshConnectionConfig>> grouped = configStore.getGroupedConfigs();
+        Map<String, List<SshConnectionConfig>> grouped = getConfigStore().getGroupedConfigs();
 
         for (Map.Entry<String, List<SshConnectionConfig>> entry : grouped.entrySet()) {
-            String groupName = entry.getKey();
-            DefaultMutableTreeNode groupNode = new DefaultMutableTreeNode(groupName);
+            DefaultMutableTreeNode groupNode = new DefaultMutableTreeNode(entry.getKey());
 
             for (SshConnectionConfig cfg : entry.getValue()) {
                 if (filter.isEmpty() || matchesFilter(cfg, filter)) {
-                    DefaultMutableTreeNode itemNode = new DefaultMutableTreeNode(cfg);
-                    groupNode.add(itemNode);
+                    groupNode.add(new DefaultMutableTreeNode(cfg));
                 }
             }
 
@@ -201,8 +190,6 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         }
 
         treeModel.reload();
-
-        // 展开所有分组节点
         for (int i = 0; i < serverTree.getRowCount(); i++) {
             serverTree.expandRow(i);
         }
@@ -212,16 +199,15 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         if (cfg.getName() != null && cfg.getName().toLowerCase().contains(filter)) return true;
         if (cfg.getHost() != null && cfg.getHost().toLowerCase().contains(filter)) return true;
         if (cfg.getUsername() != null && cfg.getUsername().toLowerCase().contains(filter)) return true;
-        if (cfg.getGroup() != null && cfg.getGroup().toLowerCase().contains(filter)) return true;
-        return false;
+        return cfg.getGroup() != null && cfg.getGroup().toLowerCase().contains(filter);
     }
 
     private SshConnectionConfig getSelectedConfig() {
         TreePath path = serverTree.getSelectionPath();
         if (path == null) return null;
         DefaultMutableTreeNode node = (DefaultMutableTreeNode) path.getLastPathComponent();
-        if (node != null && node.getUserObject() instanceof SshConnectionConfig) {
-            return (SshConnectionConfig) node.getUserObject();
+        if (node != null && node.getUserObject() instanceof SshConnectionConfig cfg) {
+            return cfg;
         }
         return null;
     }
@@ -232,8 +218,11 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         dialog.setVisible(true);
 
         if (dialog.isSaved()) {
-            configStore.addOrUpdate(dialog.getConfig());
+            getConfigStore().addOrUpdate(dialog.getConfig());
             refreshServerTree();
+            if (statusStrip != null) {
+                statusStrip.success(dialog.getConfig().toString());
+            }
         }
     }
 
@@ -241,8 +230,8 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         SshConnectionConfig cfg = getSelectedConfig();
         if (cfg != null) {
             openConfigDialog(cfg);
-        } else {
-            UIUtils.info(serverTree, "请先在左侧树中选择要修改的服务器配置");
+        } else if (statusStrip != null) {
+            statusStrip.info(I18n.get("tool.ssh.selectToEdit"));
         }
     }
 
@@ -250,7 +239,7 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         SshConnectionConfig cfg = getSelectedConfig();
         if (cfg != null) {
             SshConnectionConfig cloned = cfg.duplicate();
-            cloned.setName(cfg.getName() + " (副本)");
+            cloned.setName(cfg.getName() + " (Copy)");
             openConfigDialog(cloned);
         }
     }
@@ -258,30 +247,32 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
     private void deleteSelectedServer() {
         SshConnectionConfig cfg = getSelectedConfig();
         if (cfg != null) {
-            boolean confirm = UIUtils.confirm(serverTree, "确定删除服务器配置 \"" + cfg.getName() + "\" ?", "确认删除");
+            boolean confirm = UIUtils.confirm(serverTree,
+                    I18n.get("tool.ssh.deleteConfirm", cfg.getName()),
+                    I18n.get("tool.ssh.deleteConfirm.title"));
             if (confirm) {
-                configStore.delete(cfg.getId());
+                getConfigStore().delete(cfg.getId());
                 refreshServerTree();
+                if (statusStrip != null) {
+                    statusStrip.info(cfg.getName());
+                }
             }
-        } else {
-            UIUtils.info(serverTree, "请先在左侧树中选择要删除的服务器配置");
+        } else if (statusStrip != null) {
+            statusStrip.info(I18n.get("tool.ssh.selectToDelete"));
         }
     }
 
-    /**
-     * 打开并建立新的 SSH 会话 Tab 页
-     */
+    /** 打开并建立新的 SSH 会话 Tab 页。 */
     private void connectSelectedServer() {
         SshConnectionConfig cfg = getSelectedConfig();
         if (cfg == null) {
-            UIUtils.info(serverTree, "请先在左侧选择要连接的服务器");
+            if (statusStrip != null) {
+                statusStrip.info(I18n.get("tool.ssh.selectToConnect"));
+            }
             return;
         }
 
-        // 建立 SessionTabPanel
         SshSessionTabPanel sessionTab = new SshSessionTabPanel(cfg);
-
-        // 添加到 JTabbedPane
         String tabTitle = cfg.getName() != null && !cfg.getName().isEmpty() ? cfg.getName() : cfg.getHost();
         sessionTabbedPane.addTab(tabTitle, sessionTab);
 
@@ -290,24 +281,15 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
         sessionTabbedPane.setSelectedIndex(tabIndex);
     }
 
-    /**
-     * 自定义带关闭图标的 Tab 标题头
-     */
     private JPanel createTabHeader(String title, SshSessionTabPanel sessionTab) {
-        JPanel header = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        JPanel header = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_XS, 0));
         header.setOpaque(false);
 
         JLabel titleLabel = new JLabel(title);
         titleLabel.setFont(Tokens.fontSectionTitle());
 
-        JButton closeBtn = new JButton("×");
-        closeBtn.setFont(new Font("SansSerif", Font.BOLD, 12));
-        closeBtn.setMargin(new Insets(0, 4, 0, 4));
-        closeBtn.setFocusable(false);
-        closeBtn.setBorderPainted(false);
-        closeBtn.setContentAreaFilled(false);
-        closeBtn.setToolTipText("关闭此会话");
-
+        JButton closeBtn = Buttons.compact("×");
+        closeBtn.setToolTipText(I18n.get("tool.ssh.closeTab"));
         closeBtn.addActionListener(e -> {
             int idx = sessionTabbedPane.indexOfComponent(sessionTab);
             if (idx >= 0) {
@@ -322,29 +304,17 @@ public class SshClientPanel extends ToolPanel implements ManagedResourceOwner {
     }
 
     private JPanel createWelcomePanel() {
-        Card welcomeCard = new Card("SSH 远程终端客户端", "快捷管理 Linux/Unix 服务器，集成 ANSI 交互终端与 SFTP 文件管理");
-        
-        JPanel box = new JPanel();
-        box.setLayout(new BoxLayout(box, BoxLayout.Y_AXIS));
-        box.setOpaque(false);
+        Card welcomeCard = Card.titled(I18n.get("tool.ssh.welcome.title"),
+                I18n.get("network.kit.ssh.welcomeHint"));
 
-        JLabel iconLabel = new JLabel("💻", SwingConstants.CENTER);
-        iconLabel.setFont(new Font("Segoe UI Emoji", Font.PLAIN, 48));
-        iconLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
-
-        JPanel btnBox = new JPanel(new FlowLayout(FlowLayout.CENTER, 12, 12));
-        btnBox.setOpaque(false);
-        JButton newConnBtn = Buttons.primary("+ 新增服务器配置");
+        JButton newConnBtn = Buttons.primary(I18n.get("tool.ssh.welcome.addBtn"));
         newConnBtn.addActionListener(e -> openConfigDialog(null));
-        btnBox.add(newConnBtn);
-        btnBox.setAlignmentX(Component.CENTER_ALIGNMENT);
 
-        box.add(iconLabel);
-        box.add(Box.createVerticalStrut(16));
-        box.add(btnBox);
+        JPanel box = Layouts.stack(Tokens.SPACE_MD,
+                Fields.caption(I18n.get("tool.ssh.welcome.subtitle")),
+                Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS, newConnBtn));
+        welcomeCard.setContent(box);
 
-        welcomeCard.add(box, BorderLayout.CENTER);
-        
         JPanel wrap = new JPanel(new GridBagLayout());
         wrap.setOpaque(false);
         wrap.add(welcomeCard);

@@ -30,15 +30,9 @@ import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.infra.kafka.KafkaClient;
 import com.aqishi.toolbox.infra.messaging.KafkaResource;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.ActionBar;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.FormGrid;
-import com.aqishi.toolbox.ui.kit.KitBorders;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.JsonFormatter;
 import com.aqishi.toolbox.util.UIUtils;
 
 import org.apache.kafka.clients.admin.*;
@@ -57,6 +51,8 @@ import javax.swing.table.DefaultTableModel;
 import javax.swing.table.TableRowSorter;
 import javax.swing.RowFilter;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -65,6 +61,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 
 /**
@@ -90,10 +87,9 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
     private boolean ignoreProfileEvents = false;
 
     // Collapsible Connection Config
-    private JPanel connHeaderPanel;
-    private JPanel connBodyPanel;
-    private JLabel connToggleLabel;
-    private boolean connCollapsed = false;
+    private Card connectionCard;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
 
     private JTextField serversField;
     private JTextArea customPropsArea;
@@ -163,6 +159,8 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
     private JTable messageHeadersTable;
     private DefaultTableModel messageHeadersTableModel;
     private JButton fetchBtn;
+    private JButton cancelFetchBtn;
+    private SwingWorker<List<ConsumerRecord<byte[], byte[]>>, Void> fetchWorker;
     private JLabel fetchStatusLabel;
     private final List<ConsumerRecord<byte[], byte[]>> fetchedRecords = new ArrayList<>();
     private boolean userManualModeSet = false;
@@ -266,13 +264,16 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
 
     @Override
     protected JComponent build() {
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("data.kit.disconnected"));
         JPanel root = Layouts.page();
 
-        // 连接配置固定在顶部（高度自适应，可整块折叠）：连上之后把纵向空间全部让给下面的工作区
+        // 连接配置固定在顶部（可整块折叠），状态徽章与连接/断开按钮常驻 Header
         root.add(buildConnectionCard(), BorderLayout.NORTH);
 
         // 运维控制台的固定动线是「选对象 → 看详情」，左窄右宽用可拖动分隔条按 3:7 分栏
         root.add(Layouts.splitHorizontal(buildBrowser(), buildWorkspace(), 0.3), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         // --- Hook Listeners ---
         setupListeners();
@@ -308,23 +309,10 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
      * 再用 {@link Card.Hairline} 跟表单分隔，视觉上与其它卡片一致。</p>
      */
     private Card buildConnectionCard() {
-        connToggleLabel = new JLabel("▼ Kafka 连接配置 (点击折叠)");
-        connToggleLabel.setFont(Tokens.fontSectionTitle());
-        connToggleLabel.setForeground(Tokens.foreground());
-
-        // 连接状态先用文字说清楚，再叠加语义色：只靠颜色的话色觉障碍用户读不出来
         connStatusLabel = new JLabel();
         connStatusLabel.setFont(Tokens.fontCaption());
+        statusBadge = Badges.neutral(I18n.get("data.kit.disconnected"));
 
-        connHeaderPanel = new JPanel(new BorderLayout(Tokens.SPACE_SM, 0));
-        connHeaderPanel.setOpaque(false);
-        connHeaderPanel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        connHeaderPanel.setBorder(KitBorders.padding(
-                Tokens.SPACE_MD - 2, Tokens.CARD_PADDING, Tokens.SPACE_SM, Tokens.CARD_PADDING));
-        connHeaderPanel.add(connToggleLabel, BorderLayout.WEST);
-        connHeaderPanel.add(connStatusLabel, BorderLayout.EAST);
-
-        // 三行共用同一个标签列，长标签（自定义属性）也能和输入列严格对齐
         profileCombo = Fields.combo(new String[0], 180);
         profileCombo.addActionListener(e -> onProfileSelected());
         saveProfileBtn = Buttons.secondary("保存配置");
@@ -342,7 +330,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         java.util.List<SshConnectionConfig> sshList = SshConfigStore.getInstance().getAll();
         sshCombo = Fields.combo(sshList.toArray(new SshConnectionConfig[0]));
         sshCombo.setEnabled(false);
-        useSshCheck.addActionListener(e -> sshCombo.setEnabled(useSshCheck.isSelected()));
+        useSshCheck.addActionListener(e -> sshCombo.setEnabled(useSshCheck.isSelected() && !isConnected));
         SshConfigStore.getInstance().addChangeListener(sshChanges);
 
         JPanel sshRow = Layouts.box(Tokens.SPACE_MD, 0);
@@ -351,38 +339,21 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
 
         FormGrid form = new FormGrid();
         form.rowCompact("已存配置:", profileCombo, Layouts.wrapRow(saveProfileBtn, delProfileBtn));
-        form.row("Bootstrap Servers:", serversField, Layouts.wrapRow(testBtn, connBtn));
+        form.row("Bootstrap Servers:", serversField);
         form.row("SSH 隧道:", sshRow);
         form.row("连接提示:", Fields.note("隧道模式请填写 SSH 服务器可访问的 Kafka 地址；如果 Broker 返回的 advertised.listeners 是本机不可达地址，连接会明确提示需要调整 Kafka 端配置。"));
-        // 卡片底色与文本域底色相同，属性框放进有内边距的卡片时要靠细描边才看得出边界
         form.row("自定义属性 (Key=Value):", Fields.scrollBoxed(customPropsArea));
 
-        connBodyPanel = Layouts.box();
-        connBodyPanel.setBorder(KitBorders.padding(
-                Tokens.SPACE_MD, Tokens.CARD_PADDING, Tokens.CARD_PADDING, Tokens.CARD_PADDING));
-        connBodyPanel.add(form, BorderLayout.CENTER);
-
-        JPanel headerBlock = Layouts.box();
-        headerBlock.add(connHeaderPanel, BorderLayout.CENTER);
-        headerBlock.add(new Card.Hairline(), BorderLayout.SOUTH);
-
-        // 折叠时 connBodyPanel 整块隐藏，卡片自动收成一条标题带
-        JPanel body = Layouts.box();
-        body.add(headerBlock, BorderLayout.NORTH);
-        body.add(connBodyPanel, BorderLayout.CENTER);
-
-        Card card = Card.plain().setFlush(true);
-        card.setContent(body);
+        connectionCard = Card.titled(getLabel()).setCollapsible(true);
+        connectionCard.addHeaderAction(statusBadge);
+        connectionCard.addHeaderAction(testBtn);
+        connectionCard.addHeaderAction(connBtn);
+        connectionCard.setContent(form);
 
         bindConnectionStatus();
-        return card;
+        return connectionCard;
     }
 
-    /**
-     * 连接状态跟随「连接 / 断开」按钮的文案变化。
-     *
-     * <p>监听按钮文案而不是往 connect()/disconnect() 里插一行，是为了完全不碰连接管理代码。</p>
-     */
     private void bindConnectionStatus() {
         updateConnStatus();
         connBtn.addPropertyChangeListener("text", e -> updateConnStatus());
@@ -392,6 +363,11 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         boolean connected = "断开".equals(connBtn.getText());
         connStatusLabel.setText(connected ? "状态：已连接" : "状态：未连接");
         connStatusLabel.setForeground(connected ? Tokens.success() : Tokens.danger());
+        if (statusBadge != null) {
+            statusBadge.setBadge(
+                    connected ? I18n.get("data.kit.connected") : I18n.get("data.kit.disconnected"),
+                    connected ? Badges.Tone.SUCCESS : Badges.Tone.NEUTRAL);
+        }
     }
 
     // ==================== 左栏：对象浏览 ====================
@@ -456,6 +432,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
             public boolean isCellEditable(int row, int column) { return false; }
         };
         lagTable = new JTable(lagTableModel);
+        Tables.style(lagTable);
         lagStatusLabel = statusLabel("选择左侧消费组查看消费详情。(提示: 双击主题可直接切换到相应主题)");
 
         Card card = Card.plain().setFlush(true);
@@ -481,11 +458,11 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
 
         msgSearchField = Fields.text("", "过滤 Value/Key...");
         fetchBtn = Buttons.primary("拉取消息");
-        // ActionBar 只锁最大宽度，窄窗口下按钮仍会被压到最小宽度而把文案省略成「拉取...」；
-        // 主操作不该被截断，所以把最小宽度提到首选宽度，让检索框先让出空间
         fetchBtn.setMinimumSize(fetchBtn.getPreferredSize());
+        cancelFetchBtn = Buttons.danger(I18n.get("devtools.cancel"));
+        cancelFetchBtn.setEnabled(false);
+        cancelFetchBtn.addActionListener(e -> cancelFetchMessages());
 
-        // 用 ActionBar：窄窗口下先压缩检索框，「拉取消息」不会被挤到第二行，下拉框也不会被拉宽
         ActionBar bar = new ActionBar();
         bar.left(Fields.label("分区:"));
         bar.left(partitionCombo);
@@ -495,6 +472,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         bar.left(msgLimitSpinner);
         bar.left(Fields.label("检索:"));
         bar.left(msgSearchField);
+        bar.right(cancelFetchBtn);
         bar.right(fetchBtn);
 
         Card controls = Card.plain();
@@ -516,6 +494,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
             }
         };
         messageTable = new JTable(messageTableModel);
+        Tables.style(messageTable);
         messageTableSorter = new TableRowSorter<>(messageTableModel);
         messageTable.setRowSorter(messageTableSorter);
 
@@ -533,19 +512,31 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
 
         JPanel messageDetailContainer = new JPanel(new BorderLayout(0, 2));
 
-        JPanel detailToolBar = new JPanel(new BorderLayout(8, 0));
+        JPanel detailToolBar = new JPanel(new BorderLayout(Tokens.SPACE_SM, 0));
+        detailToolBar.setOpaque(false);
         detailToolBar.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(0, 0, 1, 0, UIManager.getColor("Component.borderColor")),
+                BorderFactory.createMatteBorder(0, 0, 1, 0, Tokens.border()),
                 BorderFactory.createEmptyBorder(4, 8, 4, 8)
         ));
 
         detailViewModeCombo = Fields.combo(new String[]{"🔤 文本模式", "🔢 HEX 模式"}, 110);
         detailToolBar.add(detailViewModeCombo, BorderLayout.WEST);
 
-        JPanel rightBtnsPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        formatDetectStatusLabel = Fields.caption("");
 
-        formatDetectStatusLabel = new JLabel("");
-        formatDetectStatusLabel.setFont(UIUtils.plainFont());
+        JButton beautifyInlineBtn = Buttons.secondary(I18n.get("network.kit.beautify"));
+        beautifyInlineBtn.addActionListener(e -> {
+            String txt = messageDetailArea.getText();
+            if (txt == null || txt.isBlank()) return;
+            try {
+                messageDetailArea.setText(JsonFormatter.pretty(txt));
+                messageDetailArea.setCaretPosition(0);
+            } catch (Exception ex) {
+                if (statusStrip != null) statusStrip.warn(Errors.describeRoot(ex));
+            }
+        });
+        JButton copyDetailBtn = Buttons.secondary(I18n.get("devtools.copy"));
+        Buttons.bindCopy(copyDetailBtn, () -> messageDetailArea.getText(), statusStrip);
 
         floatJsonBtn = UIUtils.button("{ } JSON", 85);
         floatJsonBtn.setToolTipText("JSON 格式化工具");
@@ -558,7 +549,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                 txt = messageDetailArea.getText();
             }
             if (txt == null || txt.trim().isEmpty()) {
-                UIUtils.info(getView(), "请先选择需要格式化的消息内容！");
+                if (statusStrip != null) statusStrip.info("请先选择需要格式化的消息内容！");
                 return;
             }
             jumpToFormatter("json.format", txt);
@@ -570,26 +561,26 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                 txt = messageDetailArea.getText();
             }
             if (txt == null || txt.trim().isEmpty()) {
-                UIUtils.info(getView(), "请先选择需要格式化的消息内容！");
+                if (statusStrip != null) statusStrip.info("请先选择需要格式化的消息内容！");
                 return;
             }
             jumpToFormatter("xml.format", txt);
         });
 
-        rightBtnsPanel.add(formatDetectStatusLabel);
-        rightBtnsPanel.add(floatJsonBtn);
-        rightBtnsPanel.add(floatXmlBtn);
+        JPanel rightBtnsPanel = Layouts.wrapRow(Tokens.SPACE_XS, 0,
+                formatDetectStatusLabel, beautifyInlineBtn, copyDetailBtn, floatJsonBtn, floatXmlBtn);
 
         detailToolBar.add(rightBtnsPanel, BorderLayout.EAST);
 
         messageDetailContainer.add(detailToolBar, BorderLayout.NORTH);
-        messageDetailContainer.add(Fields.scroll(messageDetailArea), BorderLayout.CENTER);
+        messageDetailContainer.add(CodeEditor.wrap(messageDetailArea), BorderLayout.CENTER);
 
         messageHeadersTableModel = new DefaultTableModel(new String[]{"属性名称 (Key)", "属性值 (Value)"}, 0) {
             @Override
             public boolean isCellEditable(int row, int column) { return false; }
         };
         messageHeadersTable = new JTable(messageHeadersTableModel);
+        Tables.style(messageHeadersTable);
 
         JTabbedPane messageDetailTabbedPane = new JTabbedPane();
         messageDetailTabbedPane.setBorder(null);
@@ -629,11 +620,20 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         produceSendBtn = Buttons.primary("发送消息");
         produceStatusLabel = statusLabel("");
 
-        // 发送按钮放卡片标题右侧，发送结果放底部状态条，正文区因此能占满剩余高度
         Card valueCard = Card.flush("Value (内容)");
-        valueCard.setContent(Fields.scroll(produceValueArea));
+        valueCard.setContent(CodeEditor.wrap(produceValueArea));
         valueCard.addHeaderAction(produceSendBtn);
         valueCard.setFooter(produceStatusLabel);
+
+        KeyStroke sendStroke = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER,
+                Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx());
+        produceValueArea.getInputMap(JComponent.WHEN_FOCUSED).put(sendStroke, "kafka.send");
+        produceValueArea.getActionMap().put("kafka.send", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                produceMessage();
+            }
+        });
 
         JPanel page = tabPage();
         page.add(metaCard, BorderLayout.NORTH);
@@ -648,6 +648,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
             public boolean isCellEditable(int row, int column) { return false; }
         };
         subscriberGroupTable = new JTable(subscriberGroupTableModel);
+        Tables.style(subscriberGroupTable);
         subscriberGroupTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         Card groupCard = Card.flush("订阅了该主题的消费组");
         groupCard.setContent(Fields.scroll(subscriberGroupTable));
@@ -664,6 +665,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
             public boolean isCellEditable(int row, int column) { return false; }
         };
         subscriberMemberTable = new JTable(subscriberMemberTableModel);
+        Tables.style(subscriberMemberTable);
         subscriberMemberTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         subscribersStatusLabel = statusLabel(I18n.get("tool.kafka.subscribers.hint"));
         Card memberCard = Card.flush("选中消费组的活跃消费者成员 (分配了该主题分区)");
@@ -691,13 +693,6 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
     }
 
     private void setupListeners() {
-        connHeaderPanel.addMouseListener(new java.awt.event.MouseAdapter() {
-            @Override
-            public void mouseClicked(java.awt.event.MouseEvent e) {
-                toggleConnPanel();
-            }
-        });
-
         saveProfileBtn.addActionListener(e -> saveProfile());
         delProfileBtn.addActionListener(e -> deleteProfile());
 
@@ -875,59 +870,9 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         fetchBtn.addActionListener(e -> fetchMessages());
         produceSendBtn.addActionListener(e -> produceMessage());
 
-        // Context Menus & Selection Floating Popups for Message Viewer
+        // Context Menus for Message Viewer
         setupMessageDetailContextMenu();
         setupMessageTableContextMenu();
-        setupSelectionFloatingPopup();
-    }
-
-    private void setupSelectionFloatingPopup() {
-        messageDetailArea.addMouseListener(new java.awt.event.MouseAdapter() {
-            @Override
-            public void mouseReleased(java.awt.event.MouseEvent e) {
-                if (e.isPopupTrigger() || SwingUtilities.isRightMouseButton(e)) {
-                    return;
-                }
-                String selText = messageDetailArea.getSelectedText();
-                if (selText != null && !selText.trim().isEmpty()) {
-                    String trimmed = selText.trim();
-                    boolean isJson = (trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"));
-                    boolean isXml = trimmed.startsWith("<") && trimmed.endsWith(">");
-                    if (isJson || isXml) {
-                        showFloatingPopup(e.getComponent(), e.getX(), e.getY(), trimmed);
-                    }
-                }
-            }
-        });
-    }
-
-    private void showFloatingPopup(Component comp, int x, int y, String selectedText) {
-        JPopupMenu popup = new JPopupMenu();
-
-        boolean isJson = (selectedText.startsWith("{") && selectedText.endsWith("}")) || (selectedText.startsWith("[") && selectedText.endsWith("]"));
-        boolean isXml = selectedText.startsWith("<") && selectedText.endsWith(">");
-
-        String jsonText = isJson ? "★ JSON 格式化" : "{ } JSON 格式化";
-        String xmlText = isXml ? "★ XML 格式化" : "< > XML 格式化";
-
-        JMenuItem jsonItem = new JMenuItem(jsonText);
-        jsonItem.setFont(UIUtils.plainFont());
-        jsonItem.addActionListener(evt -> jumpToFormatter("json.format", selectedText));
-
-        JMenuItem xmlItem = new JMenuItem(xmlText);
-        xmlItem.setFont(UIUtils.plainFont());
-        xmlItem.addActionListener(evt -> jumpToFormatter("xml.format", selectedText));
-
-        JMenuItem copyItem = new JMenuItem("📋 复制内容");
-        copyItem.setFont(UIUtils.plainFont());
-        copyItem.addActionListener(evt -> UIUtils.copyToClipboard(selectedText));
-
-        popup.add(jsonItem);
-        popup.add(xmlItem);
-        popup.addSeparator();
-        popup.add(copyItem);
-
-        popup.show(comp, x, Math.max(0, y - 10));
     }
 
     private void setupMessageDetailContextMenu() {
@@ -1322,17 +1267,6 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         rightTabbedPane.setSelectedIndex(0);
     }
 
-    private void toggleConnPanel() {
-        connCollapsed = !connCollapsed;
-        connBodyPanel.setVisible(!connCollapsed);
-        connToggleLabel.setText(connCollapsed ? "▶ Kafka 连接配置 (点击展开)" : "▼ Kafka 连接配置 (点击折叠)");
-        JComponent v = getView();
-        if (v != null) {
-            v.revalidate();
-            v.repaint();
-        }
-    }
-
     private void consoleLog(String msg) {
         SwingUtilities.invokeLater(() -> {
             consoleOutput.append(msg + "\n\n");
@@ -1645,11 +1579,11 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                 connBtn.setEnabled(true);
                 try {
                     get();
-                    UIUtils.info(getView(), "Kafka 连接测试成功！");
+                    if (statusStrip != null) statusStrip.success(I18n.get("data.kit.connected"));
                     consoleLog("连接测试成功。");
                 } catch (Exception ex) {
                     err = Errors.describeRoot(ex);
-                    UIUtils.error(getView(), "Kafka 连接测试失败:\n" + err);
+                    if (statusStrip != null) statusStrip.error(err);
                     consoleLog("连接测试失败: " + err);
                 } finally {
                     releaseSshBridges();
@@ -1716,15 +1650,21 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
 
                     connBtn.setText("断开");
                     connBtn.setEnabled(true);
+                    if (statusStrip != null) statusStrip.success(I18n.get("data.kit.connected"));
 
                     // Disable inputs
+                    profileCombo.setEnabled(false);
+                    saveProfileBtn.setEnabled(false);
+                    delProfileBtn.setEnabled(false);
                     serversField.setEnabled(false);
+                    useSshCheck.setEnabled(false);
+                    sshCombo.setEnabled(false);
                     customPropsArea.setEnabled(false);
 
                     consoleLog("成功连接到 Kafka 集群！");
 
-                    if (!connCollapsed) {
-                        toggleConnPanel();
+                    if (connectionCard != null && !connectionCard.isCollapsed()) {
+                        connectionCard.setCollapsed(true);
                     }
 
                     // Load topics & groups
@@ -1738,7 +1678,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                     err = Errors.describeRoot(ex);
                     connBtn.setEnabled(true);
                     testBtn.setEnabled(true);
-                    UIUtils.error(getView(), "连接 Kafka 失败:\n" + err);
+                    if (statusStrip != null) statusStrip.error(err);
                     consoleLog("连接 Kafka 失败: " + err);
                     releaseSshBridges();
                 }
@@ -1784,13 +1724,20 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         isConnected = false;
         connBtn.setText("连接");
         testBtn.setEnabled(true);
+        if (statusStrip != null) statusStrip.neutral(I18n.get("data.kit.disconnected"));
 
+        profileCombo.setEnabled(true);
+        saveProfileBtn.setEnabled(true);
+        delProfileBtn.setEnabled(true);
         serversField.setEnabled(true);
+        useSshCheck.setEnabled(true);
+        sshCombo.setEnabled(useSshCheck.isSelected());
         customPropsArea.setEnabled(true);
 
-        if (connCollapsed) {
-            toggleConnPanel();
+        if (connectionCard != null && connectionCard.isCollapsed()) {
+            connectionCard.setCollapsed(false);
         }
+        cancelFetchMessages();
 
         // Clear UI contents
         allTopicsList.clear();
@@ -1813,6 +1760,10 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         groupTopicActiveMembers.clear();
 
         cancelSubscribersWorker();
+        if (fetchWorker != null && !fetchWorker.isDone()) {
+            fetchWorker.cancel(true);
+        }
+        fetchWorker = null;
         if (partitionsWorker != null && !partitionsWorker.isDone()) {
             partitionsWorker.cancel(true);
         }
@@ -1831,6 +1782,10 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         connectGeneration.incrementAndGet();
         SshConfigStore.getInstance().removeChangeListener(sshChanges);
         cancelSubscribersWorker();
+        if (fetchWorker != null && !fetchWorker.isDone()) {
+            fetchWorker.cancel(true);
+        }
+        fetchWorker = null;
         if (partitionsWorker != null && !partitionsWorker.isDone()) {
             partitionsWorker.cancel(true);
         }
@@ -2015,12 +1970,16 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         final int limit = parsedLimit;
 
         fetchBtn.setEnabled(false);
+        if (cancelFetchBtn != null) cancelFetchBtn.setEnabled(true);
         fetchStatusLabel.setText("正在拉取消息...");
         messageTableModel.setRowCount(0);
         messageDetailArea.setText("");
         fetchedRecords.clear();
 
-        new SwingWorker<List<ConsumerRecord<byte[], byte[]>>, Void>() {
+        if (fetchWorker != null && !fetchWorker.isDone()) {
+            fetchWorker.cancel(true);
+        }
+        SwingWorker<List<ConsumerRecord<byte[], byte[]>>, Void> worker = new SwingWorker<>() {
             @Override
             protected List<ConsumerRecord<byte[], byte[]>> doInBackground() throws Exception {
                 List<ConsumerRecord<byte[], byte[]>> raw = browserService.fetchMessages(
@@ -2028,6 +1987,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                 List<ConsumerRecord<byte[], byte[]>> bounded = new ArrayList<>(raw.size());
                 long totalBytes = 0;
                 for (ConsumerRecord<byte[], byte[]> rec : raw) {
+                    if (isCancelled()) break;
                     long recBytes = (rec.key() != null ? rec.key().length : 0)
                             + (rec.value() != null ? rec.value().length : 0);
                     if (!bounded.isEmpty() && totalBytes + recBytes > MAX_FETCH_TOTAL_BYTES) {
@@ -2041,7 +2001,14 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
 
             @Override
             protected void done() {
+                if (fetchWorker != this) return;
+                fetchWorker = null;
                 fetchBtn.setEnabled(true);
+                if (cancelFetchBtn != null) cancelFetchBtn.setEnabled(false);
+                if (isCancelled()) {
+                    fetchStatusLabel.setText(I18n.get("devtools.cancelled"));
+                    return;
+                }
                 try {
                     List<ConsumerRecord<byte[], byte[]>> list = get();
                     fetchedRecords.addAll(list);
@@ -2094,12 +2061,27 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                     }
 
                     fetchStatusLabel.setText("已拉取 " + list.size() + " 条消息。");
+                } catch (CancellationException ignored) {
+                    fetchStatusLabel.setText(I18n.get("devtools.cancelled"));
                 } catch (Exception ex) {
                     fetchStatusLabel.setText("拉取失败: " + Errors.describeRoot(ex));
                     consoleLog("拉取消息失败: " + Errors.describeRoot(ex));
                 }
             }
-        }.execute();
+        };
+        fetchWorker = worker;
+        worker.execute();
+    }
+
+    private void cancelFetchMessages() {
+        SwingWorker<List<ConsumerRecord<byte[], byte[]>>, Void> worker = fetchWorker;
+        fetchWorker = null;
+        if (worker != null && !worker.isDone()) {
+            worker.cancel(true);
+        }
+        if (fetchBtn != null) fetchBtn.setEnabled(true);
+        if (cancelFetchBtn != null) cancelFetchBtn.setEnabled(false);
+        if (fetchStatusLabel != null) fetchStatusLabel.setText(I18n.get("devtools.cancelled"));
     }
 
     private void produceMessage() {
@@ -2129,12 +2111,12 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                     RecordMetadata meta = get();
                     produceStatusLabel.setText("发送成功！分区: " + meta.partition() + " | Offset: " + meta.offset());
                     consoleLog("消息发布成功！主题: " + meta.topic() + " | 分区: " + meta.partition() + " | Offset: " + meta.offset());
-                    produceKeyField.setText("");
-                    produceHeadersArea.setText("");
-                    produceValueArea.setText("");
+                    if (statusStrip != null) {
+                        statusStrip.success(I18n.get("data.kit.sentOk") + " · P" + meta.partition() + "@" + meta.offset());
+                    }
                 } catch (Exception ex) {
                     produceStatusLabel.setText("发送失败！");
-                    UIUtils.error(getView(), "发送消息失败:\n" + Errors.describeRoot(ex));
+                    if (statusStrip != null) statusStrip.error(Errors.describeRoot(ex));
                     consoleLog("发送消息失败: " + Errors.describeRoot(ex));
                 }
             }
@@ -2156,6 +2138,9 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                 serversField.getText().trim(),
                 customPropsArea.getText().trim()
         );
+        p.useSsh = useSshCheck != null && useSshCheck.isSelected();
+        SshConnectionConfig selectedSsh = sshCombo == null ? null : (SshConnectionConfig) sshCombo.getSelectedItem();
+        p.sshServerId = selectedSsh != null ? selectedSsh.getId() : null;
         final String savedName = name;
         secretUi.save(savedName, p, outcome -> {
             if (outcome == ProfileSecretManager.SaveOutcome.SAVED_WITH_SECRET) {
@@ -2163,7 +2148,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                 vaultFilledSecretLines = shown.isEmpty() ? null : shown;
             }
             refreshProfilesCombo(savedName);
-            UIUtils.info(getView(), "Kafka 配置 '" + savedName + "' 保存成功！");
+            if (statusStrip != null) statusStrip.success(I18n.get("data.kit.savedOk") + ": " + savedName);
         });
     }
 
@@ -2178,7 +2163,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
                 Errors.log("保存 Kafka 连接配置失败", ex);
             }
             refreshProfilesCombo(null);
-            UIUtils.info(getView(), "配置已删除。");
+            if (statusStrip != null) statusStrip.info(name);
         }
     }
 
@@ -2223,6 +2208,19 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         ignoreProfileEvents = true;
         serversField.setText(p.bootstrapServers);
         showProfileProperties(p);
+        if (useSshCheck != null && sshCombo != null) {
+            useSshCheck.setSelected(p.useSsh);
+            sshCombo.setEnabled(p.useSsh && !isConnected);
+            if (p.sshServerId != null) {
+                for (int i = 0; i < sshCombo.getItemCount(); i++) {
+                    SshConnectionConfig item = sshCombo.getItemAt(i);
+                    if (item != null && p.sshServerId.equals(item.getId())) {
+                        sshCombo.setSelectedIndex(i);
+                        break;
+                    }
+                }
+            }
+        }
         ignoreProfileEvents = false;
     }
 
@@ -2331,8 +2329,10 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         return KafkaMessageFormat.formatHexDump(bytes);
     }
 
-    private final Highlighter.HighlightPainter hexHighlightPainter = 
-            new DefaultHighlighter.DefaultHighlightPainter(new Color(64, 158, 255, 120));
+    private static Highlighter.HighlightPainter getHexHighlightPainter() {
+        Color c = Tokens.accent();
+        return new DefaultHighlighter.DefaultHighlightPainter(new Color(c.getRed(), c.getGreen(), c.getBlue(), 96));
+    }
 
     private void syncHexSelection() {
         if (detailViewModeCombo == null || !"🔢 HEX 模式".equals(detailViewModeCombo.getSelectedItem())) {
@@ -2340,11 +2340,7 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         }
 
         Highlighter hl = messageDetailArea.getHighlighter();
-        for (Highlighter.Highlight h : hl.getHighlights()) {
-            if (h.getPainter() == hexHighlightPainter) {
-                hl.removeHighlight(h);
-            }
-        }
+        hl.removeAllHighlights();
 
         int start = messageDetailArea.getSelectionStart();
         int end = messageDetailArea.getSelectionEnd();
@@ -2379,14 +2375,15 @@ public class KafkaPanel extends ToolPanel implements ManagedResourceOwner {
         }
 
         try {
+            Highlighter.HighlightPainter painter = getHexHighlightPainter();
             for (int hStart : highlightedHexStarts) {
                 if (hStart + 2 <= text.length()) {
-                    hl.addHighlight(hStart, hStart + 2, hexHighlightPainter);
+                    hl.addHighlight(hStart, hStart + 2, painter);
                 }
             }
             for (int aStart : highlightedAsciiStarts) {
                 if (aStart + 1 <= text.length()) {
-                    hl.addHighlight(aStart, aStart + 1, hexHighlightPainter);
+                    hl.addHighlight(aStart, aStart + 1, painter);
                 }
             }
         } catch (BadLocationException ignored) {

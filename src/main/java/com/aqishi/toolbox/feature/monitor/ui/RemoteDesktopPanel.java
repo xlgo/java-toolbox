@@ -124,6 +124,14 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
     private JLabel hostStatusLabel;
     private JTextArea hostLogArea;
     private JPasswordField hostPasswordField;
+    private JComboBox<String> hostDisplayBox;
+    private JComboBox<String> hostQualityBox;
+    private GraphicsDevice[] hostScreenDevices = new GraphicsDevice[0];
+    private volatile Rectangle activeHostCaptureBounds;
+    private volatile float activeJpegQuality = 0.60f;
+    private volatile long lastSampleHash = 0L;
+    private static final int MAX_LOG_CHARS = 65536;
+    private static final int TRIM_LOG_CHARS = 16384;
 
     // 3. 信令服务组件
     private JTextField localPortField;
@@ -165,7 +173,7 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
     private HostConsent.Strategy consentStrategy;
     private volatile ScheduledExecutorService screenPushScheduler;
     private Robot robot;
-    private final Dimension hostScreenSize = Toolkit.getDefaultToolkit().getScreenSize();
+    private Dimension hostScreenSize;
 
     // 被控端命令行进程缓存
     private static class ProcessInfo {
@@ -186,11 +194,10 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
 
     public RemoteDesktopPanel() {
         super(ToolCatalog.REMOTE_DESKTOP);
-        try {
+    }
 
-        } catch (Exception e) {
-
-        }
+    private synchronized void ensureConnectors() {
+        if (this.controlIceConnector != null) return;
         this.controlIceConnector = new Ice4jDirectConnector();
         this.hostIceConnector = new Ice4jDirectConnector();
         this.controlTcpConnector = new TcpDirectConnector();
@@ -199,13 +206,38 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
         this.hostTcpOutboundConnector = new TcpDirectConnector();
         this.hostTcpConnector.setRateLimiter(hostHandshakeLimiter);
         this.hostTcpOutboundConnector.setRateLimiter(hostHandshakeLimiter);
-        this.consentStrategy = new RemoteConsentDialog(null, CONSENT_TIMEOUT_SECONDS);
+    }
+
+    private Dimension hostScreenSize() {
+        if (hostScreenSize == null) hostScreenSize = Toolkit.getDefaultToolkit().getScreenSize();
+        return hostScreenSize;
+    }
+
+    private Rectangle hostCaptureBounds() {
+        Rectangle bounds = activeHostCaptureBounds;
+        return bounds != null ? bounds : new Rectangle(hostScreenSize());
+    }
+
+    private void updateCaptureSettings() {
+        if (hostScreenDevices != null && hostScreenDevices.length > 0 && hostDisplayBox != null) {
+            int idx = Math.max(0, Math.min(hostScreenDevices.length - 1, hostDisplayBox.getSelectedIndex()));
+            activeHostCaptureBounds = hostScreenDevices[idx].getDefaultConfiguration().getBounds();
+        }
+        if (hostQualityBox != null) {
+            int qIdx = hostQualityBox.getSelectedIndex();
+            activeJpegQuality = qIdx == 1 ? 0.80f : (qIdx == 2 ? 0.35f : 0.60f);
+        }
     }
 
     private synchronized Robot ensureRobot() {
         if (this.robot == null) {
             try {
-                this.robot = new Robot();
+                if (hostScreenDevices != null && hostScreenDevices.length > 0 && hostDisplayBox != null) {
+                    int idx = Math.max(0, Math.min(hostScreenDevices.length - 1, hostDisplayBox.getSelectedIndex()));
+                    this.robot = new Robot(hostScreenDevices[idx]);
+                } else {
+                    this.robot = new Robot();
+                }
             } catch (Exception e) {
                 Errors.log("初始化 Robot 失败，本机将无法被远程控制", e);
             }
@@ -229,6 +261,7 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
 
     @Override
     protected JComponent build() {
+        ensureConnectors();
         JPanel root = Layouts.page();
 
         // 中转地址 / 组名 / 昵称是三个页签共同的前置条件，压在页首一张卡片里；
@@ -560,8 +593,28 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
         hostPasswordField = new JPasswordField();
         hostPasswordField.putClientProperty("JTextField.placeholderText",
                 I18n.get("tool.remotedesktop.access_password_optional"));
+        GraphicsEnvironment ge = GraphicsEnvironment.getLocalGraphicsEnvironment();
+        hostScreenDevices = ge.getScreenDevices();
+        String[] displayLabels = new String[Math.max(1, hostScreenDevices.length)];
+        for (int i = 0; i < hostScreenDevices.length; i++) {
+            Rectangle b = hostScreenDevices[i].getDefaultConfiguration().getBounds();
+            displayLabels[i] = "#" + (i + 1) + " (" + b.width + "x" + b.height + ")";
+        }
+        if (hostScreenDevices.length == 0) displayLabels[0] = "Default";
+        hostDisplayBox = Fields.combo(displayLabels, 180);
+        hostDisplayBox.addActionListener(e -> updateCaptureSettings());
+        hostQualityBox = Fields.combo(new String[]{
+                I18n.get("monitor.kit.rdp.qBalanced"),
+                I18n.get("monitor.kit.rdp.qHigh"),
+                I18n.get("monitor.kit.rdp.qLow")
+        }, 160);
+        hostQualityBox.addActionListener(e -> updateCaptureSettings());
+        updateCaptureSettings();
+
         FormGrid passwordForm = new FormGrid(Tokens.SPACE_MD, Tokens.SPACE_XS);
         passwordForm.row(I18n.get("tool.remotedesktop.access_password"), hostPasswordField);
+        passwordForm.row(I18n.get("monitor.kit.rdp.display"), Layouts.wrapRow(
+                hostDisplayBox, Fields.label(I18n.get("monitor.kit.rdp.quality")), hostQualityBox));
         JLabel passwordHint = new JLabel(I18n.get("tool.remotedesktop.access_password_hint"));
         passwordHint.setForeground(Tokens.mutedForeground());
         passwordForm.fullRow(passwordHint);
@@ -978,19 +1031,22 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
         if (channel == null || activeRobot == null || access == null
                 || !access.granted().has(RemotePermissions.Permission.VIEW)) return;
         try {
-            BufferedImage screenImg = activeRobot.createScreenCapture(new Rectangle(hostScreenSize));
+            Rectangle bounds = hostCaptureBounds();
+            BufferedImage screenImg = activeRobot.createScreenCapture(bounds);
+            long sampleHash = computeSampleHash(screenImg);
+            if (lastFrameBytes != null && sampleHash == lastSampleHash) return;
             BufferedImage pushImg = screenImg;
-            if (hostScreenSize.width > 1920) {
+            if (bounds.width > 1920) {
                 int targetW = 1920;
-                int targetH = (int) (1920.0 / hostScreenSize.width * hostScreenSize.height);
+                int targetH = (int) (1920.0 / bounds.width * bounds.height);
                 pushImg = new BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_RGB);
                 Graphics2D g = pushImg.createGraphics();
                 g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
                 g.drawImage(screenImg, 0, 0, targetW, targetH, null);
                 g.dispose();
             }
-
-            byte[] imgBytes = compressImageToJpeg(pushImg, 0.65f);
+            byte[] imgBytes = compressImageToJpeg(pushImg, activeJpegQuality);
+            lastSampleHash = sampleHash;
             if (lastFrameBytes != null && lastFrameBytes.length == imgBytes.length && java.util.Arrays.equals(lastFrameBytes, imgBytes)) {
                 return;
             }
@@ -999,6 +1055,15 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
             channel.send(new DesktopMessage(DesktopMessage.TYPE_SCREEN_FRAME, imgBytes));
         } catch (Exception ignored) {
         }
+    }
+
+    private static long computeSampleHash(BufferedImage img) {
+        long h = 1125899906842597L;
+        int w = img.getWidth(), ht = img.getHeight();
+        for (int y = 0; y < ht; y += 32) {
+            for (int x = 0; x < w; x += 32) h = h * 31L + img.getRGB(x, y);
+        }
+        return h ^ ((long) w << 16) ^ ht;
     }
 
     private void handleHostReceivedMessage(DesktopMessage msg) {
@@ -1062,8 +1127,9 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
         double rx = ((Number) event.get("x")).doubleValue();
         double ry = ((Number) event.get("y")).doubleValue();
 
-        int sx = (int) (rx * hostScreenSize.width);
-        int sy = (int) (ry * hostScreenSize.height);
+        Rectangle bounds = hostCaptureBounds();
+        int sx = bounds.x + (int) (rx * bounds.width);
+        int sy = bounds.y + (int) (ry * bounds.height);
 
         robot.mouseMove(sx, sy);
 
@@ -1236,19 +1302,14 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
         }
         hostFileReceivers.clear();
 
-        hostTcpConnector.stop();
-        hostTcpOutboundConnector.stop();
-
+        if (hostTcpConnector != null) hostTcpConnector.stop();
+        if (hostTcpOutboundConnector != null) hostTcpOutboundConnector.stop();
         DesktopChannel channel;
-        synchronized (hostSessionLock) {
-            channel = activeHostChannel;
-            activeHostChannel = null;
-        }
-        if (channel != null) {
-            channel.close();
-        }
-        hostIceConnector.stop();
+        synchronized (hostSessionLock) { channel = activeHostChannel; activeHostChannel = null; }
+        if (channel != null) channel.close();
+        if (hostIceConnector != null) hostIceConnector.stop();
         lastFrameBytes = null;
+        lastSampleHash = 0L;
     }
 
     private void stopHostService() {
@@ -1352,6 +1413,10 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
         }
         SwingUtilities.invokeLater(() -> {
             area.append(msg + "\n");
+            int len = area.getDocument().getLength();
+            if (len > MAX_LOG_CHARS) {
+                try { area.getDocument().remove(0, Math.min(len, TRIM_LOG_CHARS)); } catch (Exception ignored) {}
+            }
             area.setCaretPosition(area.getDocument().getLength());
         });
     }
@@ -1516,9 +1581,9 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
         if (window != null) {
             window.dispose();
         }
-        controlIceConnector.stop();
-        controlTcpConnector.stop();
-        controlTcpListenerConnector.stop();
+        if (controlIceConnector != null) controlIceConnector.stop();
+        if (controlTcpConnector != null) controlTcpConnector.stop();
+        if (controlTcpListenerConnector != null) controlTcpListenerConnector.stop();
         releaseLocalServer();
     }
 }

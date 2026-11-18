@@ -103,6 +103,13 @@ public final class SymmetricUtils {
      * @return 密文
      */
     public static String encrypt(String algorithm, String mode, String padding, String plainText, byte[] keyBytes, byte[] customIv, boolean useHex) throws Exception {
+        return encrypt(algorithm, mode, padding, plainText, keyBytes, customIv, useHex, null);
+    }
+
+    /**
+     * 加密（可选 GCM 附加认证数据 AAD）
+     */
+    public static String encrypt(String algorithm, String mode, String padding, String plainText, byte[] keyBytes, byte[] customIv, boolean useHex, byte[] aad) throws Exception {
         byte[] plainBytes = plainText.getBytes(StandardCharsets.UTF_8);
 
         // NoPadding 要求原文长度为分组大小的整数倍
@@ -125,6 +132,9 @@ public final class SymmetricUtils {
         if ("GCM".equalsIgnoreCase(mode)) {
             ivBytes = resolveIv(customIv, GCM_IV_LENGTH);
             cipher.init(Cipher.ENCRYPT_MODE, keySpec, new GCMParameterSpec(GCM_TAG_BITS, ivBytes));
+            if (aad != null && aad.length > 0) {
+                cipher.updateAAD(aad);
+            }
         } else if ("CBC".equalsIgnoreCase(mode)) {
             int blockSize = cipher.getBlockSize();
             ivBytes = resolveIv(customIv, blockSize);
@@ -161,6 +171,13 @@ public final class SymmetricUtils {
      * @return 明文
      */
     public static String decrypt(String algorithm, String mode, String padding, String cipherText, byte[] keyBytes, byte[] customIv, boolean isHex) throws Exception {
+        return decrypt(algorithm, mode, padding, cipherText, keyBytes, customIv, isHex, null);
+    }
+
+    /**
+     * 解密（可选 GCM 附加认证数据 AAD）
+     */
+    public static String decrypt(String algorithm, String mode, String padding, String cipherText, byte[] keyBytes, byte[] customIv, boolean isHex, byte[] aad) throws Exception {
         byte[] inputBytes = isHex ? hexToBytes(cipherText.trim()) : Base64.getDecoder().decode(cipherText.trim());
         SecretKeySpec keySpec = new SecretKeySpec(keyBytes, algorithm);
 
@@ -183,6 +200,9 @@ public final class SymmetricUtils {
                 System.arraycopy(inputBytes, GCM_IV_LENGTH, cipherBytes, 0, cipherBytes.length);
             }
             cipher.init(Cipher.DECRYPT_MODE, keySpec, new GCMParameterSpec(GCM_TAG_BITS, nonce));
+            if (aad != null && aad.length > 0) {
+                cipher.updateAAD(aad);
+            }
         } else if ("CBC".equalsIgnoreCase(mode)) {
             int blockSize = cipher.getBlockSize();
             byte[] ivBytes = new byte[blockSize];

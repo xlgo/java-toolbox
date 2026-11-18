@@ -541,6 +541,10 @@ public final class JavaEntityGenerator {
                             .append(", schema = ").append(javaString(table.schema())).append(")\n");
                 }
             }
+            if (options.openApiSchema() && table.hasComment()) {
+                out.append('@').append(imports.use("io.swagger.v3.oas.annotations.media.Schema"))
+                        .append("(description = ").append(javaString(table.comment().strip())).append(")\n");
+            }
         }
 
         private String implementsClause() {
@@ -657,6 +661,22 @@ public final class JavaEntityGenerator {
                     annotations.add('@' + imports.use("com.baomidou.mybatisplus.annotation.TableField") + '('
                             + javaString(column.name()) + ')');
                 }
+            }
+            if (options.jakartaValidation()) {
+                if (!column.nullable() && !column.primaryKey()) {
+                    String constraint = (field.type().kind() == Kind.STRING && !field.type().isArray())
+                            ? "jakarta.validation.constraints.NotBlank"
+                            : "jakarta.validation.constraints.NotNull";
+                    annotations.add('@' + imports.use(constraint));
+                }
+                if (field.type().lengthApplies() && column.length() != null && column.length() > 0 && !column.isArray()) {
+                    annotations.add('@' + imports.use("jakarta.validation.constraints.Size")
+                            + "(max = " + column.length() + ')');
+                }
+            }
+            if (options.openApiSchema() && column.hasComment()) {
+                annotations.add('@' + imports.use("io.swagger.v3.oas.annotations.media.Schema")
+                        + "(description = " + javaString(column.comment().strip()) + ')');
             }
             return annotations;
         }

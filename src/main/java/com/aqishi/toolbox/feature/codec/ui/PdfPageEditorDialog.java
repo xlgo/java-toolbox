@@ -91,6 +91,12 @@ public final class PdfPageEditorDialog extends JDialog {
         updateSummary();
         setSize(760, 620);
         setLocationRelativeTo(owner);
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosed(java.awt.event.WindowEvent e) {
+                releaseThumbnails();
+            }
+        });
     }
 
     private JPanel buildHeader() {
@@ -207,6 +213,9 @@ public final class PdfPageEditorDialog extends JDialog {
         startRendering();
     }
 
+    private final java.util.WeakHashMap<Integer, java.lang.ref.WeakReference<java.awt.image.BufferedImage>> thumbRefs =
+            new java.util.WeakHashMap<>();
+
     private void startRendering() {
         progressBar.setValue(0);
         renderWorker = new SwingWorker<Void, TileUpdate>() {
@@ -221,8 +230,12 @@ public final class PdfPageEditorDialog extends JDialog {
 
             @Override
             protected void process(List<TileUpdate> chunks) {
+                if (isCancelled() || !isDisplayable()) {
+                    return;
+                }
                 for (TileUpdate update : chunks) {
-                    if (update.page >= 1 && update.page <= tiles.length) {
+                    if (update.page >= 1 && update.page <= tiles.length && update.image != null) {
+                        thumbRefs.put(update.page, new java.lang.ref.WeakReference<>(update.image));
                         tiles[update.page - 1].setIcon(new ImageIcon(update.image));
                     }
                 }
@@ -361,9 +374,32 @@ public final class PdfPageEditorDialog extends JDialog {
 
     @Override
     public void dispose() {
+        releaseThumbnails();
+        super.dispose();
+    }
+
+    /** 释放缩略图与后台渲染线程引用，避免关闭后大位图常驻内存。 */
+    private void releaseThumbnails() {
         if (renderWorker != null && !renderWorker.isDone()) {
             renderWorker.cancel(true);
         }
-        super.dispose();
+        if (tiles != null) {
+            for (JToggleButton tile : tiles) {
+                if (tile != null) {
+                    javax.swing.Icon icon = tile.getIcon();
+                    if (icon instanceof ImageIcon imageIcon && imageIcon.getImage() != null) {
+                        imageIcon.getImage().flush();
+                    }
+                    tile.setIcon(null);
+                }
+            }
+        }
+        for (java.lang.ref.WeakReference<java.awt.image.BufferedImage> ref : thumbRefs.values()) {
+            java.awt.image.BufferedImage img = ref == null ? null : ref.get();
+            if (img != null) {
+                img.flush();
+            }
+        }
+        thumbRefs.clear();
     }
 }

@@ -1,8 +1,9 @@
 package com.aqishi.toolbox.feature.cloud.ui;
 
-import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.catalog.LazyToolPanel;
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.Json;
 
 import com.aqishi.toolbox.feature.cloud.application.KubernetesService;
@@ -20,19 +21,26 @@ import com.aqishi.toolbox.feature.network.ssh.domain.SshConnectionConfig;
 import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.infra.secrets.ProfileSecretManager;
 import com.aqishi.toolbox.infra.secrets.SecretStore;
+import com.aqishi.toolbox.ui.MainFrame;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.secrets.ProfileSecretUi;
 import com.aqishi.toolbox.ui.kit.ActionBar;
+import com.aqishi.toolbox.ui.kit.Badges;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.UIUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
@@ -95,11 +103,11 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private JTabbedPane resourceTabs;
 
     // 每个资源页签的操作按钮：在 buildResourceTabs() 里创建，再交给 initActions() 挂监听
-    private JButton refreshPodBtn, yamlPodBtn, logPodBtn, execPodBtn;
+    private JButton refreshPodBtn, yamlPodBtn, logPodBtn, execPodBtn, eventsPodBtn;
     private JButton downloadPodFileBtn, uploadPodFileBtn, delPodBtn;
-    private JButton refreshDeployBtn, yamlDeployBtn, scaleDeployBtn, delDeployBtn;
-    private JButton refreshStatefulSetBtn, yamlStatefulSetBtn, scaleStatefulSetBtn, delStatefulSetBtn;
-    private JButton refreshDaemonSetBtn, yamlDaemonSetBtn, delDaemonSetBtn;
+    private JButton refreshDeployBtn, yamlDeployBtn, scaleDeployBtn, restartDeployBtn, delDeployBtn;
+    private JButton refreshStatefulSetBtn, yamlStatefulSetBtn, scaleStatefulSetBtn, restartStatefulSetBtn, delStatefulSetBtn;
+    private JButton refreshDaemonSetBtn, yamlDaemonSetBtn, restartDaemonSetBtn, delDaemonSetBtn;
     private JButton refreshCronJobBtn, yamlCronJobBtn, delCronJobBtn;
     private JButton refreshSvcBtn, yamlSvcBtn, delSvcBtn;
     private JButton refreshCmBtn, yamlCmBtn, delCmBtn;
@@ -128,6 +136,8 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
 
     // State
     private Card connectionCard;
+    private Badges.BadgeLabel connStatusBadge;
+    private StatusStrip statusStrip;
     private volatile boolean isConnected = false;
     private String activeServerUrl = "";
     private String activeToken = "";
@@ -205,20 +215,11 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
-        root.setBorder(KitBorders.padding(4));
+        statusStrip = new StatusStrip();
 
-        JTabbedPane topTabs = new JTabbedPane();
-        topTabs.setFont(Tokens.fontBody());
-        topTabs.setBorder(null);
-
-        JPanel clusterPanel = new JPanel(new BorderLayout());
-        clusterPanel.add(buildConnectionCard(), BorderLayout.NORTH);
-        clusterPanel.add(buildResourceCard(), BorderLayout.CENTER);
-
-        topTabs.addTab("☸️ 集群资源管理", clusterPanel);
-        topTabs.addTab("🛠️ Manifest 生成器 (K8s YAML)", new K8sPanel().build());
-
-        root.add(topTabs, BorderLayout.CENTER);
+        root.add(buildConnectionCard(), BorderLayout.NORTH);
+        root.add(buildResourceCard(), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         // Actions registration
         initActions(refreshPodBtn, yamlPodBtn, logPodBtn, delPodBtn, execPodBtn,
@@ -237,6 +238,17 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
 
         secretUi.bind(tokenField, this::selectedProfile, "token");
         return secretUi.wrap(root);
+    }
+
+    @Override
+    public void receivePayload(String payload, String sourceToolId) {
+        if (payload == null || payload.isBlank()) {
+            return;
+        }
+        if (!isConnected && statusStrip != null) {
+            statusStrip.warn(I18n.get("k8s.forward.connectFirst"));
+        }
+        showApplyYamlDialog(payload);
     }
 
     /**
@@ -285,10 +297,12 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         form.row(I18n.get("k8s.ssh.tlsName"), tlsServerNameField);
         form.fullRow(Fields.note(I18n.get("k8s.ssh.hint")));
 
+        connStatusBadge = Badges.neutral(I18n.get("cloud.kit.disconnected"));
         connBtn = Buttons.primary("连接集群");
 
         connectionCard = Card.titled("Kubernetes 集群配置").setCollapsible(true);
         connectionCard.setContent(form);
+        connectionCard.addHeaderStatus(connStatusBadge);
         connectionCard.addHeaderAction(connBtn);
         return connectionCard;
     }
@@ -344,10 +358,10 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         applyYamlBtn = Buttons.primary("发布资源 (Apply YAML)");
         applyYamlBtn.addActionListener(e -> {
             if (!isConnected) {
-                UIUtils.info(null, "请先连接 K8s 集群！");
+                statusStrip.warn("请先连接 K8s 集群！");
                 return;
             }
-            showApplyYamlDialog();
+            showApplyYamlDialog(null);
         });
 
         searchField = Fields.text("", "过滤检索当前列表...");
@@ -404,8 +418,11 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         body.add(resourceTabs, BorderLayout.CENTER);
 
         Card card = Card.flush("集群资源");
+        JButton openGenBtn = Buttons.secondary(I18n.get("cloud.kit.openGenerator"));
+        openGenBtn.addActionListener(e -> openYamlGenerator());
         JButton forward = Buttons.secondary(I18n.get("k8s.forward.title"));
         forward.addActionListener(e -> showPortForward());
+        card.addHeaderAction(openGenBtn);
         card.addHeaderAction(forward);
         card.addHeaderAction(applyYamlBtn);
         card.setContent(body);
@@ -423,11 +440,12 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         yamlPodBtn = Buttons.secondary("查看 YAML");
         logPodBtn = Buttons.secondary("查看日志");
         execPodBtn = Buttons.secondary("控制台 (Exec)");
+        eventsPodBtn = Buttons.secondary(I18n.get("cloud.kit.viewEvents"));
         downloadPodFileBtn = Buttons.secondary("下载文件");
         uploadPodFileBtn = Buttons.secondary("上传文件");
         delPodBtn = Buttons.danger("删除 Pod");
         resourceTabs.addTab("Pods", resourceTab(podTable,
-                refreshPodBtn, yamlPodBtn, logPodBtn, execPodBtn,
+                refreshPodBtn, yamlPodBtn, logPodBtn, execPodBtn, eventsPodBtn,
                 downloadPodFileBtn, uploadPodFileBtn, delPodBtn));
 
         // Tab B: Deployments
@@ -438,9 +456,10 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         refreshDeployBtn = Buttons.secondary("刷新");
         yamlDeployBtn = Buttons.secondary("查看 YAML");
         scaleDeployBtn = Buttons.secondary("修改副本数 (Scale)");
+        restartDeployBtn = Buttons.secondary(I18n.get("cloud.kit.rolloutRestart"));
         delDeployBtn = Buttons.danger("删除 Deployment");
         resourceTabs.addTab("Deployments", resourceTab(deployTable,
-                refreshDeployBtn, yamlDeployBtn, scaleDeployBtn, delDeployBtn));
+                refreshDeployBtn, yamlDeployBtn, scaleDeployBtn, restartDeployBtn, delDeployBtn));
 
         // Tab C: StatefulSets
         statefulSetModel = readOnlyModel(new Object[]{"命名空间 (Namespace)", "名称 (Name)", "就绪状态 (Ready)", "当前副本 (Current)", "存活时间 (Age)"});
@@ -450,9 +469,10 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         refreshStatefulSetBtn = Buttons.secondary("刷新");
         yamlStatefulSetBtn = Buttons.secondary("查看 YAML");
         scaleStatefulSetBtn = Buttons.secondary("修改副本数 (Scale)");
+        restartStatefulSetBtn = Buttons.secondary(I18n.get("cloud.kit.rolloutRestart"));
         delStatefulSetBtn = Buttons.danger("删除 StatefulSet");
         resourceTabs.addTab("StatefulSets", resourceTab(statefulSetTable,
-                refreshStatefulSetBtn, yamlStatefulSetBtn, scaleStatefulSetBtn, delStatefulSetBtn));
+                refreshStatefulSetBtn, yamlStatefulSetBtn, scaleStatefulSetBtn, restartStatefulSetBtn, delStatefulSetBtn));
 
         // Tab D: DaemonSets
         daemonSetModel = readOnlyModel(new Object[]{"命名空间 (Namespace)", "名称 (Name)", "期望副本 (Desired)", "当前副本 (Current)", "就绪副本 (Ready)", "最新副本 (Up-to-date)", "存活时间 (Age)"});
@@ -461,9 +481,10 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         daemonSetTable.setRowSorter(daemonSetSorter);
         refreshDaemonSetBtn = Buttons.secondary("刷新");
         yamlDaemonSetBtn = Buttons.secondary("查看 YAML");
+        restartDaemonSetBtn = Buttons.secondary(I18n.get("cloud.kit.rolloutRestart"));
         delDaemonSetBtn = Buttons.danger("删除 DaemonSet");
         resourceTabs.addTab("DaemonSets", resourceTab(daemonSetTable,
-                refreshDaemonSetBtn, yamlDaemonSetBtn, delDaemonSetBtn));
+                refreshDaemonSetBtn, yamlDaemonSetBtn, restartDaemonSetBtn, delDaemonSetBtn));
 
         // Tab E: CronJobs
         cronJobModel = readOnlyModel(new Object[]{"命名空间 (Namespace)", "名称 (Name)", "调度计划 (Schedule)", "暂停 (Suspend)", "活跃数 (Active)", "上次执行时间 (Last Schedule)", "存活时间 (Age)"});
@@ -528,9 +549,10 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         };
     }
 
-    /** 资源列表表格：单选，行高与表头样式交给全局主题 */
+    /** 资源列表表格：统一应用现代化表格样式，单选 */
     private static JTable resourceTable(DefaultTableModel model) {
         JTable table = new JTable(model);
+        Tables.style(table);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         return table;
     }
@@ -561,6 +583,18 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         this.isConnected = connected;
         connBtn.setText(connected ? "断开连接" : "连接集群");
         connBtn.setEnabled(true);
+        if (connStatusBadge != null) {
+            connStatusBadge.setBadge(
+                    I18n.get(connected ? "cloud.kit.connected" : "cloud.kit.disconnected"),
+                    connected ? Badges.Tone.SUCCESS : Badges.Tone.NEUTRAL);
+        }
+        if (statusStrip != null) {
+            if (connected) {
+                statusStrip.success(I18n.get("cloud.kit.connected"));
+            } else {
+                statusStrip.neutral(I18n.get("cloud.kit.disconnected"));
+            }
+        }
 
         profileCombo.setEnabled(!connected);
         saveProfileBtn.setEnabled(!connected);
@@ -657,7 +691,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
 
         // Profile Save
         saveProfileBtn.addActionListener(e -> {
-            String name = UIUtils.input(null, "请输入集群配置名称:", "我的K8s服务器");
+            String name = UIUtils.input(getView(), "请输入集群配置名称:", "我的K8s服务器");
             if (name == null || name.trim().isEmpty()) return;
             name = name.trim();
             KubernetesProfile p = new KubernetesProfile(
@@ -684,10 +718,10 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         delProfileBtn.addActionListener(e -> {
             String selected = (String) profileCombo.getSelectedItem();
             if (selected == null || !profiles.containsKey(selected)) {
-                UIUtils.info(null, "请选择要删除的配置");
+                statusStrip.warn("请选择要删除的配置");
                 return;
             }
-            boolean opt = UIUtils.confirm(null, "确认删除配置 \"" + selected + "\"?", "提示");
+            boolean opt = UIUtils.confirm(getView(), "确认删除配置 \"" + selected + "\"?", "提示");
             if (opt) {
                 try {
                     secretManager.delete(selected);
@@ -731,6 +765,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         yamlPodBtn.addActionListener(e -> viewResourceYaml("pods", podTable));
         logPodBtn.addActionListener(e -> viewPodLogs());
         execPodBtn.addActionListener(e -> execPod());
+        eventsPodBtn.addActionListener(e -> viewResourceEvents(podTable));
         downloadPodFileBtn.addActionListener(e -> startFileDownload());
         uploadPodFileBtn.addActionListener(e -> startFileUpload());
         delPodBtn.addActionListener(e -> deleteResource("pods", podTable, () -> loadPods()));
@@ -739,17 +774,20 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         refreshDeployBtn.addActionListener(e -> loadDeployments());
         yamlDeployBtn.addActionListener(e -> viewResourceYaml("deployments", deployTable));
         scaleDeployBtn.addActionListener(e -> scaleDeployment("deployments", deployTable));
+        restartDeployBtn.addActionListener(e -> rolloutRestart("deployments", deployTable, this::loadDeployments));
         delDeployBtn.addActionListener(e -> deleteResource("deployments", deployTable, () -> loadDeployments()));
 
         // StatefulSet Buttons
         refreshStatefulSetBtn.addActionListener(e -> loadStatefulSets());
         yamlStatefulSetBtn.addActionListener(e -> viewResourceYaml("statefulsets", statefulSetTable));
         scaleStatefulSetBtn.addActionListener(e -> scaleDeployment("statefulsets", statefulSetTable));
+        restartStatefulSetBtn.addActionListener(e -> rolloutRestart("statefulsets", statefulSetTable, this::loadStatefulSets));
         delStatefulSetBtn.addActionListener(e -> deleteResource("statefulsets", statefulSetTable, () -> loadStatefulSets()));
 
         // DaemonSet Buttons
         refreshDaemonSetBtn.addActionListener(e -> loadDaemonSets());
         yamlDaemonSetBtn.addActionListener(e -> viewResourceYaml("daemonsets", daemonSetTable));
+        restartDaemonSetBtn.addActionListener(e -> rolloutRestart("daemonsets", daemonSetTable, this::loadDaemonSets));
         delDaemonSetBtn.addActionListener(e -> deleteResource("daemonsets", daemonSetTable, () -> loadDaemonSets()));
 
         // CronJob Buttons
@@ -775,6 +813,8 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         // Node Buttons
         refreshNodeBtn.addActionListener(e -> loadNodes());
         yamlNodeBtn.addActionListener(e -> viewResourceYaml("nodes", nodeTable));
+
+        installResourceMenus();
     }
 
     private void refreshActiveTab() {
@@ -823,7 +863,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         activeSkipTls = skipTlsCheck.isSelected();
 
         if (activeServerUrl.isEmpty()) {
-            UIUtils.error(null, "API Server 地址不能为空！");
+            statusStrip.error("API Server 地址不能为空！");
             return;
         }
         if (activeSkipTls && !confirmSkipTlsVerification()) {
@@ -833,7 +873,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         final String originalServer = activeServerUrl;
         final String serverName = tlsServerNameField.getText().trim();
         SshConnectionConfig ssh = (SshConnectionConfig) sshCombo.getSelectedItem();
-        if (useSshCheck.isSelected() && ssh == null) { UIUtils.error(getView(), I18n.get("k8s.ssh.select")); return; }
+        if (useSshCheck.isSelected() && ssh == null) { statusStrip.error(I18n.get("k8s.ssh.select")); return; }
         final String sshId = useSshCheck.isSelected() ? ssh.getId() : "";
         final boolean skip = activeSkipTls;
         final String ca = activeCaCert, cert = activeClientCert, key = activeClientKey;
@@ -843,6 +883,10 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
 
         connBtn.setEnabled(false);
         connBtn.setText("连接中...");
+        if (connStatusBadge != null) {
+            connStatusBadge.setBadge(I18n.get("network.kit.connecting"), Badges.Tone.ACCENT);
+        }
+        statusStrip.info(I18n.get("network.kit.connecting"));
 
         new SwingWorker<Boolean, Void>() {
             @Override
@@ -874,7 +918,9 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
                     toggleState(false);
                     activeSocketFactory = null;
                     activeHostnameVerifier = null;
-                    UIUtils.error(connBtn, "连接失败: " + Errors.describeRoot(ex));
+                    String msg = "连接失败: " + Errors.describeRoot(ex);
+                    statusStrip.error(msg);
+                    UIUtils.error(getView(), msg);
                 }
             }
         }.execute();
@@ -1010,10 +1056,15 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
                 try {
                     rows = get();
                 } catch (Exception ex) {
-                    UIUtils.error(getView(), "加载 " + resourceLabel + " 失败: " + Errors.describeRoot(ex));
+                    String msg = "加载 " + resourceLabel + " 失败: " + Errors.describeRoot(ex);
+                    statusStrip.error(msg);
+                    UIUtils.error(getView(), msg);
                     return;
                 }
                 replaceRows(model, rows);
+                if (statusStrip != null) {
+                    statusStrip.clear();
+                }
             }
         }.execute();
     }
@@ -1037,7 +1088,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private void viewResourceYaml(String resourceType, JTable table) {
         int row = table.getSelectedRow();
         if (row == -1) {
-            UIUtils.info(null, "请先选择需要查看的一行。");
+            statusStrip.warn("请先选择需要查看的一行。");
             return;
         }
         
@@ -1081,20 +1132,22 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
                     JsonNode jsonNode = (JsonNode) res[1];
                     showYamlDialog(name, yaml, jsonNode);
                 } catch (Exception ex) {
-                    UIUtils.error(null, "获取 YAML 失败: " + ex.getMessage());
+                    String msg = "获取 YAML 失败: " + ex.getMessage();
+                    statusStrip.error(msg);
+                    UIUtils.error(getView(), msg);
                 }
             }
         }.execute();
     }
 
     private void showYamlDialog(String resourceName, String yaml, JsonNode jsonNode) {
-        K8sYamlViewer.show(resourceName, yaml, jsonNode);
+        K8sYamlViewer.show(getView(), resourceName, yaml, jsonNode);
     }
 
     private void execPod() {
         int row = podTable.getSelectedRow();
         if (row == -1) {
-            UIUtils.info(null, "请先选择需要打开控制台的 Pod");
+            statusStrip.warn("请先选择需要打开控制台的 Pod");
             return;
         }
         String ns = podTable.getValueAt(row, 0).toString();
@@ -1106,7 +1159,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private void startFileDownload() {
         int row = podTable.getSelectedRow();
         if (row == -1) {
-            UIUtils.info(null, "请先选择需要下载文件的 Pod");
+            statusStrip.warn("请先选择需要下载文件的 Pod");
             return;
         }
         String ns = podTable.getValueAt(row, 0).toString();
@@ -1118,7 +1171,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private void startFileUpload() {
         int row = podTable.getSelectedRow();
         if (row == -1) {
-            UIUtils.info(null, "请先选择需要上传文件的 Pod");
+            statusStrip.warn("请先选择需要上传文件的 Pod");
             return;
         }
         String ns = podTable.getValueAt(row, 0).toString();
@@ -1130,7 +1183,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private void viewPodLogs() {
         int row = podTable.getSelectedRow();
         if (row == -1) {
-            UIUtils.info(null, "请先选择需要查看日志的 Pod");
+            statusStrip.warn("请先选择需要查看日志的 Pod");
             return;
         }
         String ns = podTable.getValueAt(row, 0).toString();
@@ -1141,20 +1194,20 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private void scaleDeployment(String resourceType, JTable table) {
         int row = table.getSelectedRow();
         if (row == -1) {
-            UIUtils.info(null, "请先选择需要修改副本数的 " + resourceType);
+            statusStrip.warn("请先选择需要修改副本数的 " + resourceType);
             return;
         }
         String ns = table.getValueAt(row, 0).toString();
         String name = table.getValueAt(row, 1).toString();
 
-        String input = UIUtils.input(null, "请输入目标 Replicas 副本数：", "2");
+        String input = UIUtils.input(getView(), "请输入目标 Replicas 副本数：", "2");
         if (input == null || input.trim().isEmpty()) return;
         
         int replicas = 0;
         try {
             replicas = Integer.parseInt(input.trim());
         } catch (NumberFormatException ex) {
-            UIUtils.error(null, "请输入正确的整数！");
+            statusStrip.error("请输入正确的整数！");
             return;
         }
 
@@ -1172,14 +1225,16 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
             protected void done() {
                 try {
                     get();
-                    UIUtils.info(null, "副本数已成功更新为 " + targetReplicas);
+                    statusStrip.success("副本数已成功更新为 " + targetReplicas);
                     if (resourceType.equals("deployments")) {
                         loadDeployments();
                     } else if (resourceType.equals("statefulsets")) {
                         loadStatefulSets();
                     }
                 } catch (Exception ex) {
-                    UIUtils.error(null, "更新副本数失败: " + ex.getMessage());
+                    String msg = "更新副本数失败: " + ex.getMessage();
+                    statusStrip.error(msg);
+                    UIUtils.error(getView(), msg);
                 }
             }
         }.execute();
@@ -1188,13 +1243,13 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private void deleteResource(String resourceType, JTable table, Runnable onFinished) {
         int row = table.getSelectedRow();
         if (row == -1) {
-            UIUtils.info(null, "请选择要删除的资源");
+            statusStrip.warn("请选择要删除的资源");
             return;
         }
         String ns = table.getValueAt(row, 0).toString();
         String name = table.getValueAt(row, 1).toString();
 
-        boolean opt = UIUtils.confirm(null, "确认要从集群中删除 " + resourceType + " \"" + name + "\"? 此操作无法撤销！", "安全警告");
+        boolean opt = UIUtils.confirm(getView(), "确认要从集群中删除 " + resourceType + " \"" + name + "\"? 此操作无法撤销！", "安全警告");
         if (opt) {
             new SwingWorker<Void, Void>() {
                 @Override
@@ -1215,10 +1270,12 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
                 protected void done() {
                     try {
                         get();
-                        UIUtils.info(null, "已成功发送删除请求！");
+                        statusStrip.success("已成功发送删除请求！");
                         onFinished.run();
                     } catch (Exception ex) {
-                        UIUtils.error(null, "删除失败: " + ex.getMessage());
+                        String msg = "删除失败: " + ex.getMessage();
+                        statusStrip.error(msg);
+                        UIUtils.error(getView(), msg);
                     }
                 }
             }.execute();
@@ -1228,7 +1285,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     private void importKubeconfig() {
         String[] options = {"从文件导入", "粘贴文本导入", "取消"};
         int choice = JOptionPane.showOptionDialog(
-                null,
+                getView(),
                 "请选择导入 Kubeconfig 的方式：",
                 "导入 Kubeconfig",
                 JOptionPane.DEFAULT_OPTION,
@@ -1289,7 +1346,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
             }
         }
 
-        int ret = chooser.showOpenDialog(null);
+        int ret = chooser.showOpenDialog(getView());
         if (ret == JFileChooser.APPROVE_OPTION) {
             File selectedFile = chooser.getSelectedFile();
             new SwingWorker<KubernetesProfile, Void>() {
@@ -1304,9 +1361,11 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
                     try {
                         KubernetesProfile p = get();
                         handleImportSuccess(p);
-                        UIUtils.info(null, "解析并导入 Kubeconfig 成功！配置已自动保存并选中。");
+                        statusStrip.success("解析并导入 Kubeconfig 成功！配置已自动保存并选中。");
                     } catch (Exception ex) {
-                        UIUtils.error(null, "解析 Kubeconfig 失败: " + ex.getMessage());
+                        String msg = "解析 Kubeconfig 失败: " + ex.getMessage();
+                        statusStrip.error(msg);
+                        UIUtils.error(getView(), msg);
                     }
                 }
             }.execute();
@@ -1314,13 +1373,13 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
     }
 
     private void importKubeconfigFromText() {
-        JDialog dialog = new JDialog((Frame) null, "粘贴 Kubeconfig 配置文本", true);
-        dialog.setSize(600, 450);
-        dialog.setLocationRelativeTo(null);
+        JDialog dialog = new JDialog(ownerWindow(), "粘贴 Kubeconfig 配置文本", Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setSize(660, 480);
+        dialog.setLocationRelativeTo(getView());
 
-        JTextArea area = new JTextArea();
-        area.setFont(UIUtils.monoFont());
-        JScrollPane sp = UIUtils.scrollText(area, "请在此处粘贴 Kubeconfig 的 YAML 文本内容");
+        JTextArea area = Fields.area(16, 60);
+        area.setLineWrap(false);
+        CodeEditor editor = CodeEditor.wrap(area, true);
 
         JButton importBtn = Buttons.primary("确认导入");
         importBtn.addActionListener(e -> {
@@ -1342,7 +1401,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
                     try {
                         KubernetesProfile p = get();
                         handleImportSuccess(p);
-                        UIUtils.info(dialog, "解析并导入 Kubeconfig 成功！配置已自动保存。");
+                        statusStrip.success("解析并导入 Kubeconfig 成功！配置已自动保存。");
                         dialog.dispose();
                     } catch (Exception ex) {
                         importBtn.setEnabled(true);
@@ -1360,7 +1419,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         bottom.right(closeBtn);
 
         JPanel content = Layouts.page();
-        content.add(sp, BorderLayout.CENTER);
+        content.add(editor, BorderLayout.CENTER);
         content.add(bottom, BorderLayout.SOUTH);
         dialog.setContentPane(content);
         dialog.setVisible(true);
@@ -1543,17 +1602,25 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         return transfers;
     }
 
-    private void showApplyYamlDialog() {
-        JDialog dialog = new JDialog((Frame) null, "发布 K8s 资源 (Apply YAML)", true);
-        dialog.setSize(680, 520);
-        dialog.setLocationRelativeTo(null);
+    private void showApplyYamlDialog(String initialYaml) {
+        JDialog dialog = new JDialog(ownerWindow(), "发布 K8s 资源 (Apply YAML)", Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setSize(720, 560);
+        dialog.setLocationRelativeTo(getView());
 
-        JTextArea area = new JTextArea();
-        area.setFont(UIUtils.monoFont());
-        JScrollPane sp = UIUtils.scrollText(area, "请在此处粘贴 YAML 配置文件内容");
+        JTextArea area = Fields.area(20, 70);
+        area.setLineWrap(false);
+        if (initialYaml != null) {
+            area.setText(initialYaml);
+            area.setCaretPosition(0);
+        }
+        CodeEditor editor = CodeEditor.wrap(area, true);
 
         JButton deployBtn = Buttons.primary("确认发布");
         deployBtn.addActionListener(e -> {
+            if (!isConnected) {
+                UIUtils.info(dialog, I18n.get("k8s.forward.connectFirst"));
+                return;
+            }
             String yaml = area.getText().trim();
             if (yaml.isEmpty()) {
                 UIUtils.info(dialog, "内容不能为空！");
@@ -1571,7 +1638,7 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
                 protected void done() {
                     try {
                         int applied = get();
-                        UIUtils.info(dialog, I18n.get("tool.k8s.apply.success", applied));
+                        statusStrip.success(I18n.get("tool.k8s.apply.success", applied));
                         dialog.dispose();
                         // 刷新当前列表
                         loadPods();
@@ -1594,10 +1661,264 @@ public class K8sManagerPanel extends ToolPanel implements ManagedResourceOwner, 
         bottom.right(closeBtn);
 
         JPanel content = Layouts.page();
-        content.add(sp, BorderLayout.CENTER);
+        content.add(editor, BorderLayout.CENTER);
         content.add(bottom, BorderLayout.SOUTH);
         dialog.setContentPane(content);
         dialog.setVisible(true);
+    }
+
+    private Window ownerWindow() {
+        return SwingUtilities.getWindowAncestor(getView());
+    }
+
+    private void openYamlGenerator() {
+        MainFrame frame = MainFrame.getMainFrame(getView());
+        if (frame != null) {
+            ToolPanel target = frame.findTool(ToolCatalog.K8S_DEPLOYMENT.getId());
+            if (target instanceof LazyToolPanel lazy) {
+                target = lazy.resolveDelegate();
+            }
+            if (target != null) {
+                target.getView();
+                frame.selectTool(ToolCatalog.K8S_DEPLOYMENT.getId());
+                return;
+            }
+        }
+        K8sPanel fallback = new K8sPanel();
+        JDialog dialog = new JDialog(ownerWindow(), fallback.getLabel(), Dialog.ModalityType.MODELESS);
+        dialog.setSize(1040, 740);
+        dialog.setLocationRelativeTo(getView());
+        dialog.setContentPane(fallback.getView());
+        dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
+        dialog.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosed(java.awt.event.WindowEvent e) {
+                fallback.closeResources();
+            }
+        });
+        dialog.setVisible(true);
+    }
+
+    private void viewResourceEvents(JTable table) {
+        int row = table.getSelectedRow();
+        if (row == -1) {
+            statusStrip.warn(I18n.get("cloud.kit.viewEvents"));
+            return;
+        }
+        String ns = table.getValueAt(row, 0).toString();
+        String name = table.getValueAt(row, 1).toString();
+        statusStrip.info(I18n.get("devtools.working"));
+        new SwingWorker<List<Object[]>, Void>() {
+            @Override
+            protected List<Object[]> doInBackground() throws Exception {
+                String selector = java.net.URLEncoder.encode("involvedObject.name=" + name, StandardCharsets.UTF_8);
+                String path = "/api/v1/namespaces/" + java.net.URLEncoder.encode(ns, StandardCharsets.UTF_8).replace("+", "%20")
+                        + "/events?fieldSelector=" + selector;
+                String resp = executeRequest("GET", path, null, activeSkipTls);
+                JsonNode items = mapper.readTree(resp).path("items");
+                List<Object[]> rows = new ArrayList<>();
+                if (items.isArray()) {
+                    for (JsonNode ev : items) {
+                        String type = ev.path("type").asText("-");
+                        String reason = ev.path("reason").asText("-");
+                        String count = String.valueOf(ev.path("count").asInt(1));
+                        String source = ev.path("source").path("component").asText(
+                                ev.path("reportingComponent").asText("-"));
+                        String ts = ev.path("lastTimestamp").asText(ev.path("eventTime").asText(""));
+                        String msg = ev.path("message").asText("");
+                        rows.add(new Object[]{type, reason, ts, count, source, msg});
+                    }
+                }
+                return rows;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    List<Object[]> rows = get();
+                    statusStrip.clear();
+                    showEventsDialog(ns, name, rows);
+                } catch (Exception ex) {
+                    String err = Errors.describeRoot(ex);
+                    statusStrip.error(err);
+                    UIUtils.error(getView(), err);
+                }
+            }
+        }.execute();
+    }
+
+    private void showEventsDialog(String ns, String resourceName, List<Object[]> rows) {
+        JDialog dialog = new JDialog(ownerWindow(), ns + "/" + resourceName + " - Events", Dialog.ModalityType.MODELESS);
+        dialog.setSize(860, 440);
+        dialog.setLocationRelativeTo(getView());
+
+        DefaultTableModel model = readOnlyModel(new Object[]{"Type", "Reason", "Time", "Count", "Source", "Message"});
+        for (Object[] r : rows) {
+            model.addRow(r);
+        }
+        JTable table = resourceTable(model);
+        table.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);
+        if (table.getColumnModel().getColumnCount() >= 6) {
+            table.getColumnModel().getColumn(0).setPreferredWidth(70);
+            table.getColumnModel().getColumn(1).setPreferredWidth(120);
+            table.getColumnModel().getColumn(2).setPreferredWidth(150);
+            table.getColumnModel().getColumn(3).setPreferredWidth(55);
+            table.getColumnModel().getColumn(4).setPreferredWidth(120);
+            table.getColumnModel().getColumn(5).setPreferredWidth(320);
+        }
+        JTextArea detailArea = Fields.output(4, 60);
+        table.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting() && table.getSelectedRow() >= 0) {
+                detailArea.setText(String.valueOf(table.getValueAt(table.getSelectedRow(), 5)));
+                detailArea.setCaretPosition(0);
+            }
+        });
+        if (model.getRowCount() > 0) {
+            table.setRowSelectionInterval(0, 0);
+        }
+
+        StatusStrip dlgStatus = new StatusStrip();
+        if (rows.isEmpty()) {
+            dlgStatus.neutral("0 Events");
+        }
+        JButton copyBtn = Buttons.secondary(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, detailArea::getText, dlgStatus);
+        JButton closeBtn = Buttons.ghost("关闭");
+        closeBtn.addActionListener(e -> dialog.dispose());
+
+        JPanel bottom = Layouts.box(Tokens.SPACE_MD, 0);
+        bottom.add(dlgStatus, BorderLayout.CENTER);
+        bottom.add(Layouts.wrapRow(copyBtn, closeBtn), BorderLayout.EAST);
+
+        JPanel content = Layouts.page();
+        content.add(Layouts.splitVertical(Fields.scrollBoxed(table), CodeEditor.wrap(detailArea, false), 0.72), BorderLayout.CENTER);
+        content.add(bottom, BorderLayout.SOUTH);
+        dialog.setContentPane(content);
+        dialog.setVisible(true);
+    }
+
+    private void rolloutRestart(String resourceType, JTable table, Runnable onFinished) {
+        int row = table.getSelectedRow();
+        if (row == -1) {
+            statusStrip.warn(I18n.get("cloud.kit.rolloutRestart"));
+            return;
+        }
+        String ns = table.getValueAt(row, 0).toString();
+        String name = table.getValueAt(row, 1).toString();
+        if (!UIUtils.confirm(getView(), I18n.get("cloud.kit.rolloutRestart") + ": " + ns + "/" + name + " ?",
+                I18n.get("cloud.kit.rolloutRestart"))) {
+            return;
+        }
+        statusStrip.info(I18n.get("devtools.working"));
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() throws Exception {
+                // 使用 GET + 更新 template annotations + PUT，兼容 JDK HttpURLConnection 不支持原生 PATCH 方法的问题
+                String path = "/apis/apps/v1/namespaces/" + ns + "/" + resourceType + "/" + name;
+                String currentJson = executeRequest("GET", path, null, activeSkipTls);
+                JsonNode rootNode = mapper.readTree(currentJson);
+                if (!(rootNode instanceof ObjectNode obj)) {
+                    throw new IllegalStateException("Unexpected resource payload");
+                }
+                ObjectNode spec = obj.withObject("/spec");
+                ObjectNode template = spec.withObject("/template");
+                ObjectNode meta = template.withObject("/metadata");
+                ObjectNode annotations = meta.withObject("/annotations");
+                annotations.put("kubectl.kubernetes.io/restartedAt", Instant.now().toString());
+                executeRequest("PUT", path, mapper.writeValueAsString(obj), activeSkipTls);
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    get();
+                    statusStrip.success(I18n.get("devtools.done"));
+                    onFinished.run();
+                } catch (Exception ex) {
+                    String err = Errors.describeRoot(ex);
+                    statusStrip.error(err);
+                    UIUtils.error(getView(), err);
+                }
+            }
+        }.execute();
+    }
+
+    private void installResourceMenus() {
+        attachTablePopup(podTable, () -> viewResourceYaml("pods", podTable),
+                item(yamlPodBtn.getText(), () -> viewResourceYaml("pods", podTable)),
+                item(logPodBtn.getText(), this::viewPodLogs),
+                item(execPodBtn.getText(), this::execPod),
+                item(eventsPodBtn.getText(), () -> viewResourceEvents(podTable)),
+                item(delPodBtn.getText(), () -> deleteResource("pods", podTable, this::loadPods)));
+        attachTablePopup(deployTable, () -> viewResourceYaml("deployments", deployTable),
+                item(yamlDeployBtn.getText(), () -> viewResourceYaml("deployments", deployTable)),
+                item(scaleDeployBtn.getText(), () -> scaleDeployment("deployments", deployTable)),
+                item(restartDeployBtn.getText(), () -> rolloutRestart("deployments", deployTable, this::loadDeployments)),
+                item(delDeployBtn.getText(), () -> deleteResource("deployments", deployTable, this::loadDeployments)));
+        attachTablePopup(statefulSetTable, () -> viewResourceYaml("statefulsets", statefulSetTable),
+                item(yamlStatefulSetBtn.getText(), () -> viewResourceYaml("statefulsets", statefulSetTable)),
+                item(scaleStatefulSetBtn.getText(), () -> scaleDeployment("statefulsets", statefulSetTable)),
+                item(restartStatefulSetBtn.getText(), () -> rolloutRestart("statefulsets", statefulSetTable, this::loadStatefulSets)),
+                item(delStatefulSetBtn.getText(), () -> deleteResource("statefulsets", statefulSetTable, this::loadStatefulSets)));
+        attachTablePopup(daemonSetTable, () -> viewResourceYaml("daemonsets", daemonSetTable),
+                item(yamlDaemonSetBtn.getText(), () -> viewResourceYaml("daemonsets", daemonSetTable)),
+                item(restartDaemonSetBtn.getText(), () -> rolloutRestart("daemonsets", daemonSetTable, this::loadDaemonSets)),
+                item(delDaemonSetBtn.getText(), () -> deleteResource("daemonsets", daemonSetTable, this::loadDaemonSets)));
+        attachTablePopup(cronJobTable, () -> viewResourceYaml("cronjobs", cronJobTable),
+                item(yamlCronJobBtn.getText(), () -> viewResourceYaml("cronjobs", cronJobTable)),
+                item(delCronJobBtn.getText(), () -> deleteResource("cronjobs", cronJobTable, this::loadCronJobs)));
+        attachTablePopup(svcTable, () -> viewResourceYaml("services", svcTable),
+                item(yamlSvcBtn.getText(), () -> viewResourceYaml("services", svcTable)),
+                item(delSvcBtn.getText(), () -> deleteResource("services", svcTable, this::loadServices)));
+        attachTablePopup(cmTable, () -> viewResourceYaml("configmaps", cmTable),
+                item(yamlCmBtn.getText(), () -> viewResourceYaml("configmaps", cmTable)),
+                item(delCmBtn.getText(), () -> deleteResource("configmaps", cmTable, this::loadConfigMaps)));
+        attachTablePopup(secretTable, () -> viewResourceYaml("secrets", secretTable),
+                item(yamlSecretBtn.getText(), () -> viewResourceYaml("secrets", secretTable)),
+                item(delSecretBtn.getText(), () -> deleteResource("secrets", secretTable, this::loadSecrets)));
+        attachTablePopup(nodeTable, () -> viewResourceYaml("nodes", nodeTable),
+                item(yamlNodeBtn.getText(), () -> viewResourceYaml("nodes", nodeTable)));
+    }
+
+    private static JMenuItem item(String title, Runnable action) {
+        JMenuItem mi = new JMenuItem(title);
+        mi.addActionListener(e -> action.run());
+        return mi;
+    }
+
+    private static void attachTablePopup(JTable table, Runnable onDoubleClick, JMenuItem... items) {
+        JPopupMenu menu = new JPopupMenu();
+        for (JMenuItem it : items) {
+            menu.add(it);
+        }
+        table.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    int row = table.rowAtPoint(e.getPoint());
+                    if (row >= 0) {
+                        table.setRowSelectionInterval(row, row);
+                        onDoubleClick.run();
+                    }
+                }
+            }
+
+            @Override
+            public void mousePressed(java.awt.event.MouseEvent e) { showIfPopup(e); }
+
+            @Override
+            public void mouseReleased(java.awt.event.MouseEvent e) { showIfPopup(e); }
+
+            private void showIfPopup(java.awt.event.MouseEvent e) {
+                if (!e.isPopupTrigger()) return;
+                int row = table.rowAtPoint(e.getPoint());
+                if (row >= 0) {
+                    table.setRowSelectionInterval(row, row);
+                    menu.show(e.getComponent(), e.getX(), e.getY());
+                }
+            }
+        });
     }
 
     /**

@@ -149,8 +149,9 @@ final class HttpWorkspaceBar extends JPanel implements AutoCloseable {
         list.setCellRenderer(new DefaultListCellRenderer() {
             @Override public Component getListCellRendererComponent(JList<?> l, Object value, int index, boolean selected, boolean focus) {
                 Request r = (Request) value;
-                // URLs can contain credentials; show only the template name and method here.
-                return super.getListCellRendererComponent(l, r.method() + " " + (r.name().isBlank() ? "#" + (index + 1) : r.name()), index, selected, focus);
+                String label = r.method() + " " + summarizeUrl(r.url())
+                        + (r.name().isBlank() ? "" : " [" + r.name() + "]");
+                return super.getListCellRendererComponent(l, label, index, selected, focus);
             }
         });
         Object[] actions = {I18n.get("http.workspace.load"), I18n.get("http.workspace.clearHistory"), I18n.get("vault.cancel")};
@@ -224,5 +225,35 @@ final class HttpWorkspaceBar extends JPanel implements AutoCloseable {
     }
     private boolean confirm(String key) { return JOptionPane.showConfirmDialog(this,I18n.get("http.workspace."+key),I18n.get("http.workspace.title"),JOptionPane.OK_CANCEL_OPTION) == JOptionPane.OK_OPTION; }
     private void showError(Throwable error) { UIUtils.error(this, Errors.describeRoot(error)); }
+
+    /** 对历史记录中的 URL 脱敏，剥离 userinfo 与 query/fragment，仅保留 scheme://host[:port]/path。 */
+    private static String summarizeUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return "";
+        }
+        String trimmed = url.trim();
+        int cut = trimmed.length();
+        int q = trimmed.indexOf('?');
+        if (q >= 0) {
+            cut = Math.min(cut, q);
+        }
+        int f = trimmed.indexOf('#');
+        if (f >= 0) {
+            cut = Math.min(cut, f);
+        }
+        String base = trimmed.substring(0, cut);
+        int schemeSep = base.indexOf("://");
+        if (schemeSep >= 0) {
+            int authStart = schemeSep + 3;
+            int pathStart = base.indexOf('/', authStart);
+            int authEnd = pathStart >= 0 ? pathStart : base.length();
+            int at = base.lastIndexOf('@', authEnd - 1);
+            if (at >= authStart) {
+                base = base.substring(0, authStart) + base.substring(at + 1);
+            }
+        }
+        return base;
+    }
+
     @Override public void close() { closed=true; store.secrets().removeListener(listener); saved.removeAllItems(); environment.removeAllItems(); }
 }

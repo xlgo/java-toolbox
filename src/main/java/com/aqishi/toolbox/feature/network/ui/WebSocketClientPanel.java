@@ -5,18 +5,23 @@ import com.aqishi.toolbox.feature.network.application.BoundedLogBuffer;
 import com.aqishi.toolbox.feature.network.application.HeartbeatScheduler;
 import com.aqishi.toolbox.feature.network.application.WebSocketSession;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
-import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.util.UIUtils;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.*;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.Json;
+import com.aqishi.toolbox.util.UIUtils;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import javax.swing.*;
-import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
 import java.net.URI;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -24,22 +29,22 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * WebSocket / long-connection test client.
- *
- * <p>All connection, send and close work runs on a {@link WebSocketSession}
- * daemon thread; the panel only reacts to session events posted back to the EDT.
- * The heartbeat follows the connection lifecycle, so a reconnect always restarts
- * it exactly once. The debug log is bounded and flushed in batches.</p>
+ * WebSocket 长连接调试客户端：
+ * 遵循 ui.kit 2.0 Card 槽位契约、语义徽章与非模态状态反馈，
+ * 并通过惰性会话创建与显示状态定时器绑定实现低资源占用。
  */
 public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOwner {
 
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final DateTimeFormatter LOG_TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
+
+    private final HeartbeatScheduler.Ticker ticker;
+    private volatile WebSocketSession session;
 
     private JTextField urlField;
     private JButton connectBtn;
     private JButton disconnectBtn;
-    private JLabel statusLabel;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
 
     private DefaultTableModel headersTableModel;
     private JTable headersTable;
@@ -53,7 +58,6 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
     private JSpinner heartbeatIntervalSpinner;
     private JTextField heartbeatPayloadField;
 
-    private final WebSocketSession session;
     private Card topCard;
     private State currentState = State.DISCONNECTED;
 
@@ -64,195 +68,164 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
     /** Test seam: {@code ticker == null} uses a real daemon heartbeat thread. */
     WebSocketClientPanel(HeartbeatScheduler.Ticker ticker) {
         super(ToolCatalog.WEBSOCKET_CLIENT);
-        this.session = ticker == null
-                ? new WebSocketSession(new PanelListener(), SwingUtilities::invokeLater)
-                : new WebSocketSession(new PanelListener(), SwingUtilities::invokeLater, ticker);
+        this.ticker = ticker;
+    }
+
+    private WebSocketSession getSession() {
+        WebSocketSession s = this.session;
+        if (s == null) {
+            synchronized (this) {
+                s = this.session;
+                if (s == null) {
+                    s = ticker == null
+                            ? new WebSocketSession(new PanelListener(), SwingUtilities::invokeLater)
+                            : new WebSocketSession(new PanelListener(), SwingUtilities::invokeLater, ticker);
+                    this.session = s;
+                }
+            }
+        }
+        return s;
     }
 
     @Override
     protected JComponent build() {
-        JPanel mainPanel = new JPanel(new BorderLayout(0, 12));
-        mainPanel.setBorder(new EmptyBorder(16, 16, 16, 16));
+        JPanel mainPanel = Layouts.page();
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("tool.websocket.status.disconnected"));
 
         // --- 顶栏：WebSocket 地址与连接控制 ---
-        topCard = Card.titled(I18n.get("tool.websocket.url")).setCollapsible(true);
-        topCard.setLayout(new BorderLayout(12, 12));
-        topCard.setBorder(new EmptyBorder(12, 16, 12, 16));
-
-        JPanel urlPanel = new JPanel(new BorderLayout(8, 0));
-        urlPanel.add(new JLabel(I18n.get("tool.websocket.url")), BorderLayout.WEST);
-
-        urlField = new JTextField("wss://echo.websocket.events");
-        urlField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        urlPanel.add(urlField, BorderLayout.CENTER);
-
-        JPanel connControlBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        statusLabel = new JLabel(I18n.get("tool.websocket.status.disconnected"), SwingConstants.CENTER);
-        statusLabel.setOpaque(true);
-        statusLabel.setBackground(Color.LIGHT_GRAY);
-        statusLabel.setForeground(Color.BLACK);
-        statusLabel.setBorder(new EmptyBorder(4, 12, 4, 12));
-
-        connectBtn = new JButton(I18n.get("tool.websocket.btn.connect"));
-        connectBtn.setFont(connectBtn.getFont().deriveFont(Font.BOLD));
-        connectBtn.addActionListener(e -> connectWebSocket());
-
-        disconnectBtn = new JButton(I18n.get("tool.websocket.btn.disconnect"));
-        disconnectBtn.setEnabled(false);
-        disconnectBtn.addActionListener(e -> disconnectWebSocket());
-
-        connControlBar.add(new JLabel(I18n.get("tool.websocket.preset")));
-        JComboBox<String> presetCombo = new JComboBox<>(new String[]{
+        urlField = Fields.mono("wss://echo.websocket.events");
+        urlField.addActionListener(e -> connectWebSocket());
+        JComboBox<String> presetCombo = Fields.combo(new String[]{
                 "wss://echo.websocket.events",
                 "wss://socketsbay.com/wss/v2/1/demo/",
                 "ws://localhost:8080/ws"
-        });
+        }, 220);
         presetCombo.addActionListener(e -> urlField.setText((String) presetCombo.getSelectedItem()));
-        connControlBar.add(presetCombo);
 
-        connControlBar.add(statusLabel);
-        connControlBar.add(connectBtn);
-        connControlBar.add(disconnectBtn);
+        statusBadge = Badges.neutral(I18n.get("tool.websocket.status.disconnected"));
+        connectBtn = Buttons.primary(I18n.get("tool.websocket.btn.connect"), WorkbenchIcons.play());
+        connectBtn.addActionListener(e -> connectWebSocket());
 
-        topCard.add(urlPanel, BorderLayout.CENTER);
-        topCard.add(connControlBar, BorderLayout.SOUTH);
+        disconnectBtn = Buttons.danger(I18n.get("tool.websocket.btn.disconnect"), WorkbenchIcons.stop());
+        disconnectBtn.setEnabled(false);
+        disconnectBtn.addActionListener(e -> disconnectWebSocket());
+
+        JPanel urlRow = Layouts.box(Tokens.SPACE_SM, 0);
+        urlRow.add(urlField, BorderLayout.CENTER);
+        urlRow.add(presetCombo, BorderLayout.EAST);
+
+        topCard = Card.collapsible(I18n.get("tool.websocket.url"));
+        topCard.addHeaderStatus(statusBadge);
+        topCard.addHeaderAction(disconnectBtn);
+        topCard.addHeaderAction(connectBtn);
+        topCard.setContent(urlRow);
 
         // --- 中间 Split 面板：左发送控制 / 右收发日志流 ---
-        JSplitPane mainSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
-        mainSplit.setResizeWeight(0.45);
-
-        // 左侧面板 (请求头 + 发送区 + 心跳配置)
-        JPanel leftPanel = new JPanel(new BorderLayout(0, 12));
-        leftPanel.setBorder(new EmptyBorder(0, 0, 0, 8));
-
-        // 请求头配置
-        Card headersCard = Card.titled(I18n.get("tool.websocket.headers")).setCollapsible(true);
-        headersCard.setLayout(new BorderLayout(0, 6));
-        headersCard.setBorder(new EmptyBorder(8, 8, 8, 8));
-
-        headersCard.add(new JLabel(I18n.get("tool.websocket.headers")), BorderLayout.NORTH);
+        // 请求头配置（可折叠且默认收起，释放消息收发空间）
         String[] headerCols = {"Header Name", "Header Value"};
         headersTableModel = new DefaultTableModel(headerCols, 0);
         headersTable = new JTable(headersTableModel);
-        headersTable.setRowHeight(22);
-        headersTable.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        Tables.style(headersTable);
+        headersTable.setFont(Tokens.fontMono());
 
-        JPanel headerBtnBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
-        JButton addHeaderBtn = new JButton(I18n.get("tool.websocket.headers.add"));
+        JButton addHeaderBtn = Buttons.snug(I18n.get("tool.websocket.headers.add"));
         addHeaderBtn.addActionListener(e -> headersTableModel.addRow(new Object[]{"Authorization", "Bearer token"}));
-
-        JButton delHeaderBtn = new JButton(I18n.get("tool.websocket.headers.remove"));
+        JButton delHeaderBtn = Buttons.snug(I18n.get("tool.websocket.headers.remove"));
         delHeaderBtn.addActionListener(e -> {
             int row = headersTable.getSelectedRow();
-            if (row >= 0) headersTableModel.removeRow(row);
+            if (row >= 0) {
+                headersTableModel.removeRow(row);
+            }
         });
 
-        headerBtnBar.add(addHeaderBtn);
-        headerBtnBar.add(delHeaderBtn);
-
-        headersCard.add(new JScrollPane(headersTable), BorderLayout.CENTER);
-        headersCard.add(headerBtnBar, BorderLayout.SOUTH);
+        Card headersCard = Card.collapsible(I18n.get("tool.websocket.headers"));
+        headersCard.setCollapsed(true);
+        headersCard.addHeaderAction(addHeaderBtn);
+        headersCard.addHeaderAction(delHeaderBtn);
+        JScrollPane headersScroll = Fields.scroll(headersTable);
+        headersScroll.setPreferredSize(new Dimension(200, 120));
+        headersCard.setContent(headersScroll);
 
         // 消息发送卡片
-        Card sendCard = Card.plain();
-        sendCard.setLayout(new BorderLayout(0, 8));
-        sendCard.setBorder(new EmptyBorder(8, 8, 8, 8));
+        sendTextArea = Fields.area(8, 36);
+        sendTextArea.setFont(Tokens.fontMono());
+        sendTextArea.setText("{\n  \"action\": \"ping\",\n  \"data\": \"Hello WebSocket\"\n}");
 
-        sendCard.add(new JLabel(I18n.get("tool.websocket.send.title")), BorderLayout.NORTH);
-        sendTextArea = new JTextArea("{\n  \"action\": \"ping\",\n  \"data\": \"Hello WebSocket\"\n}");
-        sendTextArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-
-        JPanel sendToolBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        JButton formatJsonBtn = new JButton(I18n.get("tool.websocket.send.format"));
+        JButton formatJsonBtn = Buttons.snug(I18n.get("tool.websocket.send.format"));
         formatJsonBtn.addActionListener(e -> formatSendTextJson());
-
-        JButton sendMsgBtn = new JButton(I18n.get("tool.websocket.send.btn"));
-        sendMsgBtn.setFont(sendMsgBtn.getFont().deriveFont(Font.BOLD));
+        JButton sendMsgBtn = Buttons.primary(I18n.get("tool.websocket.send.btn"), WorkbenchIcons.play());
         sendMsgBtn.addActionListener(e -> sendTextMessage());
 
-        sendToolBar.add(formatJsonBtn);
-        sendToolBar.add(sendMsgBtn);
+        int shortcutMask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        KeyStroke ctrlEnter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, shortcutMask);
+        sendTextArea.getInputMap(JComponent.WHEN_FOCUSED).put(ctrlEnter, "ws.send");
+        sendTextArea.getActionMap().put("ws.send", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                sendTextMessage();
+            }
+        });
 
-        sendCard.add(new JScrollPane(sendTextArea), BorderLayout.CENTER);
-        sendCard.add(sendToolBar, BorderLayout.SOUTH);
-
-        // 心跳保活卡片
-        Card heartbeatCard = Card.plain();
-        heartbeatCard.setLayout(new FlowLayout(FlowLayout.LEFT, 8, 4));
-
-        heartbeatCheckBox = new JCheckBox(I18n.get("tool.websocket.heartbeat.enable"));
-        heartbeatIntervalSpinner = new JSpinner(new SpinnerNumberModel(5, 1, 60, 1));
-        heartbeatPayloadField = new JTextField("ping", 8);
+        heartbeatCheckBox = Fields.check(I18n.get("tool.websocket.heartbeat.enable"), false);
+        heartbeatIntervalSpinner = Fields.spinner(5, 1, 60, 1);
+        heartbeatPayloadField = Fields.mono("ping");
+        heartbeatPayloadField.setColumns(8);
 
         heartbeatCheckBox.addActionListener(e -> applyHeartbeatSettings(true));
         heartbeatIntervalSpinner.addChangeListener(e -> applyHeartbeatSettings(false));
         heartbeatPayloadField.getDocument().addDocumentListener(new DocumentListener() {
-            @Override
-            public void insertUpdate(DocumentEvent e) {
-                applyHeartbeatSettings(false);
-            }
-
-            @Override
-            public void removeUpdate(DocumentEvent e) {
-                applyHeartbeatSettings(false);
-            }
-
-            @Override
-            public void changedUpdate(DocumentEvent e) {
-                applyHeartbeatSettings(false);
-            }
+            @Override public void insertUpdate(DocumentEvent e) { applyHeartbeatSettings(false); }
+            @Override public void removeUpdate(DocumentEvent e) { applyHeartbeatSettings(false); }
+            @Override public void changedUpdate(DocumentEvent e) { applyHeartbeatSettings(false); }
         });
 
-        heartbeatCard.add(heartbeatCheckBox);
-        heartbeatCard.add(new JLabel(I18n.get("tool.websocket.heartbeat.interval")));
-        heartbeatCard.add(heartbeatIntervalSpinner);
-        heartbeatCard.add(new JLabel(I18n.get("tool.websocket.heartbeat.payload")));
-        heartbeatCard.add(heartbeatPayloadField);
+        JPanel heartbeatBar = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
+                heartbeatCheckBox,
+                Fields.label(I18n.get("tool.websocket.heartbeat.interval")),
+                heartbeatIntervalSpinner,
+                Fields.label(I18n.get("tool.websocket.heartbeat.payload")),
+                heartbeatPayloadField);
 
+        Card sendCard = Card.flush(I18n.get("tool.websocket.send.title"));
+        sendCard.addHeaderAction(formatJsonBtn);
+        sendCard.addHeaderAction(sendMsgBtn);
+        sendCard.setContent(CodeEditor.wrap(sendTextArea, true));
+        sendCard.setFooter(heartbeatBar);
+
+        JPanel leftPanel = Layouts.box(0, Tokens.SPACE_SM);
         leftPanel.add(headersCard, BorderLayout.NORTH);
         leftPanel.add(sendCard, BorderLayout.CENTER);
-        leftPanel.add(heartbeatCard, BorderLayout.SOUTH);
 
         // 右侧面板 (收发调试日志)
-        Card rightCard = Card.plain();
-        rightCard.setLayout(new BorderLayout(0, 8));
-        rightCard.setBorder(new EmptyBorder(8, 8, 8, 8));
-
-        JPanel logHeader = new JPanel(new BorderLayout());
-        logHeader.add(new JLabel(I18n.get("tool.websocket.log.title")), BorderLayout.WEST);
-
-        JPanel logActionBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        JButton clearLogBtn = new JButton(I18n.get("tool.websocket.log.clear"));
-        clearLogBtn.addActionListener(e -> log.clear());
-
-        JButton copyLogBtn = new JButton(I18n.get("tool.websocket.log.copy"));
-        copyLogBtn.addActionListener(e -> {
-            UIUtils.copyToClipboard(logTextArea.getText());
-            UIUtils.info(getView(), I18n.get("tool.websocket.log.copied"));
+        logTextArea = Fields.output(12, 36);
+        logTextArea.setFont(Tokens.fontMono());
+        logStatsLabel = Fields.caption("");
+        JButton clearLogBtn = Buttons.ghost(I18n.get("tool.websocket.log.clear"), WorkbenchIcons.clear());
+        clearLogBtn.addActionListener(e -> {
+            if (log != null) {
+                log.clear();
+            }
         });
+        JButton copyLogBtn = Buttons.snug(I18n.get("tool.websocket.log.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyLogBtn, logTextArea::getText, statusStrip);
 
-        logStatsLabel = new JLabel();
-        logActionBtns.add(logStatsLabel);
-        logActionBtns.add(clearLogBtn);
-        logActionBtns.add(copyLogBtn);
-        logHeader.add(logActionBtns, BorderLayout.EAST);
-
-        logTextArea = new JTextArea();
-        logTextArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        logTextArea.setEditable(false);
         log = new BoundedTextLog(logTextArea, BoundedLogBuffer.DEFAULT_MAX_RETAINED, l -> updateLogStats());
         updateLogStats();
 
-        rightCard.add(logHeader, BorderLayout.NORTH);
-        rightCard.add(new JScrollPane(logTextArea), BorderLayout.CENTER);
+        Card rightCard = Card.flush(I18n.get("tool.websocket.log.title"));
+        rightCard.addHeaderStatus(logStatsLabel);
+        rightCard.addHeaderAction(clearLogBtn);
+        rightCard.addHeaderAction(copyLogBtn);
+        rightCard.setContent(Fields.scroll(logTextArea));
 
-        mainSplit.setLeftComponent(leftPanel);
-        mainSplit.setRightComponent(rightCard);
-
+        JSplitPane mainSplit = Layouts.splitHorizontal(leftPanel, rightCard, 0.45, 0.45);
         mainPanel.add(topCard, BorderLayout.NORTH);
         mainPanel.add(mainSplit, BorderLayout.CENTER);
+        mainPanel.add(statusStrip, BorderLayout.SOUTH);
 
         applyState(State.DISCONNECTED);
+        log.bindToShowing(mainPanel);
         log.start();
         return mainPanel;
     }
@@ -262,7 +235,7 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
     private void connectWebSocket() {
         String urlStr = urlField.getText().trim();
         if (urlStr.isEmpty()) {
-            UIUtils.warn(getView(), I18n.get("tool.websocket.warn.noUrl"), I18n.get("tool.websocket.warn.title"));
+            statusStrip.warn(I18n.get("tool.websocket.warn.noUrl"));
             return;
         }
         URI uri;
@@ -273,7 +246,9 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
             }
         } catch (Exception e) {
             applyState(State.DISCONNECTED);
-            appendLog("[ERROR]", I18n.get("tool.websocket.log.createFailed", e.getMessage()));
+            String msg = I18n.get("tool.websocket.log.createFailed", e.getMessage());
+            appendLog("[ERROR]", msg);
+            statusStrip.error(msg);
             return;
         }
         Map<String, String> headers = new HashMap<>();
@@ -286,12 +261,14 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
         applyHeartbeatSettings(false);
         applyState(State.CONNECTING);
         appendLog("[SYSTEM]", I18n.get("tool.websocket.log.connecting", uri));
-        session.connect(uri, headers);
+        getSession().connect(uri, headers);
     }
 
     private void disconnectWebSocket() {
         // The session drops every late event of this socket, so the panel settles its own state.
-        session.disconnect();
+        if (session != null) {
+            session.disconnect();
+        }
         applyState(State.DISCONNECTED);
         appendLog("[CLOSED]", I18n.get("tool.websocket.log.closedByUser"));
     }
@@ -303,17 +280,20 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
         if (l != null) {
             l.stop();
         }
-        session.close();
+        WebSocketSession s = session;
+        if (s != null) {
+            s.close();
+        }
     }
 
     private void sendTextMessage() {
         if (currentState != State.CONNECTED) {
-            UIUtils.warn(getView(), I18n.get("tool.websocket.warn.notConnected"), I18n.get("tool.websocket.tip"));
+            statusStrip.warn(I18n.get("tool.websocket.warn.notConnected"));
             return;
         }
         String msg = sendTextArea.getText();
         if (msg.isEmpty()) return;
-        session.send(msg);
+        getSession().send(msg);
     }
 
     /**
@@ -323,7 +303,7 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
     private void applyHeartbeatSettings(boolean announce) {
         boolean enabled = heartbeatCheckBox.isSelected();
         int intervalSec = (Integer) heartbeatIntervalSpinner.getValue();
-        session.configureHeartbeat(enabled, intervalSec * 1000L, heartbeatPayloadField.getText());
+        getSession().configureHeartbeat(enabled, intervalSec * 1000L, heartbeatPayloadField.getText());
         if (announce) {
             appendLog("[SYSTEM]", enabled
                     ? I18n.get("tool.websocket.log.heartbeatOn", intervalSec)
@@ -335,23 +315,26 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
         currentState = state;
         switch (state) {
             case CONNECTED -> {
-                statusLabel.setText(I18n.get("tool.websocket.status.connected"));
-                statusLabel.setBackground(new Color(40, 167, 69));
-                statusLabel.setForeground(Color.WHITE);
+                String text = I18n.get("tool.websocket.status.connected");
+                statusBadge.setBadge(text, Badges.Tone.SUCCESS);
+                statusStrip.success(text);
             }
             case CONNECTING -> {
-                statusLabel.setText(I18n.get("tool.websocket.status.connecting"));
-                statusLabel.setBackground(Color.ORANGE);
-                statusLabel.setForeground(Color.BLACK);
+                String text = I18n.get("tool.websocket.status.connecting");
+                statusBadge.setBadge(text, Badges.Tone.WARNING);
+                statusStrip.info(text);
             }
             default -> {
-                statusLabel.setText(I18n.get("tool.websocket.status.disconnected"));
-                statusLabel.setBackground(Color.LIGHT_GRAY);
-                statusLabel.setForeground(Color.BLACK);
+                String text = I18n.get("tool.websocket.status.disconnected");
+                statusBadge.setBadge(text, Badges.Tone.NEUTRAL);
+                statusStrip.neutral(text);
             }
         }
         connectBtn.setEnabled(state == State.DISCONNECTED);
         disconnectBtn.setEnabled(state != State.DISCONNECTED);
+        if (urlField != null) {
+            urlField.setEnabled(state == State.DISCONNECTED);
+        }
     }
 
     /** Thread-safe: only queues the line; the log timer renders it on the EDT. */
@@ -378,10 +361,11 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
         String input = sendTextArea.getText().trim();
         if (input.isEmpty()) return;
         try {
-            Object obj = JSON.readValue(input, Object.class);
-            sendTextArea.setText(JSON.writerWithDefaultPrettyPrinter().writeValueAsString(obj));
+            ObjectMapper mapper = Json.prettyMapper();
+            Object obj = mapper.readValue(input, Object.class);
+            sendTextArea.setText(mapper.writeValueAsString(obj));
         } catch (Exception e) {
-            UIUtils.info(getView(), I18n.get("tool.websocket.err.formatFailed", e.getMessage()));
+            statusStrip.error(I18n.get("tool.websocket.err.formatFailed", Errors.describeRoot(e)));
         }
     }
 
@@ -403,6 +387,9 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
         @Override
         public void onError(String message) {
             appendLog("[ERROR]", I18n.get("tool.websocket.log.error", message));
+            if (statusStrip != null) {
+                statusStrip.error(message);
+            }
         }
 
         @Override
@@ -448,7 +435,7 @@ public class WebSocketClientPanel extends ToolPanel implements ManagedResourceOw
     }
 
     WebSocketSession sessionForTest() {
-        return session;
+        return getSession();
     }
 
     BoundedTextLog logForTest() {

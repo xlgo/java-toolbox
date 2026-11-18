@@ -1,360 +1,260 @@
 package com.aqishi.toolbox.feature.generation.ui;
 
-import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.Badges;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Timers;
 import com.aqishi.toolbox.ui.kit.Tokens;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
 import java.awt.*;
 import java.security.SecureRandom;
+import java.util.Locale;
 
 /**
- * 强密码生成器工具面板。
- * <p>基于 SecureRandom 离线安全生成强密码，支持自定义长度、字符集与密码强度展示。</p>
+ * 强密码生成器面板：支持排除易混淆字符、批量生成、防抖实时刷新及信息熵强度评估。
  */
-public class PasswordPanel {
-
-    private JSlider lenSlider;
-    private JLabel lenLabel;
-    private JCheckBox upperCheck;
-    private JCheckBox lowerCheck;
-    private JCheckBox digitCheck;
-    private JCheckBox specialCheck;
-    private JCheckBox[] specialCharChecks;
-    
-    private JTextField passwordField;
-    private JLabel strengthLabel;
-    private JProgressBar strengthBar;
+public class PasswordPanel implements ManagedResourceOwner {
 
     private static final String UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     private static final String LOWER = "abcdefghijklmnopqrstuvwxyz";
     private static final String DIGITS = "0123456789";
     private static final String DEFAULT_SPECIAL = "!@#$%^&*_+-=|";
+    private static final String AMBIGUOUS = "0Oo1lI";
+    private static final SecureRandom RANDOM = new SecureRandom();
 
-    public PasswordPanel() {
-    }
+    private JSlider lenSlider;
+    private JTextField lenValueLabel;
+    private JSpinner batchSpinner;
+    private JCheckBox upperCheck;
+    private JCheckBox lowerCheck;
+    private JCheckBox digitCheck;
+    private JCheckBox specialCheck;
+    private JCheckBox excludeAmbiguousCheck;
+    private JCheckBox[] specialCharChecks;
+
+    private JTextArea outputArea;
+    private Badges.BadgeLabel entropyBadge;
+    private JProgressBar strengthBar;
+    private StatusStrip statusStrip;
+    private Timers.Debouncer debouncer;
 
     public JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
+        debouncer = new Timers.Debouncer(90, this::generatePassword);
 
-        // ===== 配置卡片 =====
-        // 长度滑块占满输入列，实时位数跟在行尾，滑动时不会把标签列推来推去
         lenSlider = new JSlider(8, 64, 16);
         lenSlider.setPaintTicks(true);
         lenSlider.setMajorTickSpacing(8);
         lenSlider.setMinorTickSpacing(2);
         lenSlider.setOpaque(false);
-        lenLabel = Fields.label("16 位 ");
+        lenValueLabel = Fields.mono("16");
+        lenValueLabel.setPreferredSize(new Dimension(36, Tokens.CONTROL_HEIGHT));
 
-        upperCheck = Fields.check("包含大写 (A-Z)", true);
-        lowerCheck = Fields.check("包含小写 (a-z)", true);
-        digitCheck = Fields.check("包含数字 (0-9)", true);
-        specialCheck = Fields.check("包含特殊字符", true);
-        JPanel charsetRow = new WrapRow(Tokens.SPACE_MD, Tokens.SPACE_XS);
-        charsetRow.add(upperCheck);
-        charsetRow.add(lowerCheck);
-        charsetRow.add(digitCheck);
-        charsetRow.add(specialCheck);
+        batchSpinner = Fields.spinner(1, 1, 50, 1);
+        upperCheck = Fields.check(I18n.get("gen.kit.pwd.upper"), true);
+        lowerCheck = Fields.check(I18n.get("gen.kit.pwd.lower"), true);
+        digitCheck = Fields.check(I18n.get("gen.kit.pwd.digits"), true);
+        specialCheck = Fields.check(I18n.get("gen.kit.pwd.symbols"), true);
+        excludeAmbiguousCheck = Fields.check(I18n.get("gen.kit.pwd.excludeAmbiguous"), false);
 
-        // 13 个单字符复选框条目多，用可换行的流式行，窄窗口下折行而不是被裁掉
-        JPanel specialRow = new WrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS);
+        JPanel charsetRow = Layouts.wrapRow(
+                upperCheck, lowerCheck, digitCheck, specialCheck, excludeAmbiguousCheck);
+
         char[] specialArray = DEFAULT_SPECIAL.toCharArray();
         specialCharChecks = new JCheckBox[specialArray.length];
+        JComponent[] specialItems = new JComponent[specialArray.length + 2];
         for (int i = 0; i < specialArray.length; i++) {
             specialCharChecks[i] = Fields.check(String.valueOf(specialArray[i]), true);
             specialCharChecks[i].setFont(Tokens.fontMono());
-            specialRow.add(specialCharChecks[i]);
+            specialCharChecks[i].addActionListener(e -> debouncer.trigger());
+            specialItems[i] = specialCharChecks[i];
         }
-
         JButton selectAllBtn = Buttons.ghost("全选");
         JButton invertBtn = Buttons.ghost("反选");
-        // 等宽两列而不是 FlowLayout：窄窗口下两个按钮一起变窄，不会有一个被整体丢掉
-        JPanel specialActions = Layouts.columns(Tokens.SPACE_XS, selectAllBtn, invertBtn);
+        specialItems[specialArray.length] = selectAllBtn;
+        specialItems[specialArray.length + 1] = invertBtn;
+        JPanel specialRow = Layouts.wrapRow(specialItems);
+
+        JPanel batchWrap = Layouts.box();
+        batchWrap.add(batchSpinner, BorderLayout.WEST);
 
         FormGrid form = new FormGrid();
-        form.row("密码长度", lenSlider, lenLabel);
+        form.row(I18n.get("gen.kit.pwd.length"), lenSlider, lenValueLabel);
+        form.row(I18n.get("gen.kit.pwd.batchCount"), batchWrap);
         form.fullRow(charsetRow);
-        form.row("选择特殊字符", specialRow, specialActions);
+        form.fullRow(specialRow);
 
-        Card configCard = Card.titled("密码生成配置");
+        JButton genBtn = Buttons.primary(I18n.get("gen.kit.pwd.generate"), WorkbenchIcons.refresh());
+        Card configCard = Card.titled(I18n.get("gen.kit.data.tabPassword"));
         configCard.setContent(form);
+        configCard.addHeaderAction(genBtn);
 
-        // ===== 结果卡片：密码 + 强度指示，主操作放标题右侧 =====
-        passwordField = Fields.mono("");
-        passwordField.setFont(Tokens.fontMono().deriveFont(15f)); // 稍微大一点
-        passwordField.setEditable(false);
-
-        strengthLabel = new JLabel("密码强度：未评估");
-        strengthLabel.setFont(Tokens.fontBody());
+        outputArea = Fields.output(8, 40);
+        outputArea.setFont(Tokens.fontMono().deriveFont(14f));
+        entropyBadge = Badges.neutral(I18n.get("gen.kit.pwd.entropy", "0.0"));
         strengthBar = new JProgressBar(0, 100);
-        strengthBar.setValue(0);
         strengthBar.setOpaque(false);
-        // 只用来锁定 14px 的条高，宽度由 BorderLayout.CENTER 拉伸
-        strengthBar.setPreferredSize(new Dimension(150, 14));
-        JPanel strengthRow = Layouts.box(Tokens.SPACE_MD, 0);
-        strengthRow.add(strengthLabel, BorderLayout.WEST);
-        strengthRow.add(strengthBar, BorderLayout.CENTER);
+        strengthBar.setPreferredSize(new Dimension(140, 10));
 
-        JButton genBtn = Buttons.primary("生成密码");
-        JButton copyBtn = Buttons.secondary("复制密码");
+        JButton copyBtn = Buttons.secondary(I18n.get("tool.idtoolkit.btn.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, () -> outputArea.getText().trim(), statusStrip);
 
-        Card resultCard = Card.titled("生成的密码");
-        JPanel resultBody = Layouts.box(0, Tokens.SPACE_MD);
-        resultBody.add(passwordField, BorderLayout.NORTH);
-        resultBody.add(strengthRow, BorderLayout.CENTER);
-        resultCard.setContent(resultBody);
-        resultCard.addHeaderAction(genBtn);
+        Card resultCard = Card.flush(I18n.get("gen.kit.data.tabPassword"));
+        resultCard.addHeaderStatus(entropyBadge);
         resultCard.addHeaderAction(copyBtn);
+        resultCard.setContent(CodeEditor.wrap(outputArea, true));
+        resultCard.setFooter(strengthBar);
 
-        // 这个工具的结果只有一行密码 + 一条强度指示，让卡片去吸收整页高度只会留下大片空白；
-        // 两张卡片按自然高度顶到页首，剩余空间交回页面底色。
-        JPanel column = Layouts.box(0, Tokens.SPACE_LG);
-        column.add(configCard, BorderLayout.NORTH);
-        column.add(resultCard, BorderLayout.CENTER);
-        root.add(column, BorderLayout.NORTH);
+        root.add(configCard, BorderLayout.NORTH);
+        root.add(resultCard, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        // ===== 事件处理 =====
         lenSlider.addChangeListener(e -> {
-            lenLabel.setText(lenSlider.getValue() + " 位 ");
+            lenValueLabel.setText(String.valueOf(lenSlider.getValue()));
+            debouncer.trigger();
         });
-
+        batchSpinner.addChangeListener(e -> debouncer.trigger());
+        for (JCheckBox cb : new JCheckBox[]{upperCheck, lowerCheck, digitCheck, excludeAmbiguousCheck}) {
+            cb.addActionListener(e -> debouncer.trigger());
+        }
         specialCheck.addActionListener(e -> {
             boolean selected = specialCheck.isSelected();
-            for (JCheckBox cb : specialCharChecks) {
-                cb.setEnabled(selected);
-            }
+            for (JCheckBox cb : specialCharChecks) cb.setEnabled(selected);
             selectAllBtn.setEnabled(selected);
             invertBtn.setEnabled(selected);
+            debouncer.trigger();
         });
-
         selectAllBtn.addActionListener(e -> {
-            for (JCheckBox cb : specialCharChecks) {
-                if (cb.isEnabled()) {
-                    cb.setSelected(true);
-                }
-            }
+            for (JCheckBox cb : specialCharChecks) if (cb.isEnabled()) cb.setSelected(true);
+            debouncer.trigger();
         });
-
         invertBtn.addActionListener(e -> {
-            for (JCheckBox cb : specialCharChecks) {
-                if (cb.isEnabled()) {
-                    cb.setSelected(!cb.isSelected());
-                }
-            }
+            for (JCheckBox cb : specialCharChecks) if (cb.isEnabled()) cb.setSelected(!cb.isSelected());
+            debouncer.trigger();
         });
-
         genBtn.addActionListener(e -> generatePassword());
-        copyBtn.addActionListener(e -> {
-            String pwd = passwordField.getText();
-            if (!pwd.isEmpty()) {
-                UIUtils.copyToClipboard(pwd);
-                strengthLabel.setText("密码强度：" + evaluateStrength(pwd) + " (已成功复制)");
-            }
-        });
 
-        // 默认生成一个密码
         generatePassword();
-
         return root;
+    }
+
+    private void generatePassword() {
+        int length = lenSlider.getValue();
+        int batchCount = ((Number) batchSpinner.getValue()).intValue();
+        boolean noAmbiguous = excludeAmbiguousCheck.isSelected();
+
+        String upper = filterChars(UPPER, noAmbiguous);
+        String lower = filterChars(LOWER, noAmbiguous);
+        String digits = filterChars(DIGITS, noAmbiguous);
+        String specials = specialCheck.isSelected() ? filterChars(getSelectedSpecialChars(), noAmbiguous) : "";
+
+        java.util.List<String> groups = new java.util.ArrayList<>();
+        if (upperCheck.isSelected() && !upper.isEmpty()) groups.add(upper);
+        if (lowerCheck.isSelected() && !lower.isEmpty()) groups.add(lower);
+        if (digitCheck.isSelected() && !digits.isEmpty()) groups.add(digits);
+        if (specialCheck.isSelected() && !specials.isEmpty()) groups.add(specials);
+
+        if (groups.isEmpty()) {
+            outputArea.setText("");
+            entropyBadge.setBadge(I18n.get("gen.kit.pwd.entropy", "0.0"), Badges.Tone.DANGER);
+            strengthBar.setValue(0);
+            statusStrip.warn(I18n.get("wechat.send.invalid"));
+            return;
+        }
+
+        StringBuilder pool = new StringBuilder();
+        for (String g : groups) pool.append(g);
+        String poolStr = pool.toString();
+
+        StringBuilder out = new StringBuilder();
+        for (int b = 0; b < batchCount; b++) {
+            if (b > 0) out.append('\n');
+            out.append(buildOnePassword(length, groups, poolStr));
+        }
+        outputArea.setText(out.toString());
+        outputArea.setCaretPosition(0);
+
+        double bits = length * (Math.log(poolStr.length()) / Math.log(2.0));
+        updateStrengthIndicator(bits);
+        statusStrip.clear();
+    }
+
+    private static String buildOnePassword(int length, java.util.List<String> groups, String pool) {
+        StringBuilder pwd = new StringBuilder(length);
+        for (String group : groups) {
+            if (pwd.length() < length) {
+                pwd.append(group.charAt(RANDOM.nextInt(group.length())));
+            }
+        }
+        while (pwd.length() < length) {
+            pwd.append(pool.charAt(RANDOM.nextInt(pool.length())));
+        }
+        char[] chars = pwd.toString().toCharArray();
+        for (int i = chars.length - 1; i > 0; i--) {
+            int j = RANDOM.nextInt(i + 1);
+            char tmp = chars[i];
+            chars[i] = chars[j];
+            chars[j] = tmp;
+        }
+        return new String(chars);
     }
 
     private String getSelectedSpecialChars() {
         StringBuilder sb = new StringBuilder();
         if (specialCharChecks != null) {
             for (JCheckBox cb : specialCharChecks) {
-                if (cb.isSelected() && cb.isEnabled()) {
-                    sb.append(cb.getText());
-                }
+                if (cb.isSelected() && cb.isEnabled()) sb.append(cb.getText());
             }
         }
         return sb.toString();
     }
 
-    private void generatePassword() {
-        int length = lenSlider.getValue();
-        StringBuilder pool = new StringBuilder();
-
-        if (upperCheck.isSelected()) pool.append(UPPER);
-        if (lowerCheck.isSelected()) pool.append(LOWER);
-        if (digitCheck.isSelected()) pool.append(DIGITS);
-        
-        String specialChars = "";
-        if (specialCheck.isSelected()) {
-            specialChars = getSelectedSpecialChars();
-            if (specialChars.isEmpty()) {
-                UIUtils.error(passwordField, "请至少勾选一个特殊字符！");
-                return;
-            }
-            pool.append(specialChars);
+    private static String filterChars(String source, boolean excludeAmbiguous) {
+        if (!excludeAmbiguous || source.isEmpty()) return source;
+        StringBuilder sb = new StringBuilder(source.length());
+        for (int i = 0; i < source.length(); i++) {
+            char c = source.charAt(i);
+            if (AMBIGUOUS.indexOf(c) < 0) sb.append(c);
         }
-
-        if (pool.length() == 0) {
-            UIUtils.error(passwordField, "请至少勾选一种包含的字符类型！");
-            return;
-        }
-
-        SecureRandom random = new SecureRandom();
-        StringBuilder pwd = new StringBuilder();
-
-        // 强制确保勾选的字符集至少各占一个位置
-        if (upperCheck.isSelected()) pwd.append(UPPER.charAt(random.nextInt(UPPER.length())));
-        if (lowerCheck.isSelected()) pwd.append(LOWER.charAt(random.nextInt(LOWER.length())));
-        if (digitCheck.isSelected()) pwd.append(DIGITS.charAt(random.nextInt(DIGITS.length())));
-        if (specialCheck.isSelected() && !specialChars.isEmpty()) {
-            pwd.append(specialChars.charAt(random.nextInt(specialChars.length())));
-        }
-
-        int remaining = length - pwd.length();
-        if (remaining < 0) remaining = 0;
-        for (int i = 0; i < remaining; i++) {
-            pwd.append(pool.charAt(random.nextInt(pool.length())));
-        }
-
-        // 打乱密码顺序
-        char[] chars = pwd.toString().toCharArray();
-        for (int i = chars.length - 1; i > 0; i--) {
-            int j = random.nextInt(i + 1);
-            char temp = chars[i];
-            chars[i] = chars[j];
-            chars[j] = temp;
-        }
-
-        String finalPwd = new String(chars);
-        passwordField.setText(finalPwd);
-
-        // 强度分析
-        String strength = evaluateStrength(finalPwd);
-        updateStrengthUI(strength);
+        return sb.toString();
     }
 
-    private String evaluateStrength(String pwd) {
-        int len = pwd.length();
-        int types = 0;
-        if (pwd.matches(".*[A-Z].*")) types++;
-        if (pwd.matches(".*[a-z].*")) types++;
-        if (pwd.matches(".*[0-9].*")) types++;
-        
-        String specialChars = specialCheck.isSelected() ? getSelectedSpecialChars() : DEFAULT_SPECIAL;
-        if (!specialChars.isEmpty()) {
-            boolean hasSpecial = false;
-            for (char c : specialChars.toCharArray()) {
-                if (pwd.indexOf(c) >= 0) {
-                    hasSpecial = true;
-                    break;
-                }
-            }
-            if (hasSpecial) types++;
-        }
-
-        if (len < 10 || types <= 1) {
-            return "低 (建议增加长度与字符类型)";
-        } else if (len >= 14 && types >= 3) {
-            return "高 (安全系数极高)";
+    private void updateStrengthIndicator(double bits) {
+        Badges.Tone tone;
+        Color barColor;
+        int pct;
+        if (bits >= 80) {
+            tone = Badges.Tone.SUCCESS;
+            barColor = Tokens.success();
+            pct = 100;
+        } else if (bits >= 50) {
+            tone = Badges.Tone.WARNING;
+            barColor = Tokens.warning();
+            pct = 62;
         } else {
-            return "中 (比较安全)";
+            tone = Badges.Tone.DANGER;
+            barColor = Tokens.danger();
+            pct = 28;
         }
+        entropyBadge.setBadge(I18n.get("gen.kit.pwd.entropy", String.format(Locale.ROOT, "%.1f", bits)), tone);
+        strengthBar.setValue(pct);
+        strengthBar.setForeground(barColor);
     }
 
-    /** 强度着色走语义色令牌，跟随主题切换；文字描述保持不变 */
-    private void updateStrengthUI(String strength) {
-        strengthLabel.setText("密码强度：" + strength);
-        Color tone;
-        if (strength.startsWith("高")) {
-            strengthBar.setValue(100);
-            tone = Tokens.success();
-        } else if (strength.startsWith("中")) {
-            strengthBar.setValue(60);
-            tone = Tokens.warning();
-        } else {
-            strengthBar.setValue(25);
-            tone = Tokens.danger();
-        }
-        strengthBar.setForeground(tone);
-        strengthLabel.setForeground(tone);
-    }
-
-    /**
-     * 会换行、且把换行算进首选高度的横向控件行。
-     *
-     * <p>原生 {@link FlowLayout} 虽然会折行，但首选高度永远按一行算；放进
-     * {@code FormGrid}（按首选高度分配行高）之后，折下去的那一行会被直接裁掉。
-     * 这里按实际可用宽度重算高度，并在宽度变化时主动 revalidate。</p>
-     */
-    private static final class WrapRow extends JPanel {
-
-        WrapRow(int hgap, int vgap) {
-            super(new FlowLayout(FlowLayout.LEFT, hgap, vgap));
-            setOpaque(false);
-            addComponentListener(new java.awt.event.ComponentAdapter() {
-                @Override
-                public void componentResized(java.awt.event.ComponentEvent event) {
-                    // 首次布局时宽度还是 0，拿不到真实可用宽度；拿到之后再算一次行高
-                    revalidate();
-                }
-            });
-        }
-
-        @Override
-        public Dimension getPreferredSize() {
-            FlowLayout layout = (FlowLayout) getLayout();
-            Insets insets = getInsets();
-            int usable = getWidth() - insets.left - insets.right - layout.getHgap() * 2;
-            if (usable <= 0) {
-                return super.getPreferredSize();
-            }
-
-            int rowWidth = 0;
-            int rowHeight = 0;
-            int width = 0;
-            int height = 0;
-            for (int i = 0; i < getComponentCount(); i++) {
-                Component child = getComponent(i);
-                if (!child.isVisible()) {
-                    continue;
-                }
-                Dimension size = child.getPreferredSize();
-                if (rowWidth > 0 && rowWidth + layout.getHgap() + size.width > usable) {
-                    width = Math.max(width, rowWidth);
-                    height += (height > 0 ? layout.getVgap() : 0) + rowHeight;
-                    rowWidth = 0;
-                    rowHeight = 0;
-                }
-                rowWidth += (rowWidth > 0 ? layout.getHgap() : 0) + size.width;
-                rowHeight = Math.max(rowHeight, size.height);
-            }
-            width = Math.max(width, rowWidth);
-            height += (height > 0 ? layout.getVgap() : 0) + rowHeight;
-
-            return new Dimension(
-                    width + insets.left + insets.right + layout.getHgap() * 2,
-                    height + insets.top + insets.bottom + layout.getVgap() * 2);
-        }
-
-        /**
-         * 最窄只要求放得下最宽的一个条目，其余靠换行消化。
-         *
-         * <p>否则窄窗口下 {@code GridBagLayout} 会改用最小尺寸排版，把整整一行控件的宽度
-         * 当成不可压缩的硬需求，进而挤掉同一行行尾的按钮。</p>
-         */
-        @Override
-        public Dimension getMinimumSize() {
-            FlowLayout layout = (FlowLayout) getLayout();
-            Insets insets = getInsets();
-            int widest = 0;
-            for (int i = 0; i < getComponentCount(); i++) {
-                Component child = getComponent(i);
-                if (child.isVisible()) {
-                    widest = Math.max(widest, child.getPreferredSize().width);
-                }
-            }
-            return new Dimension(
-                    widest + insets.left + insets.right + layout.getHgap() * 2,
-                    getPreferredSize().height);
+    @Override
+    public void closeResources() {
+        if (debouncer != null) {
+            debouncer.cancel();
         }
     }
 }

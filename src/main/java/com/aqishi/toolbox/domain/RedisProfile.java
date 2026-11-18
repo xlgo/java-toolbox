@@ -2,6 +2,7 @@ package com.aqishi.toolbox.domain;
 
 import com.aqishi.toolbox.infra.secrets.SecretBearing;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.HashMap;
@@ -11,6 +12,7 @@ import java.util.Map;
  * Persisted Redis connection profile. Field names preserve the existing
  * {@code redis_profiles} payload consumed by earlier releases.
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class RedisProfile implements SecretBearing {
     public String name;
     public String host;
@@ -19,6 +21,9 @@ public class RedisProfile implements SecretBearing {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public String password;
     public int db;
+    public boolean useSsh;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String sshServerId;
 
     public RedisProfile() {
     }

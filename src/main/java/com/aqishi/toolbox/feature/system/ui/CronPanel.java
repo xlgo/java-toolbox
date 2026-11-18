@@ -1,31 +1,43 @@
 package com.aqishi.toolbox.feature.system.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Timers;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.text.SimpleDateFormat;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.List;
 
 /**
  * Cron 表达式解析器及可视化配置面板（支持双向绑定与弹出多选）。
  */
-public class CronPanel extends ToolPanel {
+public class CronPanel extends ToolPanel implements ManagedResourceOwner {
 
     private JTextField input;
     private JButton btn;
     private JTextArea out;
+    private JComboBox<String> tzCombo;
+    private StatusStrip statusStrip;
+    private Timers.Debouncer inputDebouncer;
 
     private CronFieldPanel secPanel;
     private CronFieldPanel minPanel;
@@ -43,16 +55,31 @@ public class CronPanel extends ToolPanel {
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
         // ===== 表达式卡片 =====
-        // 这个输入框同时是「手工录入」和「可视化配置的表达式预览」——
-        // 下面每改一个字段都会回写到这里，所以它单独成卡放在最上方，格式说明降为副标题。
         input = Fields.mono("0 */5 * * * ?");
         btn = Buttons.primary("解析");
+        String sysTz = ZoneId.systemDefault().getId();
+        tzCombo = Fields.combo(new String[]{sysTz, "UTC", "Asia/Shanghai", "America/New_York"}, 160);
+
+        JPanel exprRow = Layouts.box(Tokens.SPACE_SM, 0);
+        exprRow.add(input, BorderLayout.CENTER);
+        exprRow.add(Layouts.wrapRow(Fields.label(I18n.get("system.kit.cron.timezone")), tzCombo), BorderLayout.EAST);
+
+        JPanel presetRow = Layouts.wrapRow(
+                Fields.label(I18n.get("system.kit.cron.presets")),
+                presetButton(I18n.get("system.kit.cron.presetEveryMin"), "0 * * * * ?"),
+                presetButton(I18n.get("system.kit.cron.presetEvery5Min"), "0 */5 * * * ?"),
+                presetButton(I18n.get("system.kit.cron.presetHourly"), "0 0 * * * ?"),
+                presetButton(I18n.get("system.kit.cron.presetDaily2Am"), "0 0 2 * * ?"),
+                presetButton(I18n.get("system.kit.cron.presetMon"), "0 0 9 ? * 1"),
+                presetButton(I18n.get("system.kit.cron.presetMonth"), "0 0 0 1 * ?")
+        );
 
         Card exprCard = Card.titled("Cron 表达式",
                 I18n.get("tool.cron.formatHint"));
-        exprCard.setContent(input);
+        exprCard.setContent(Layouts.stack(Tokens.SPACE_SM, exprRow, presetRow));
         exprCard.addHeaderAction(btn);
 
         // ===== 可视化配置：六个字段各占一个标签页 =====
@@ -91,49 +118,96 @@ public class CronPanel extends ToolPanel {
 
         // ===== 结果卡片：未来执行时间列表 =====
         out = Fields.output(16, 48);
+        JButton copyBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, out::getText, statusStrip);
         Card resultCard = Card.flush("解析及未来执行时间");
-        resultCard.setContent(Fields.scroll(out));
+        resultCard.addHeaderAction(copyBtn);
+        resultCard.setContent(CodeEditor.wrap(out, true));
         // 结果区的高度下限：配置区标签页内容很高，不给下限的话分隔条初始就会把它压没
         resultCard.setMinimumSize(new Dimension(0, Tokens.CONTROL_HEIGHT * 4));
 
         root.add(exprCard, BorderLayout.NORTH);
-        // 配置区（六个标签页）与结果区都需要真实高度，谁也不该被压成一条缝，
-        // 因此用可拖动的细分隔条分配剩余空间，而不是把结果区钉死在 SOUTH。
         root.add(Layouts.splitVertical(configTabs, resultCard, 0.45), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        // ===== 绑定解析按钮事件 =====
-        btn.addActionListener(e -> {
-            try {
-                String cron = input.getText().trim();
-                List<Date> dates = getNextExecutions(cron, 15);
+        // ===== 绑定解析按钮与实时防抖事件 =====
+        btn.addActionListener(e -> evaluateAndDisplay());
+        tzCombo.addActionListener(e -> evaluateAndDisplay());
 
-                // 点击解析时反向同步到配置面板
-                if (!isRebuilding) {
-                    try {
-                        parseAndSyncToUI(cron);
-                    } catch (Exception ex) {
-                        // 忽略反解析异常，避免阻断正常的解析失败显示
-                    }
-                }
-
-                StringBuilder sb = new StringBuilder();
-                sb.append("表达式: ").append(cron).append("\n\n");
-                sb.append("验证状态: 有效\n\n");
-                sb.append("未来 15 次的预计执行时间:\n");
-                SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
-                for (int i = 0; i < dates.size(); i++) {
-                    sb.append(String.format("  第 %d 次: %s\n", i + 1, sdf.format(dates.get(i))));
-                }
-                out.setText(sb.toString());
-            } catch (Exception ex) {
-                out.setText("解析 Cron 表达式失败:\n" + ex.getMessage());
+        inputDebouncer = new Timers.Debouncer(260, () -> {
+            if (!isRebuilding) {
+                evaluateAndDisplay();
             }
+        });
+        input.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { if (!isRebuilding) inputDebouncer.trigger(); }
+            @Override public void removeUpdate(DocumentEvent e) { if (!isRebuilding) inputDebouncer.trigger(); }
+            @Override public void changedUpdate(DocumentEvent e) { if (!isRebuilding) inputDebouncer.trigger(); }
         });
 
         // 初始化各个面板的默认值并完成首次解析
         initDefaultUIValues();
 
         return root;
+    }
+
+    private JButton presetButton(String label, String expr) {
+        JButton b = Buttons.snug(label);
+        b.addActionListener(e -> {
+            input.setText(expr);
+            evaluateAndDisplay();
+        });
+        return b;
+    }
+
+    private void evaluateAndDisplay() {
+        try {
+            String cron = input.getText().trim();
+            ZoneId zone = currentZone();
+            List<Date> dates = getNextExecutions(cron, 15, zone);
+
+            // 点击解析时反向同步到配置面板
+            if (!isRebuilding) {
+                try {
+                    parseAndSyncToUI(cron);
+                } catch (Exception ex) {
+                    // 忽略反解析异常，避免阻断正常的解析失败显示
+                }
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("表达式: ").append(cron).append("  (").append(zone.getId()).append(")\n\n");
+            sb.append("验证状态: 有效\n\n");
+            sb.append("未来 15 次的预计执行时间:\n");
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+            sdf.setTimeZone(TimeZone.getTimeZone(zone));
+            for (int i = 0; i < dates.size(); i++) {
+                sb.append(String.format("  第 %d 次: %s\n", i + 1, sdf.format(dates.get(i))));
+            }
+            out.setText(sb.toString());
+            out.setCaretPosition(0);
+            statusStrip.success(I18n.get("devtools.done"));
+        } catch (Exception ex) {
+            String err = Errors.describeRoot(ex);
+            out.setText("解析 Cron 表达式失败:\n" + err);
+            statusStrip.error(err);
+        }
+    }
+
+    private ZoneId currentZone() {
+        Object sel = tzCombo == null ? null : tzCombo.getSelectedItem();
+        try {
+            return sel == null ? ZoneId.systemDefault() : ZoneId.of(sel.toString());
+        } catch (Exception ex) {
+            return ZoneId.systemDefault();
+        }
+    }
+
+    @Override
+    public void closeResources() {
+        if (inputDebouncer != null) {
+            inputDebouncer.cancel();
+        }
     }
 
     private void initDefaultUIValues() {
@@ -796,8 +870,8 @@ public class CronPanel extends ToolPanel {
     // ==========================================
     // 计算逻辑集中在领域服务，界面只提供当前时刻和时区。
     // ==========================================
-    private static List<Date> getNextExecutions(String expression, int count) {
+    private static List<Date> getNextExecutions(String expression, int count, ZoneId zone) {
         return com.aqishi.toolbox.feature.system.domain.CronSchedule.next(
-                expression, count, java.time.Instant.now(), java.time.ZoneId.systemDefault());
+                expression, count, java.time.Instant.now(), zone);
     }
 }

@@ -1,46 +1,62 @@
 package com.aqishi.toolbox.feature.diagram.ui;
 
-import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
 import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.*;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.Transferable;
+import java.awt.event.ActionEvent;
+import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * Mermaid 绘图面板：支持在线高清 PNG 渲染（带防噪白底抗锯齿）、手势拖拽平移、各类图表模板一键载入、本地导出 PNG。
+ * Mermaid 绘图面板：支持可配置渲染端点、代码高亮编辑、Ctrl+Enter 渲染、画布缩放/平移与 PNG/SVG 导出。
  */
-public class MermaidPanel extends ToolPanel {
+public class MermaidPanel extends ToolPanel implements ManagedResourceOwner {
+
+    private static final String DEFAULT_ENDPOINT = "https://mermaid.ink";
 
     private JTextArea codeArea;
+    private JTextField endpointField;
     private ImagePreviewPanel previewPanel;
     private JComboBox<String> templateCombo;
     private JButton renderBtn;
     private JButton exportBtn;
+    private JButton exportSvgBtn;
+    private JButton copyImgBtn;
     private JProgressBar progressBar;
+    private StatusStrip statusStrip;
+    private SwingWorker<?, ?> activeWorker;
 
-    // 预置模板列表
     private static final Map<String, String> TEMPLATES = new LinkedHashMap<>();
     static {
         TEMPLATES.put("流程图 (Flowchart)",
@@ -49,14 +65,12 @@ public class MermaidPanel extends ToolPanel {
                 "    B -- 是 --> C[运行程序]\n" +
                 "    B -- 否 --> D[退出结束]\n" +
                 "    C --> A");
-                
         TEMPLATES.put("时序图 (Sequence)",
                 "sequenceDiagram\n" +
                 "    actor 客户端\n" +
                 "    actor 服务端\n" +
                 "    客户端->>服务端: 发送 HTTP 请求 (GET)\n" +
                 "    服务端-->>客户端: 返回 JSON 数据 (200 OK)");
-                
         TEMPLATES.put("类图 (Class)",
                 "classDiagram\n" +
                 "    class Animal {\n" +
@@ -68,7 +82,6 @@ public class MermaidPanel extends ToolPanel {
                 "        +swim()\n" +
                 "    }\n" +
                 "    Animal <|-- Duck");
-                
         TEMPLATES.put("状态图 (State)",
                 "stateDiagram-v2\n" +
                 "    [*] --> 空闲\n" +
@@ -76,7 +89,6 @@ public class MermaidPanel extends ToolPanel {
                 "    运行中 --> 空闲 : 停止\n" +
                 "    运行中 --> 错误 : 异常发生\n" +
                 "    错误 --> [*]");
-                
         TEMPLATES.put("甘特图 (Gantt)",
                 "gantt\n" +
                 "    title 项目进度开发规划\n" +
@@ -87,7 +99,6 @@ public class MermaidPanel extends ToolPanel {
                 "    section 编码与测试\n" +
                 "    核心编码实现       :2026-07-18, 10d\n" +
                 "    系统集成测试       : 5d");
-                
         TEMPLATES.put("饼图 (Pie)",
                 "pie title 2026年技术框架使用分布\n" +
                 "    \"Spring Boot\" : 45\n" +
@@ -103,10 +114,14 @@ public class MermaidPanel extends ToolPanel {
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
-        // 1. 左侧代码编辑卡片：编辑器铺满卡片，模板与进度压在卡片底部，渲染动作提到标题右侧
-        codeArea = new JTextArea();
-        codeArea.setFont(Tokens.fontMono());
+        endpointField = Fields.mono(DEFAULT_ENDPOINT);
+        JLabel privacyNote = Fields.caption(I18n.get("diagram.kit.mermaid.privacyNote"));
+        Card endpointCard = Card.titled(I18n.get("diagram.kit.mermaid.endpoint"));
+        endpointCard.setContent(Layouts.stack(Tokens.SPACE_XS, endpointField, privacyNote));
+
+        codeArea = Fields.area(12, 40);
         codeArea.setText(TEMPLATES.get("流程图 (Flowchart)"));
 
         templateCombo = Fields.combo(TEMPLATES.keySet().toArray(new String[0]));
@@ -118,34 +133,35 @@ public class MermaidPanel extends ToolPanel {
         progressBar.setIndeterminate(true);
         progressBar.setVisible(false);
 
-        renderBtn = Buttons.primary("渲染图表");
-        exportBtn = Buttons.secondary("导出图片");
-        exportBtn.setEnabled(false); // 初始没有渲染出的图片时禁用
+        renderBtn = Buttons.primary("渲染图表", WorkbenchIcons.play());
+        exportBtn = Buttons.secondary("导出图片", WorkbenchIcons.download());
+        exportSvgBtn = Buttons.secondary(I18n.get("diagram.kit.mermaid.exportSvg"), WorkbenchIcons.download());
+        copyImgBtn = Buttons.ghost(I18n.get("diagram.kit.mermaid.copyImg"), WorkbenchIcons.copy());
+        exportBtn.setEnabled(false);
+        copyImgBtn.setEnabled(false);
 
-        // 编辑区只有 360px 宽，两个按钮放卡片标题右侧会把标题挤到省略号，因此留在卡片底部
         JPanel editorFooter = Layouts.stack(Tokens.SPACE_SM,
                 templateRow,
-                Layouts.columns(Tokens.SPACE_SM, renderBtn, exportBtn),
+                Layouts.wrapRow(renderBtn, exportBtn, exportSvgBtn),
                 progressBar);
-        editorFooter.setBorder(javax.swing.BorderFactory.createEmptyBorder(
+        editorFooter.setBorder(BorderFactory.createEmptyBorder(
                 Tokens.SPACE_MD, Tokens.CARD_PADDING, Tokens.CARD_PADDING, Tokens.CARD_PADDING));
 
         Card editorCard = Card.flush("Mermaid 源码编辑");
         JPanel editorBody = Layouts.box();
-        editorBody.add(Fields.scroll(codeArea), BorderLayout.CENTER);
+        editorBody.add(CodeEditor.wrap(codeArea, true), BorderLayout.CENTER);
         editorBody.add(editorFooter, BorderLayout.SOUTH);
         editorCard.setContent(editorBody);
 
-        // 2. 右侧图片展示区 (自定义高清双三次平滑抗锯齿画布 + Drag-to-Scroll 手势拖拽平移)
         previewPanel = new ImagePreviewPanel();
-
         JScrollPane previewScroll = Fields.scroll(previewPanel);
-        Card previewCard = Card.flush("图表渲染预览 (按住鼠标左键可任意拖拽平移)");
+        JButton fitBtn = Buttons.ghost(I18n.get("diagram.kit.fitView"));
+        Card previewCard = Card.flush("图表渲染预览");
+        previewCard.addHeaderAction(fitBtn);
+        previewCard.addHeaderAction(copyImgBtn);
         previewCard.setContent(previewScroll);
 
         JViewport viewport = previewScroll.getViewport();
-
-        // 鼠标拖拽平移逻辑实现 (使用屏幕绝对坐标差值防抖动)
         MouseAdapter dragScrollAdapter = new MouseAdapter() {
             private Point originOnScreen;
             private Point viewPositionAtStart;
@@ -161,54 +177,56 @@ public class MermaidPanel extends ToolPanel {
 
             @Override
             public void mouseReleased(MouseEvent e) {
-                if (previewPanel.getImage() != null) {
-                    previewPanel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-                } else {
-                    previewPanel.setCursor(Cursor.getPredefinedCursor(Cursor.DEFAULT_CURSOR));
-                }
+                previewPanel.setCursor(Cursor.getPredefinedCursor(
+                        previewPanel.getImage() != null ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
             }
 
             @Override
             public void mouseDragged(MouseEvent e) {
                 if (originOnScreen != null && viewPositionAtStart != null && previewPanel.getImage() != null) {
-                    Point currentScreen = e.getLocationOnScreen();
-                    int dx = currentScreen.x - originOnScreen.x;
-                    int dy = currentScreen.y - originOnScreen.y;
-                    
-                    int newX = viewPositionAtStart.x - dx;
-                    int newY = viewPositionAtStart.y - dy;
-                    
-                    // 获取可滑动的最大边界
-                    int maxX = Math.max(0, previewPanel.getWidth() - viewport.getWidth());
-                    int maxY = Math.max(0, previewPanel.getHeight() - viewport.getHeight());
-                    
-                    if (newX < 0) newX = 0;
-                    if (newX > maxX) newX = maxX;
-                    if (newY < 0) newY = 0;
-                    if (newY > maxY) newY = maxY;
-                    
-                    viewport.setViewPosition(new Point(newX, newY));
+                    Point cur = e.getLocationOnScreen();
+                    int nx = Math.max(0, Math.min(previewPanel.getWidth() - viewport.getWidth(),
+                            viewPositionAtStart.x - (cur.x - originOnScreen.x)));
+                    int ny = Math.max(0, Math.min(previewPanel.getHeight() - viewport.getHeight(),
+                            viewPositionAtStart.y - (cur.y - originOnScreen.y)));
+                    viewport.setViewPosition(new Point(nx, ny));
                 }
             }
         };
-
         previewPanel.addMouseListener(dragScrollAdapter);
         previewPanel.addMouseMotionListener(dragScrollAdapter);
+        previewPanel.addMouseWheelListener(e -> {
+            if (e.isControlDown() && previewPanel.getImage() != null) {
+                double factor = e.getWheelRotation() < 0 ? 1.15 : 0.87;
+                previewPanel.setZoom(previewPanel.zoom * factor);
+                e.consume();
+            }
+        });
 
-        // 3. 左右分栏：窗口变宽时把多出来的空间全部给预览区，编辑区保持固定宽度
+        fitBtn.addActionListener(e -> {
+            if (previewPanel.getImage() != null) {
+                previewPanel.fitToViewport(viewport.getExtentSize());
+            }
+        });
+
         JSplitPane splitPane = Layouts.splitHorizontal(editorCard, previewCard, 0.0);
         splitPane.setDividerLocation(360);
-        root.add(splitPane, BorderLayout.CENTER);
 
-        // 4. 事件响应绑定
+        root.add(endpointCard, BorderLayout.NORTH);
+        root.add(splitPane, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
+        codeArea.getInputMap(JComponent.WHEN_FOCUSED)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.CTRL_DOWN_MASK), "renderMermaid");
+        codeArea.getActionMap().put("renderMermaid", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent e) { triggerRender(); }
+        });
+
         templateCombo.addActionListener(e -> {
-            String selectedKey = (String) templateCombo.getSelectedItem();
-            if (selectedKey == null || !TEMPLATES.containsKey(selectedKey)) {
-                return;
-            }
-            String template = TEMPLATES.get(selectedKey);
+            String key = (String) templateCombo.getSelectedItem();
+            if (key == null || !TEMPLATES.containsKey(key)) return;
+            String template = TEMPLATES.get(key);
             String current = codeArea.getText();
-            // 编辑区没有撤销，而重新选中同一项也会触发这个事件：内容与任一模板都不同时，先确认再覆盖。
             if (!current.trim().isEmpty() && !current.equals(template) && !TEMPLATES.containsValue(current)
                     && !UIUtils.confirm(getView(), I18n.get("tool.mermaid.replaceConfirm"), I18n.get("tool.mermaid.replaceConfirm.title"))) {
                 return;
@@ -217,62 +235,62 @@ public class MermaidPanel extends ToolPanel {
         });
 
         renderBtn.addActionListener(e -> triggerRender());
-        exportBtn.addActionListener(e -> triggerExport());
+        exportBtn.addActionListener(e -> triggerExportPng());
+        exportSvgBtn.addActionListener(e -> triggerExportSvg());
+        copyImgBtn.addActionListener(e -> copyPreviewImage());
 
         return root;
+    }
+
+    private String normalizedEndpoint() {
+        String base = endpointField.getText().trim();
+        if (base.isEmpty()) base = DEFAULT_ENDPOINT;
+        return base.endsWith("/") ? base.substring(0, base.length() - 1) : base;
+    }
+
+    private void cancelActiveWorker() {
+        if (activeWorker != null && !activeWorker.isDone()) {
+            activeWorker.cancel(true);
+        }
     }
 
     private void triggerRender() {
         String code = codeArea.getText().trim();
         if (code.isEmpty()) {
-            UIUtils.error(getView(), "请输入有效的 Mermaid 代码！");
+            statusStrip.warn("请输入有效的 Mermaid 代码！");
             return;
         }
-
+        cancelActiveWorker();
         renderBtn.setEnabled(false);
         exportBtn.setEnabled(false);
+        copyImgBtn.setEnabled(false);
         progressBar.setVisible(true);
-        previewPanel.setImage(null);
-        previewPanel.setCursor(Cursor.getPredefinedCursor(Cursor.DEFAULT_CURSOR));
+        statusStrip.info("...");
 
-        new SwingWorker<BufferedImage, Void>() {
-            private String errorMsg = null;
+        final String endpoint = normalizedEndpoint();
+        SwingWorker<BufferedImage, Void> worker = new SwingWorker<>() {
+            private String errorMsg;
 
             @Override
             protected BufferedImage doInBackground() throws Exception {
-                // 将代码进行 UTF-8 Base64 编码，生成 URL-safe 的请求字符串
-                byte[] codeBytes = code.getBytes(StandardCharsets.UTF_8);
-                String base64Code = Base64.getUrlEncoder().withoutPadding().encodeToString(codeBytes);
-                
-                // 请求 PNG 格式，并强制指定白色背景（确保在任何暗色/明色主题下均能清晰阅读，对比度完美）
-                String requestUrl = "https://mermaid.ink/img/" + base64Code + "?bgColor=white";
-                
-                URL url = new URL(requestUrl);
+                String base64Code = Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(code.getBytes(StandardCharsets.UTF_8));
+                URL url = new URL(endpoint + "/img/" + base64Code + "?bgColor=white");
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 try {
                     conn.setRequestMethod("GET");
                     conn.setConnectTimeout(8000);
                     conn.setReadTimeout(12000);
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
-
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0");
                     int responseCode = conn.getResponseCode();
                     if (responseCode == HttpURLConnection.HTTP_OK) {
-                        try (InputStream is = conn.getInputStream();
-                             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-                            byte[] buffer = new byte[4096];
-                            int bytesRead;
-                            while ((bytesRead = is.read(buffer)) != -1) {
-                                baos.write(buffer, 0, bytesRead);
-                            }
-                            byte[] imageBytes = baos.toByteArray();
-                            try (ByteArrayInputStream bais = new ByteArrayInputStream(imageBytes)) {
-                                return ImageIO.read(bais);
-                            }
+                        try (InputStream is = conn.getInputStream()) {
+                            byte[] bytes = is.readAllBytes();
+                            return ImageIO.read(new ByteArrayInputStream(bytes));
                         }
-                    } else {
-                        errorMsg = "云端渲染失败 (HTTP " + responseCode + ")！\n请检查您的 Mermaid 语法是否正确。";
-                        return null;
                     }
+                    errorMsg = "HTTP " + responseCode;
+                    return null;
                 } finally {
                     conn.disconnect();
                 }
@@ -280,90 +298,183 @@ public class MermaidPanel extends ToolPanel {
 
             @Override
             protected void done() {
+                if (activeWorker != this) return;
                 renderBtn.setEnabled(true);
                 progressBar.setVisible(false);
+                if (isCancelled()) return;
                 try {
                     BufferedImage img = get();
                     if (img != null) {
                         previewPanel.setImage(img);
-                        previewPanel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)); // 有图展示时手型提示可拖拽
+                        previewPanel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
                         exportBtn.setEnabled(true);
+                        copyImgBtn.setEnabled(true);
+                        statusStrip.success(img.getWidth() + "x" + img.getHeight());
                     } else {
                         previewPanel.setImage(null);
-                        UIUtils.error(getView(), errorMsg != null ? errorMsg : "网络请求出现异常，无法渲染图表。");
+                        statusStrip.error(errorMsg != null ? errorMsg : "网络请求出现异常，无法渲染图表。");
                     }
                 } catch (Exception ex) {
+                    Errors.ignored("MermaidPanel.render", ex);
                     previewPanel.setImage(null);
-                    UIUtils.error(getView(), "连接渲染服务异常: \n" + ex.getMessage() + "\n\n请检查您当前的互联网连接状态。");
+                    statusStrip.error(String.valueOf(ex.getMessage()));
                 }
             }
-        }.execute();
+        };
+        activeWorker = worker;
+        worker.execute();
     }
 
-    private void triggerExport() {
+    private void triggerExportPng() {
         BufferedImage image = previewPanel.getImage();
         if (image == null) {
-            UIUtils.error(getView(), "当前没有可导出的图表！");
+            statusStrip.warn("当前没有可导出的图表！");
             return;
         }
-
         JFileChooser chooser = new JFileChooser();
         chooser.setSelectedFile(new File("mermaid_chart.png"));
-        chooser.setFileFilter(new FileNameExtensionFilter("PNG 图片 (*.png)", "png"));
-        
-        if (chooser.showSaveDialog(getView()) == JFileChooser.APPROVE_OPTION) {
-            File dest = chooser.getSelectedFile();
-            if (!dest.getName().toLowerCase().endsWith(".png")) {
-                dest = new File(dest.getParentFile(), dest.getName() + ".png");
-            }
-
-            final File finalDest = dest;
-            new SwingWorker<Void, Void>() {
-                @Override
-                protected Void doInBackground() throws Exception {
-                    ImageIO.write(image, "png", finalDest);
-                    return null;
-                }
-
-                @Override
-                protected void done() {
-                    try {
-                        get();
-                        UIUtils.info(getView(), "图表已成功导出为 PNG 文件！");
-                    } catch (Exception ex) {
-                        UIUtils.error(getView(), "导出失败:\n" + ex.getMessage());
-                    }
-                }
-            }.execute();
+        chooser.setFileFilter(new FileNameExtensionFilter("PNG (*.png)", "png"));
+        if (chooser.showSaveDialog(getView()) != JFileChooser.APPROVE_OPTION) return;
+        File dest = chooser.getSelectedFile();
+        if (!dest.getName().toLowerCase().endsWith(".png")) {
+            dest = new File(dest.getParentFile(), dest.getName() + ".png");
         }
+        final File finalDest = dest;
+        cancelActiveWorker();
+        SwingWorker<Void, Void> worker = new SwingWorker<>() {
+            @Override protected Void doInBackground() throws Exception { ImageIO.write(image, "png", finalDest); return null; }
+            @Override protected void done() {
+                if (activeWorker != this || isCancelled()) return;
+                try { get(); statusStrip.success(finalDest.getName()); }
+                catch (Exception ex) { statusStrip.error(String.valueOf(ex.getMessage())); }
+            }
+        };
+        activeWorker = worker;
+        worker.execute();
     }
 
-    /**
-     * 自定义图片预览画布，支持极致平滑的双三次插值（Bicubic）无锯齿抗锯齿渲染
-     */
+    private void triggerExportSvg() {
+        String code = codeArea.getText().trim();
+        if (code.isEmpty()) {
+            statusStrip.warn("请输入有效的 Mermaid 代码！");
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new File("mermaid_chart.svg"));
+        chooser.setFileFilter(new FileNameExtensionFilter("SVG (*.svg)", "svg"));
+        if (chooser.showSaveDialog(getView()) != JFileChooser.APPROVE_OPTION) return;
+        File dest = chooser.getSelectedFile();
+        if (!dest.getName().toLowerCase().endsWith(".svg")) {
+            dest = new File(dest.getParentFile(), dest.getName() + ".svg");
+        }
+        final File finalDest = dest;
+        final String endpoint = normalizedEndpoint();
+        cancelActiveWorker();
+        progressBar.setVisible(true);
+        SwingWorker<Void, Void> worker = new SwingWorker<>() {
+            @Override
+            protected Void doInBackground() throws Exception {
+                String base64Code = Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(code.getBytes(StandardCharsets.UTF_8));
+                URL url = new URL(endpoint + "/svg/" + base64Code);
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                try {
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(8000);
+                    conn.setReadTimeout(12000);
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                    int codeResp = conn.getResponseCode();
+                    if (codeResp != HttpURLConnection.HTTP_OK) {
+                        throw new IllegalStateException("HTTP " + codeResp);
+                    }
+                    try (InputStream is = conn.getInputStream()) {
+                        Files.write(finalDest.toPath(), is.readAllBytes());
+                    }
+                } finally {
+                    conn.disconnect();
+                }
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                if (activeWorker != this) return;
+                progressBar.setVisible(false);
+                if (isCancelled()) return;
+                try {
+                    get();
+                    statusStrip.success(finalDest.getName());
+                } catch (Exception ex) {
+                    statusStrip.error(String.valueOf(ex.getMessage()));
+                }
+            }
+        };
+        activeWorker = worker;
+        worker.execute();
+    }
+
+    private void copyPreviewImage() {
+        BufferedImage image = previewPanel.getImage();
+        if (image == null) return;
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new Transferable() {
+            @Override public DataFlavor[] getTransferDataFlavors() { return new DataFlavor[]{DataFlavor.imageFlavor}; }
+            @Override public boolean isDataFlavorSupported(DataFlavor flavor) { return DataFlavor.imageFlavor.equals(flavor); }
+            @Override public Object getTransferData(DataFlavor flavor) { return image; }
+        }, null);
+        statusStrip.success(I18n.get("diagram.kit.mermaid.copyImg"));
+    }
+
+    @Override
+    public void closeResources() {
+        cancelActiveWorker();
+    }
+
     private static class ImagePreviewPanel extends JPanel {
         private BufferedImage image;
+        private double zoom = 1.0;
 
-        public ImagePreviewPanel() {
+        ImagePreviewPanel() {
             setBackground(Tokens.cardBackground());
             setOpaque(true);
         }
 
-        public void setImage(BufferedImage img) {
+        void setZoom(double nextZoom) {
+            this.zoom = Math.max(0.25, Math.min(4.0, nextZoom));
+            updatePreferredSize();
+            revalidate();
+            repaint();
+        }
+
+        void fitToViewport(Dimension viewSize) {
+            if (image == null || viewSize.width <= 40 || viewSize.height <= 40) return;
+            double sx = (viewSize.width - 40.0) / image.getWidth();
+            double sy = (viewSize.height - 40.0) / image.getHeight();
+            setZoom(Math.min(1.0, Math.min(sx, sy)));
+        }
+
+        void setImage(BufferedImage img) {
             this.image = img;
+            this.zoom = 1.0;
             if (img != null) {
-                // 云端渲染时已强制 bgColor=white，画布底色必须同为白色才不会出现色块边框
                 setBackground(Color.WHITE);
-                setPreferredSize(new Dimension(img.getWidth() + 40, img.getHeight() + 40)); // 留有 20px 边距防拥挤
+                updatePreferredSize();
             } else {
-                setBackground(Tokens.cardBackground()); // 没有图时跟随卡片底色
+                setBackground(Tokens.cardBackground());
                 setPreferredSize(new Dimension(100, 100));
             }
             revalidate();
             repaint();
         }
 
-        public BufferedImage getImage() {
+        private void updatePreferredSize() {
+            if (image != null) {
+                int w = (int) Math.ceil(image.getWidth() * zoom) + 40;
+                int h = (int) Math.ceil(image.getHeight() * zoom) + 40;
+                setPreferredSize(new Dimension(w, h));
+            }
+        }
+
+        BufferedImage getImage() {
             return image;
         }
 
@@ -372,25 +483,22 @@ public class MermaidPanel extends ToolPanel {
             super.paintComponent(g);
             if (image != null) {
                 Graphics2D g2 = (Graphics2D) g.create();
-                
-                // 开启极致的高保真抗锯齿与文字平滑，消除一切图像锯齿与发虚
                 g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                g2.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
-                
-                // 居中绘制图表
-                int x = Math.max(20, (getWidth() - image.getWidth()) / 2);
-                int y = Math.max(20, (getHeight() - image.getHeight()) / 2);
-                g2.drawImage(image, x, y, null);
+                int dw = (int) Math.round(image.getWidth() * zoom);
+                int dh = (int) Math.round(image.getHeight() * zoom);
+                int x = Math.max(20, (getWidth() - dw) / 2);
+                int y = Math.max(20, (getHeight() - dh) / 2);
+                g2.drawImage(image, x, y, dw, dh, null);
                 g2.dispose();
             } else {
                 g.setColor(Tokens.mutedForeground());
                 g.setFont(Tokens.fontBody());
                 String text = "暂未生成图表，请在左侧编辑代码后点击“渲染图表”。";
                 FontMetrics fm = g.getFontMetrics();
-                int x = (getWidth() - fm.stringWidth(text)) / 2;
-                int y = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
-                g.drawString(text, x, y);
+                int tx = Math.max(20, (getWidth() - fm.stringWidth(text)) / 2);
+                int ty = getHeight() / 2;
+                g.drawString(text, tx, ty);
             }
         }
     }

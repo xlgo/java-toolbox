@@ -2,33 +2,46 @@ package com.aqishi.toolbox.feature.codec.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.catalog.ToolDescriptor;
-import com.aqishi.toolbox.util.JsonFormatter;
 import com.aqishi.toolbox.feature.codec.domain.JsonPathService;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.Badges;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Timers;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.util.JsonFormatter;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * JSONPath 提取与查询面板。
- * <p>支持基于 JSONPath 表达式的值提取、条件切片、结构过滤以及路径列表追踪。</p>
+ * JSONPath 提取与查询工作台：
+ * 懒初始化服务、CodeEditor 行号与拖放、250ms 防抖异步提取、匹配统计徽章与非阻塞状态栏。
  */
-public class JsonPathPanel extends ToolPanel {
+public class JsonPathPanel extends ToolPanel implements ManagedResourceOwner {
 
-    private final JsonPathService service;
+    private volatile JsonPathService service;
+    private final AtomicLong generation = new AtomicLong();
+    private SwingWorker<JsonPathService.EvaluationResult, Void> worker;
+    private Timers.Debouncer debouncer;
+    private StatusStrip statusStrip;
 
     public JsonPathPanel() {
-        this(ToolCatalog.JSONPATH_TESTER, new JsonPathService());
+        super(ToolCatalog.JSONPATH_TESTER);
     }
 
     public JsonPathPanel(JsonPathService service) {
@@ -40,17 +53,31 @@ public class JsonPathPanel extends ToolPanel {
         this.service = Objects.requireNonNull(service, "service");
     }
 
+    private JsonPathService getService() {
+        JsonPathService current = service;
+        if (current == null) {
+            synchronized (this) {
+                current = service;
+                if (current == null) {
+                    current = new JsonPathService();
+                    service = current;
+                }
+            }
+        }
+        return current;
+    }
+
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
-        // ===== 顶部：JSONPath 配置卡片 =====
         JTextField pathField = Fields.mono("$.store.book[*].author");
         pathField.putClientProperty("JTextField.placeholderText", "输入 JSONPath 表达式，如 $.store.book[*].author");
 
         Map<String, String> commonExprMap = JsonPathService.getCommonExpressions();
         String[] exprItems = new String[commonExprMap.size() + 1];
-        exprItems[0] = I18n.get("tool.jsonpath.common.placeholder", "-- 常用表达式速选 --");
+        exprItems[0] = I18n.get("tool.jsonpath.common.placeholder");
         int idx = 1;
         String[] exprKeys = new String[commonExprMap.size() + 1];
         exprKeys[0] = "";
@@ -61,121 +88,139 @@ public class JsonPathPanel extends ToolPanel {
         }
         JComboBox<String> commonCombo = Fields.combo(exprItems);
 
-        JCheckBox prettyCheck = Fields.check(I18n.get("tool.jsonpath.opt.pretty", "美化输出"), true);
-        JCheckBox asPathCheck = Fields.check(I18n.get("tool.jsonpath.opt.as_path", "路径模式"), false);
+        JCheckBox prettyCheck = Fields.check(I18n.get("tool.jsonpath.opt.pretty"), true);
+        JCheckBox asPathCheck = Fields.check(I18n.get("tool.jsonpath.opt.as_path"), false);
+        JButton executeBtn = Buttons.primary(I18n.get("tool.jsonpath.btn.execute"), WorkbenchIcons.play());
 
-        JButton executeBtn = Buttons.primary(I18n.get("tool.jsonpath.btn.execute", "执行提取"));
-
-        JPanel optionsBar = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_MD, 0));
-        optionsBar.setOpaque(false);
-        optionsBar.add(prettyCheck);
-        optionsBar.add(asPathCheck);
-        optionsBar.add(executeBtn);
+        JPanel optionsBar = Layouts.wrapRow(Tokens.SPACE_MD, 0, prettyCheck, asPathCheck, executeBtn);
 
         FormGrid form = new FormGrid();
-        form.row(I18n.get("tool.jsonpath.label.expression", "表达式"), pathField, commonCombo);
-        form.row(I18n.get("tool.jsonpath.label.options", "选项"), optionsBar);
+        form.row(I18n.get("tool.jsonpath.label.expression"), pathField, commonCombo);
+        form.row(I18n.get("tool.jsonpath.label.options"), optionsBar);
 
-        Card configCard = Card.titled(I18n.get("tool.jsonpath.card.config", "JSONPath 配置"));
+        Card configCard = Card.collapsible(I18n.get("tool.jsonpath.card.config"));
         configCard.setContent(form);
 
-        // ===== 中间：双栏对比区（左：原始 JSON，右：提取结果） =====
         JTextArea jsonArea = Fields.area(12, 30);
         jsonArea.setText(JsonPathService.SAMPLE_JSON);
-        Card jsonCard = Card.flush(I18n.get("tool.jsonpath.card.input", "原始 JSON"));
-        jsonCard.setContent(Fields.scroll(jsonArea));
+        Card jsonCard = Card.flush(I18n.get("tool.jsonpath.card.input"));
+        jsonCard.setContent(CodeEditor.wrap(jsonArea, true).enableFileDrop(2_000_000, statusStrip::error));
 
-        JButton sampleBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.sample", "加载示例"));
-        JButton formatBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.format", "格式化"));
-        JButton clearBtn = Buttons.danger(I18n.get("tool.jsonpath.btn.clear", "清空"));
+        JButton sampleBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.sample"));
+        JButton formatBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.format"));
+        JButton clearBtn = Buttons.danger(I18n.get("tool.jsonpath.btn.clear"), WorkbenchIcons.clear());
         jsonCard.addHeaderAction(sampleBtn);
         jsonCard.addHeaderAction(formatBtn);
         jsonCard.addHeaderAction(clearBtn);
 
         JTextArea resultArea = Fields.output(12, 30);
-        Card resultCard = Card.flush(I18n.get("tool.jsonpath.card.output", "提取结果"));
-        resultCard.setContent(Fields.scroll(resultArea));
+        Card resultCard = Card.flush(I18n.get("tool.jsonpath.card.output"));
+        resultCard.setContent(CodeEditor.wrap(resultArea, true));
 
-        JLabel statusLabel = Fields.caption(I18n.get("tool.jsonpath.status.ready", "就绪"));
-        JButton copyBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.copy", "复制结果"));
-        resultCard.addHeaderAction(statusLabel);
+        Badges.BadgeLabel countBadge = Badges.neutral("0");
+        JButton copyBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, resultArea::getText, statusStrip);
+        resultCard.addHeaderStatus(countBadge);
         resultCard.addHeaderAction(copyBtn);
 
-        JSplitPane splitPane = Layouts.splitHorizontal(jsonCard, resultCard, 0.5, 0.5);
-
         root.add(configCard, BorderLayout.NORTH);
-        root.add(splitPane, BorderLayout.CENTER);
+        root.add(Layouts.splitHorizontal(jsonCard, resultCard, 0.5, 0.5), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        // ===== 行为绑定 =====
-        Runnable doEvaluate = () -> {
+        Runnable runAsync = () -> {
+            long ticket = generation.incrementAndGet();
+            if (worker != null && !worker.isDone()) {
+                worker.cancel(true);
+            }
             String json = jsonArea.getText();
             String expr = pathField.getText();
             boolean asPath = asPathCheck.isSelected();
             boolean pretty = prettyCheck.isSelected();
 
-            JsonPathService.EvaluationResult result = service.evaluate(json, expr, asPath, pretty);
-            if (result.isSuccess()) {
-                resultArea.setText(result.getOutput());
-                statusLabel.setText(I18n.get("tool.jsonpath.status.matched", "匹配项: {0} | 耗时: {1}ms",
-                        result.getMatchCount(), result.getElapsedMs()));
-                statusLabel.setForeground(Tokens.mutedForeground());
-            } else {
-                resultArea.setText(result.getErrorMessage());
-                statusLabel.setText(I18n.get("tool.jsonpath.status.error", "执行失败"));
-                statusLabel.setForeground(Tokens.danger());
-            }
+            worker = new SwingWorker<>() {
+                @Override
+                protected JsonPathService.EvaluationResult doInBackground() {
+                    return getService().evaluate(json, expr, asPath, pretty);
+                }
+
+                @Override
+                protected void done() {
+                    if (isCancelled() || ticket != generation.get()) return;
+                    try {
+                        JsonPathService.EvaluationResult result = get();
+                        if (result.isSuccess()) {
+                            resultArea.setText(result.getOutput());
+                            resultArea.setCaretPosition(0);
+                            countBadge.setBadge(String.valueOf(result.getMatchCount()),
+                                    result.getMatchCount() > 0 ? Badges.Tone.SUCCESS : Badges.Tone.WARNING);
+                            statusStrip.success(I18n.get("tool.jsonpath.status.matched",
+                                    result.getMatchCount(), result.getElapsedMs()));
+                        } else {
+                            resultArea.setText(result.getErrorMessage());
+                            countBadge.setBadge("!", Badges.Tone.DANGER);
+                            statusStrip.error(I18n.get("tool.jsonpath.status.error"));
+                        }
+                    } catch (Exception ex) {
+                        statusStrip.error(Errors.describeRoot(ex));
+                    }
+                }
+            };
+            worker.execute();
         };
 
-        executeBtn.addActionListener(e -> doEvaluate.run());
-        pathField.addActionListener(e -> doEvaluate.run());
-        prettyCheck.addActionListener(e -> doEvaluate.run());
-        asPathCheck.addActionListener(e -> doEvaluate.run());
+        debouncer = new Timers.Debouncer(250, runAsync);
+        DocumentListener autoTrigger = new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { debouncer.trigger(); }
+            @Override public void removeUpdate(DocumentEvent e) { debouncer.trigger(); }
+            @Override public void changedUpdate(DocumentEvent e) { debouncer.trigger(); }
+        };
+        jsonArea.getDocument().addDocumentListener(autoTrigger);
+        pathField.getDocument().addDocumentListener(autoTrigger);
 
+        executeBtn.addActionListener(e -> runAsync.run());
+        pathField.addActionListener(e -> runAsync.run());
+        prettyCheck.addActionListener(e -> runAsync.run());
+        asPathCheck.addActionListener(e -> runAsync.run());
         commonCombo.addActionListener(e -> {
             int selected = commonCombo.getSelectedIndex();
             if (selected > 0 && selected < exprKeys.length) {
                 pathField.setText(exprKeys[selected]);
-                doEvaluate.run();
+                runAsync.run();
             }
         });
-
         sampleBtn.addActionListener(e -> {
             jsonArea.setText(JsonPathService.SAMPLE_JSON);
             pathField.setText("$.store.book[*].author");
-            doEvaluate.run();
+            runAsync.run();
         });
-
         formatBtn.addActionListener(e -> {
             String text = jsonArea.getText();
             if (text != null && !text.trim().isEmpty()) {
                 try {
                     jsonArea.setText(JsonFormatter.pretty(text));
+                    statusStrip.clear();
                 } catch (Exception ex) {
-                    statusLabel.setText(I18n.get("tool.jsonpath.status.invalid_json", "JSON 格式无效"));
-                    statusLabel.setForeground(Tokens.danger());
+                    statusStrip.error(I18n.get("tool.jsonpath.status.invalid_json"));
                 }
             }
         });
-
         clearBtn.addActionListener(e -> {
+            generation.incrementAndGet();
+            if (worker != null) worker.cancel(true);
             jsonArea.setText("");
             resultArea.setText("");
-            statusLabel.setText(I18n.get("tool.jsonpath.status.cleared", "已清空"));
-            statusLabel.setForeground(Tokens.mutedForeground());
+            countBadge.setBadge("0", Badges.Tone.NEUTRAL);
+            statusStrip.info(I18n.get("tool.jsonpath.status.cleared"));
         });
 
-        copyBtn.addActionListener(e -> {
-            String out = resultArea.getText();
-            if (out != null && !out.isEmpty()) {
-                UIUtils.copyToClipboard(out);
-                statusLabel.setText(I18n.get("tool.jsonpath.status.copied", "结果已复制"));
-                statusLabel.setForeground(Tokens.success());
-            }
-        });
-
-        // 初始执行一次样例
-        doEvaluate.run();
-
+        runAsync.run();
         return root;
+    }
+
+    @Override
+    public void closeResources() {
+        generation.incrementAndGet();
+        if (debouncer != null) debouncer.cancel();
+        if (worker != null && !worker.isDone()) worker.cancel(true);
     }
 }

@@ -38,15 +38,16 @@ public final class MavenDependencyTree {
     private static final Pattern COORD =
             Pattern.compile("^([A-Za-z0-9_.-]+):([A-Za-z0-9_.-]+):([^\\s:]+):([^\\s]+)");
 
+    private static final ObjectReader JSON_READER = com.aqishi.toolbox.util.Json.mapper()
+            .reader()
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
     public List<Dependency> parse(String text) throws Exception {
         if (text.length() > 2_000_000)
             throw new IllegalArgumentException(I18n.get("devtools.inputLimit"));
         List<Dependency> result = new ArrayList<>();
         if (text.stripLeading().startsWith("{")) {
-            JsonNode root =
-                    new ObjectMapper()
-                            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
-                            .readTree(text);
+            JsonNode root = JSON_READER.readTree(text);
             json(root, new ArrayList<>(), result, 0);
         } else {
             List<String> stack = new ArrayList<>();

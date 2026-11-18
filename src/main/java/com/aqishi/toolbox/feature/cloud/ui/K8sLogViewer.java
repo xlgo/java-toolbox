@@ -1,12 +1,18 @@
 package com.aqishi.toolbox.feature.cloud.ui;
 
-import com.aqishi.toolbox.util.Errors;
-import com.aqishi.toolbox.util.Json;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Timers;
+import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.Json;
+import com.aqishi.toolbox.util.UIUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import javax.net.ssl.HttpsURLConnection;
@@ -66,15 +72,19 @@ final class K8sLogViewer {
 
     private static void show(Component parent, K8sClusterContext ctx,
                              String ns, String podName, List<String> containers) {
-        JDialog dialog = new JDialog((Frame) null, "Pod 日志: " + podName, false);
-        dialog.setSize(800, 550);
-        dialog.setLocationRelativeTo(null);
+        Window owner = parent instanceof Window w ? w
+                : (parent == null ? null : SwingUtilities.getWindowAncestor(parent));
+        JDialog dialog = new JDialog(owner, "Pod 日志: " + podName, Dialog.ModalityType.MODELESS);
+        dialog.setSize(880, 600);
+        dialog.setLocationRelativeTo(owner != null ? owner : parent);
         AutoCloseable windowResource = () -> SwingUtilities.invokeLater(dialog::dispose);
         ctx.transfers().registerResource(windowResource);
         dialog.addWindowListener(new java.awt.event.WindowAdapter() {
             @Override public void windowClosed(java.awt.event.WindowEvent event) { ctx.transfers().unregisterResource(windowResource); }
         });
 
+        JPanel content = Layouts.page();
+        StatusStrip statusStrip = new StatusStrip();
         // 容器选择、追踪开关与加载动作是同一条工具栏，窄窗口下按钮不换行、下拉不被拉宽
         ActionBar top = new ActionBar();
         JComboBox<String> containerCombo = Fields.combo(new String[0], 200);
@@ -84,16 +94,20 @@ final class K8sLogViewer {
         top.left(Fields.label("选择容器 (Container)"));
         top.left(containerCombo);
 
-        JCheckBox followCheck = Fields.check("追踪更新 (Follow)", false);
+        JCheckBox previousCheck = Fields.check(I18n.get("cloud.kit.previousLogs"), false);
+        top.left(previousCheck);
+
+        JCheckBox followCheck = Fields.check(I18n.get("cloud.kit.followLogs"), false);
         top.left(followCheck);
 
         JButton loadMoreBtn = Buttons.secondary("加载前500行");
         loadMoreBtn.setEnabled(false);
         top.left(loadMoreBtn);
 
-        JTextArea area = new JTextArea();
-        area.setEditable(false);
-        JScrollPane sp = UIUtils.scrollText(area, "日志输出");
+        JTextArea area = Fields.output(20, 80);
+        area.setLineWrap(false);
+        CodeEditor editor = CodeEditor.wrap(area, true);
+        JScrollPane sp = editor.getScrollPane();
 
         final int[] currentTailLines = {1000};
         // 跨线程读写的跟随状态：连接在建连之前就要发布，停止时才能断开它。
@@ -124,6 +138,7 @@ final class K8sLogViewer {
             area.setCaretPosition(area.getDocument().getLength());
         };
         final javax.swing.Timer followFlushTimer = new javax.swing.Timer(100, e -> flushPendingLogs.run());
+        Timers.bindToShowing(content, followFlushTimer, followCheck::isSelected, null);
 
         JScrollBar verticalBar = sp.getVerticalScrollBar();
         verticalBar.addAdjustmentListener(e -> {
@@ -253,9 +268,10 @@ final class K8sLogViewer {
         Runnable logFetcher = () -> {
             String c = (String) containerCombo.getSelectedItem();
             if (c == null) return;
+            boolean previous = previousCheck.isSelected();
 
             stopFollowing.run();
-            if (followCheck.isSelected()) {
+            if (followCheck.isSelected() && !previous) {
                 startFollowing.run();
             } else {
                 area.setText("正在加载日志，请稍候...");
@@ -263,7 +279,8 @@ final class K8sLogViewer {
                     @Override
                     protected String doInBackground() throws Exception {
                         String path = "/api/v1/namespaces/" + encode(ns) + "/pods/" + encode(podName)
-                                + "/log?container=" + encode(c) + "&tailLines=" + currentTailLines[0];
+                                + "/log?container=" + encode(c) + "&tailLines=" + currentTailLines[0]
+                                + (previous ? "&previous=true" : "");
                         return ctx.request("GET", path, null);
                     }
 
@@ -271,8 +288,10 @@ final class K8sLogViewer {
                     protected void done() {
                         try {
                             area.setText(get());
+                            statusStrip.clear();
                         } catch (Exception ex) {
                             area.setText("加载日志失败: " + ex.getMessage());
+                            statusStrip.error(Errors.describeRoot(ex));
                         }
                     }
                 }.execute();
@@ -282,6 +301,7 @@ final class K8sLogViewer {
         loadMoreBtn.addActionListener(e -> {
             String c = (String) containerCombo.getSelectedItem();
             if (c == null) return;
+            boolean previous = previousCheck.isSelected();
 
             loadMoreBtn.setEnabled(false);
             currentTailLines[0] += 500;
@@ -291,7 +311,8 @@ final class K8sLogViewer {
                 @Override
                 protected String doInBackground() throws Exception {
                     String path = "/api/v1/namespaces/" + encode(ns) + "/pods/" + encode(podName)
-                            + "/log?container=" + encode(c) + "&tailLines=" + currentTailLines[0];
+                            + "/log?container=" + encode(c) + "&tailLines=" + currentTailLines[0]
+                            + (previous ? "&previous=true" : "");
                     return ctx.request("GET", path, null);
                 }
 
@@ -311,14 +332,25 @@ final class K8sLogViewer {
                                 Errors.ignored("滚动日志视图到新增行失败，不影响日志内容", ignored);
                             }
                         }
+                        statusStrip.clear();
                     } catch (Exception ex) {
-                        UIUtils.error(dialog, "加载更多日志失败: " + ex.getMessage());
+                        statusStrip.error(Errors.describeRoot(ex));
                     }
                 }
             }.execute();
         });
 
         containerCombo.addActionListener(e -> {
+            currentTailLines[0] = 1000;
+            logFetcher.run();
+        });
+        previousCheck.addActionListener(e -> {
+            if (previousCheck.isSelected()) {
+                followCheck.setSelected(false);
+                followCheck.setEnabled(false);
+            } else {
+                followCheck.setEnabled(true);
+            }
             currentTailLines[0] = 1000;
             logFetcher.run();
         });
@@ -334,21 +366,65 @@ final class K8sLogViewer {
         });
         top.left(refreshBtn);
 
-        JButton copyBtn = Buttons.secondary("复制日志");
-        copyBtn.addActionListener(e -> {
-            UIUtils.copyToClipboard(area.getText());
-            UIUtils.info(dialog, "日志已复制！");
-        });
+        // 日志关键词查找定位栏
+        ActionBar searchBar = new ActionBar();
+        JTextField searchField = Fields.text("", I18n.get("network.kit.filterPlaceholder"));
+        searchField.setColumns(24);
+        JButton nextMatchBtn = Buttons.secondary(I18n.get("nav.search.label"), WorkbenchIcons.search());
+        Runnable findNext = () -> {
+            String query = searchField.getText();
+            if (query == null || query.isEmpty()) {
+                statusStrip.clear();
+                return;
+            }
+            String text = area.getText();
+            String lowerText = text.toLowerCase(java.util.Locale.ROOT);
+            String lowerQuery = query.toLowerCase(java.util.Locale.ROOT);
+            int total = 0;
+            int idx;
+            int from = 0;
+            int startFrom = Math.max(0, area.getSelectionEnd());
+            int firstIdx = -1;
+            int nextIdx = -1;
+            int nextNum = 0;
+            while ((idx = lowerText.indexOf(lowerQuery, from)) >= 0) {
+                total++;
+                if (firstIdx < 0) firstIdx = idx;
+                if (nextIdx < 0 && idx >= startFrom) {
+                    nextIdx = idx;
+                    nextNum = total;
+                }
+                from = idx + Math.max(1, lowerQuery.length());
+            }
+            if (total == 0) {
+                statusStrip.warn("0 / 0");
+                return;
+            }
+            int targetIdx = nextIdx >= 0 ? nextIdx : firstIdx;
+            int matchNum = nextIdx >= 0 ? nextNum : 1;
+            area.requestFocusInWindow();
+            area.select(targetIdx, targetIdx + query.length());
+            statusStrip.info(matchNum + " / " + total);
+        };
+        searchField.addActionListener(e -> findNext.run());
+        nextMatchBtn.addActionListener(e -> findNext.run());
+        searchBar.left(searchField);
+        searchBar.left(nextMatchBtn);
+
+        JPanel headerPanel = Layouts.stack(Tokens.SPACE_XS, top, searchBar);
+
+        JButton copyBtn = Buttons.secondary(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, area::getText, statusStrip);
         JButton closeBtn = Buttons.ghost("关闭");
         closeBtn.addActionListener(e -> dialog.dispose());
-        ActionBar bottom = new ActionBar();
-        bottom.right(copyBtn);
-        bottom.right(closeBtn);
+
+        JPanel bottom = Layouts.box(Tokens.SPACE_MD, 0);
+        bottom.add(statusStrip, BorderLayout.CENTER);
+        bottom.add(Layouts.wrapRow(copyBtn, closeBtn), BorderLayout.EAST);
 
         // 日志区放 CENTER 吃掉全部剩余高度，工具栏与动作行只占各自首选高度
-        JPanel content = Layouts.page();
-        content.add(top, BorderLayout.NORTH);
-        content.add(sp, BorderLayout.CENTER);
+        content.add(headerPanel, BorderLayout.NORTH);
+        content.add(editor, BorderLayout.CENTER);
         content.add(bottom, BorderLayout.SOUTH);
         dialog.setContentPane(content);
 

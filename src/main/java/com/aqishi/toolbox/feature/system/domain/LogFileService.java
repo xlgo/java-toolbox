@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -83,6 +84,13 @@ public final class LogFileService {
      * @param maxBytes  最多读取字节数（防止超长行拖垮内存）
      */
     public static Chunk readLines(Path file, long fromOffset, int maxLines, long maxBytes) throws IOException {
+        return readLines(file, fromOffset, maxLines, maxBytes, StandardCharsets.UTF_8);
+    }
+
+    /** 支持指定字符集按页读取日志，避免非 UTF-8 日志乱码。 */
+    public static Chunk readLines(Path file, long fromOffset, int maxLines, long maxBytes, Charset charset)
+            throws IOException {
+        Charset cs = charset == null ? StandardCharsets.UTF_8 : charset;
         long fileSize = Files.size(file);
         if (fromOffset >= fileSize) {
             return new Chunk(Collections.emptyList(), Math.max(0, fileSize), fileSize, true, false);
@@ -103,14 +111,14 @@ public final class LogFileService {
                 if (b == -1) {
                     endOfFile = true;
                     if (lineBuf.size() > 0 || lineTruncated) {
-                        lines.add(decode(lineBuf, lineTruncated));
+                        lines.add(decode(lineBuf, lineTruncated, cs));
                     }
                     nextOffset = fromOffset + consumed;
                     break;
                 }
                 consumed++;
                 if (b == '\n') {
-                    lines.add(decode(lineBuf, lineTruncated));
+                    lines.add(decode(lineBuf, lineTruncated, cs));
                     lineBuf.reset();
                     lineTruncated = false;
                     nextOffset = fromOffset + consumed;
@@ -124,7 +132,7 @@ public final class LogFileService {
                     } else if (n != -1) {
                         in.reset();
                     }
-                    lines.add(decode(lineBuf, lineTruncated));
+                    lines.add(decode(lineBuf, lineTruncated, cs));
                     lineBuf.reset();
                     lineTruncated = false;
                     nextOffset = fromOffset + consumed;
@@ -138,7 +146,7 @@ public final class LogFileService {
             }
             if (!endOfFile && lineBuf.size() > 0) {
                 // 命中行数/字节上限，把已读到的部分行作为本页最后一行
-                lines.add(decode(lineBuf, lineTruncated));
+                lines.add(decode(lineBuf, lineTruncated, cs));
                 nextOffset = fromOffset + consumed;
             }
             if (!endOfFile && lines.size() >= maxLines) {
@@ -152,6 +160,59 @@ public final class LogFileService {
             }
         }
         return new Chunk(lines, fromOffset, nextOffset, endOfFile, truncated);
+    }
+
+    /** 跨全文件流式查找首个匹配关键字的行号与页起点偏移（不将整个大文件载入内存）。 */
+    public record MatchLocation(long lineOffset, long nextOffset, long lineNumber) {}
+
+    public static MatchLocation findNextMatch(Path file, long startOffset, String keyword, Charset charset)
+            throws IOException {
+        if (file == null || keyword == null || keyword.isEmpty()) {
+            return null;
+        }
+        Charset cs = charset == null ? StandardCharsets.UTF_8 : charset;
+        String lowerNeedle = keyword.toLowerCase(java.util.Locale.ROOT);
+        long fileSize = Files.size(file);
+        long pos = Math.max(0, startOffset);
+        if (pos >= fileSize) {
+            pos = 0;
+        }
+
+        try (InputStream raw = new FileInputStream(file.toFile())) {
+            skipFully(raw, pos);
+            InputStream in = new BufferedInputStream(raw, 64 * 1024);
+            ByteArrayOutputStream lineBuf = new ByteArrayOutputStream(256);
+            long lineStart = pos;
+            long current = pos;
+            long lineNo = 1;
+            int b;
+            while ((b = in.read()) != -1) {
+                if (Thread.currentThread().isInterrupted()) {
+                    return null;
+                }
+                current++;
+                if (b == '\n') {
+                    String line = new String(lineBuf.toByteArray(), cs);
+                    if (line.toLowerCase(java.util.Locale.ROOT).contains(lowerNeedle)) {
+                        return new MatchLocation(lineStart, current, lineNo);
+                    }
+                    lineBuf.reset();
+                    lineStart = current;
+                    lineNo++;
+                } else if (b != '\r') {
+                    if (lineBuf.size() < MAX_LINE_CHARS) {
+                        lineBuf.write(b);
+                    }
+                }
+            }
+            if (lineBuf.size() > 0) {
+                String line = new String(lineBuf.toByteArray(), cs);
+                if (line.toLowerCase(java.util.Locale.ROOT).contains(lowerNeedle)) {
+                    return new MatchLocation(lineStart, current, lineNo);
+                }
+            }
+        }
+        return null;
     }
 
     /**
@@ -209,8 +270,8 @@ public final class LogFileService {
         return ranges;
     }
 
-    private static String decode(ByteArrayOutputStream buf, boolean truncated) {
-        String text = new String(buf.toByteArray(), StandardCharsets.UTF_8);
+    private static String decode(ByteArrayOutputStream buf, boolean truncated, Charset charset) {
+        String text = new String(buf.toByteArray(), charset);
         if (truncated) {
             return text + " …";
         }

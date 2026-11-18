@@ -11,6 +11,7 @@ import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.JsonFormatter;
 import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
@@ -37,6 +38,8 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
     private JSpinner timeoutSpinner, limitSpinner, ttlSpinner;
     private JButton connectBtn, settingsBtn, disconnectBtn, refreshBtn, moreBtn, parentBtn, readBtn, newBtn, saveBtn, deleteBtn, cancelBtn;
     private JLabel statusLabel, countLabel, metadataLabel;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
     private JPanel settingsBody;
     private JDialog settingsDialog;
     private JTable table;
@@ -54,29 +57,47 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
     private Card connectionCard;
     private volatile EtcdClient client;
     private final AtomicReference<EtcdClient> opening = new AtomicReference<>();
-    private final ExecutorService executor = Executors.newSingleThreadExecutor(DaemonThreads.factory("etcd-request"));
+    private ExecutorService executor;
     private final AtomicReference<Thread> requestThread = new AtomicReference<>();
     private volatile boolean cancelRequested;
     private final Runnable sshChanges = this::refreshSshConfigs;
 
     public EtcdPanel() { super(ToolCatalog.ETCD_MANAGEMENT); }
+
+    private synchronized ExecutorService executor() {
+        if (executor == null) {
+            executor = Executors.newSingleThreadExecutor(DaemonThreads.factory("etcd-request"));
+        }
+        return executor;
+    }
+
     @Override protected JComponent build() {
         JPanel root = Layouts.page();
+        statusLabel = Fields.caption(I18n.get("etcd.disconnected"));
+        statusLabel.setVisible(false);
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("etcd.disconnected"));
+
+        JPanel southBar = Layouts.box();
+        southBar.add(statusLabel, BorderLayout.WEST);
+        southBar.add(statusStrip, BorderLayout.CENTER);
+
         root.add(connectionCard(), BorderLayout.NORTH);
         root.add(Layouts.splitHorizontal(browserCard(), editorCard(), .46, .46), BorderLayout.CENTER);
-        statusLabel = Fields.caption(I18n.get("etcd.disconnected"));
-        root.add(statusLabel, BorderLayout.SOUTH);
+        root.add(southBar, BorderLayout.SOUTH);
         buildSettings();
         SshConfigStore.getInstance().addChangeListener(sshChanges);
         refreshSshConfigs(); updateActions();
         return root;
     }
+
     private Card connectionCard() {
         endpointField = Fields.mono("http://127.0.0.1:2379");
         apiCombo = Fields.combo(Api.values(), 80);
         apiCombo.addActionListener(e -> {
             queryField.setText(api() == Api.V2 ? "/" : ""); resetEditor(); updateActions();
         });
+        statusBadge = Badges.neutral(I18n.get("data.kit.disconnected"));
         connectBtn = Buttons.primary(I18n.get("etcd.connect")); connectBtn.addActionListener(e -> connect());
         disconnectBtn = Buttons.secondary(I18n.get("etcd.disconnect")); disconnectBtn.addActionListener(e -> disconnect());
         settingsBtn = Buttons.secondary(I18n.get("etcd.settings")); settingsBtn.addActionListener(e -> showSettings());
@@ -92,13 +113,20 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         sshCombo.setToolTipText(I18n.get("etcd.sshHint"));
         JPanel line = Layouts.box(Tokens.SPACE_MD, 0);
         line.add(endpointField, BorderLayout.CENTER);
-        line.add(Layouts.wrapRow(apiCombo, settingsBtn, connectBtn, disconnectBtn, cancelBtn), BorderLayout.EAST);
+        line.add(Layouts.wrapRow(apiCombo, settingsBtn), BorderLayout.EAST);
         FormGrid form = new FormGrid();
         form.row(I18n.get("etcd.endpoint"), line);
         form.row(I18n.get("etcd.sshLabel"), sshRow);
         form.fullRow(Fields.note(I18n.get("etcd.sshHint")));
-        connectionCard = Card.titled(I18n.get("tool.etcd.management")).setCollapsible(true); connectionCard.setContent(form); return connectionCard;
+        connectionCard = Card.titled(I18n.get("tool.etcd.management")).setCollapsible(true);
+        connectionCard.addHeaderAction(statusBadge);
+        connectionCard.addHeaderAction(cancelBtn);
+        connectionCard.addHeaderAction(disconnectBtn);
+        connectionCard.addHeaderAction(connectBtn);
+        connectionCard.setContent(form);
+        return connectionCard;
     }
+
     private void buildSettings() {
         usernameField = Fields.text(""); passwordField = new JPasswordField();
         timeoutSpinner = Fields.spinner(10000, 1000, 60000, 1000);
@@ -113,6 +141,7 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         form.fullRow(Fields.note(I18n.get("etcd.settingsHint")));
         settingsBody = new SettingsViewport(); settingsBody.add(form, BorderLayout.NORTH);
     }
+
     private JPanel filePicker(JTextField field) {
         JButton browse = Buttons.snug(I18n.get("etcd.browse"));
         browse.addActionListener(e -> {
@@ -122,6 +151,7 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         });
         JPanel row = Layouts.box(Tokens.SPACE_SM, 0); row.add(field, BorderLayout.CENTER); row.add(browse, BorderLayout.EAST); return row;
     }
+
     private void showSettings() {
         if (busy || client != null || closed) return;
         JDialog dialog = new JDialog(SwingUtilities.getWindowAncestor(getView()), I18n.get("etcd.settings"), Dialog.ModalityType.APPLICATION_MODAL);
@@ -135,6 +165,7 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         dialog.setSize(Math.min(800, screen.width), Math.min(620, screen.height)); dialog.setLocationRelativeTo(getView());
         try { dialog.setVisible(true); } finally { dialog.dispose(); settingsDialog = null; }
     }
+
     private Card browserCard() {
         queryField = Fields.mono(""); limitSpinner = Fields.spinner(200, 1, 10000, 100);
         refreshBtn = Buttons.primary(I18n.get("etcd.load")); refreshBtn.addActionListener(e -> load(false));
@@ -150,7 +181,9 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         model = new DefaultTableModel(new Object[]{I18n.get("etcd.key"), I18n.get("etcd.type"), I18n.get("etcd.revision")}, 0) {
             @Override public boolean isCellEditable(int row, int col) { return false; }
         };
-        table = new JTable(model); table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        table = new JTable(model);
+        Tables.style(table);
+        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.getColumnModel().getColumn(0).setPreferredWidth(290);
         table.getSelectionModel().addListSelectionListener(e -> {
             if (!e.getValueIsAdjusting() && !busy && table.getSelectedRow() >= 0)
@@ -169,10 +202,19 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         Card card = Card.titled(I18n.get("etcd.browser")); card.setContent(content);
         card.setFooter(Layouts.wrapRow(countLabel, moreBtn)); return card;
     }
+
     private Card editorCard() {
         keyField = Fields.mono(""); keyEncoding = Fields.combo(Encoding.values(), 120); valueEncoding = Fields.combo(Encoding.values(), 120);
         keyEncoding.addActionListener(e -> changeEncoding(true)); valueEncoding.addActionListener(e -> changeEncoding(false));
         readBtn = Buttons.secondary(I18n.get("etcd.read")); readBtn.addActionListener(e -> read());
+        JButton beautifyBtn = Buttons.secondary(I18n.get("network.kit.beautify"));
+        beautifyBtn.addActionListener(e -> {
+            try {
+                valueArea.setText(JsonFormatter.pretty(valueArea.getText()));
+            } catch (Exception ex) {
+                setStatus(StatusStrip.Level.WARN, ex.getMessage());
+            }
+        });
         newBtn = Buttons.secondary(I18n.get("etcd.new")); newBtn.addActionListener(e -> { table.clearSelection(); resetEditor(); updateActions(); });
         saveBtn = Buttons.primary(I18n.get("etcd.save")); saveBtn.addActionListener(e -> save());
         deleteBtn = Buttons.danger(I18n.get("etcd.delete")); deleteBtn.addActionListener(e -> delete());
@@ -186,12 +228,21 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         form.row(I18n.get("etcd.ttl"), ttlSpinner);
         form.fullRow(Fields.note(I18n.get("etcd.ttlHint")));
         JPanel content = Layouts.box(0, Tokens.SPACE_SM); content.add(form, BorderLayout.NORTH);
-        content.add(Fields.scroll(valueArea), BorderLayout.CENTER);
+        content.add(CodeEditor.wrap(valueArea), BorderLayout.CENTER);
         Card card = Card.titled(I18n.get("etcd.editor")); card.setContent(content);
-        card.addHeaderAction(newBtn); card.addHeaderAction(deleteBtn); card.addHeaderAction(saveBtn); card.setFooter(metadataLabel); return card;
+        card.addHeaderAction(beautifyBtn); card.addHeaderAction(newBtn); card.addHeaderAction(deleteBtn); card.addHeaderAction(saveBtn);
+        card.setFooter(metadataLabel); return card;
+    }
+
+    private void setStatus(StatusStrip.Level level, String text) {
+        statusLabel.setText(text);
+        if (statusStrip != null) {
+            statusStrip.setStatus(level, text);
+        }
     }
 
     protected EtcdClient openClient(Options options) throws Exception { return EtcdClient.open(options); }
+
     private void connect() {
         if (busy || client != null || closed) return;
         try {
@@ -215,14 +266,16 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
                 } catch (Exception error) { candidate.close(); throw error; }
                 finally { opening.compareAndSet(candidate, null); }
             }, value -> {
-                client = value.client(); activePrefix = prefix; if (connectionCard != null && !connectionCard.isCollapsed()) connectionCard.setCollapsed(true);
+                client = value.client(); activePrefix = prefix;
+                if (connectionCard != null && !connectionCard.isCollapsed()) connectionCard.setCollapsed(true);
                 install(value.page(), false);
-                statusLabel.setText(options.sshConfigId().isEmpty()
+                setStatus(StatusStrip.Level.SUCCESS, options.sshConfigId().isEmpty()
                         ? I18n.get("etcd.connected", value.version(), options.api())
                         : I18n.get("etcd.connectedSsh", value.version(), options.api(), ssh.getName()));
             }, false);
         } catch (Exception error) { showError(error, false); }
     }
+
     private void load(boolean append) {
         if (busy || client == null) return;
         try {
@@ -234,20 +287,22 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
             int pageLimit = limit; EtcdClient current = client;
             run(() -> current.list(prefix, pageLimit, start, snapshot), page -> {
                 activePrefix = prefix; install(page, add);
-                statusLabel.setText(I18n.get("etcd.loaded", entries.size()));
+                setStatus(StatusStrip.Level.SUCCESS, I18n.get("etcd.loaded", entries.size()));
             }, false);
         } catch (Exception error) { showError(error, false); }
     }
+
     private void read() {
         if (busy || client == null) return;
         try {
             byte[] key = editorKey(); EtcdClient current = client;
             run(() -> current.get(key), entry -> {
-                if (entry == null) { resetEditor(); statusLabel.setText(I18n.get("etcd.notFound")); }
-                else { showEntry(entry); statusLabel.setText(I18n.get("etcd.readDone")); }
+                if (entry == null) { resetEditor(); setStatus(StatusStrip.Level.WARN, I18n.get("etcd.notFound")); }
+                else { showEntry(entry); setStatus(StatusStrip.Level.SUCCESS, I18n.get("etcd.readDone")); }
             }, false);
         } catch (Exception error) { showError(error, false); }
     }
+
     private void save() {
         if (busy || client == null) return;
         try {
@@ -258,19 +313,21 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
             EtcdClient current = client;
             run(() -> { current.put(key, value, expected, ttl, directory); return current.get(key); }, entry -> {
                 if (entry == null) resetEditor(); else showEntry(entry);
-                statusLabel.setText(I18n.get("etcd.saved"));
+                setStatus(StatusStrip.Level.SUCCESS, I18n.get("etcd.saved"));
             }, true);
         } catch (Exception error) { showError(error, false); }
     }
+
     private void delete() {
         if (busy || client == null || loaded == null || loaded.directory()) return;
         if (!UIUtils.confirm(getView(), I18n.get("etcd.deleteConfirm", loaded.label()), I18n.get("etcd.delete"))) return;
         Entry selected = loaded; EtcdClient current = client;
         run(() -> { current.delete(selected); return selected; }, entry -> {
             entries.removeIf(value -> Arrays.equals(value.key(), entry.key())); renderEntries(); resetEditor();
-            statusLabel.setText(I18n.get("etcd.deleted"));
+            setStatus(StatusStrip.Level.SUCCESS, I18n.get("etcd.deleted"));
         }, true);
     }
+
     private void install(Page page, boolean append) {
         long bytes = page.entries().stream().mapToLong(Entry::byteSize).sum() + (append ? cachedBytes : 0);
         if (bytes > 32L * 1024 * 1024) throw new IllegalArgumentException(I18n.get("etcd.error.cacheLimit"));
@@ -278,11 +335,13 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         cachedBytes = bytes;
         entries.addAll(page.entries()); nextKey = page.nextKey(); revision = page.revision(); more = page.more(); renderEntries();
     }
+
     private void renderEntries() {
         model.setRowCount(0);
         for (Entry entry : entries) model.addRow(new Object[]{entry.label(), entry.directory() ? I18n.get("etcd.directory") : "KV", entry.modified()});
         countLabel.setText(I18n.get("etcd.count", entries.size()));
     }
+
     private void showEntry(Entry entry) {
         loaded = entry; changingEncoding = true;
         try {
@@ -297,12 +356,14 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         } finally { changingEncoding = false; }
         updateActions();
     }
+
     private void resetEditor() {
         loaded = null;
         if (keyField == null) return;
         keyField.setText(""); valueArea.setText(""); directoryCheck.setSelected(false); ttlSpinner.setValue(-1);
         metadataLabel.setText(I18n.get("etcd.editorHint"));
     }
+
     private void changeEncoding(boolean key) {
         if (changingEncoding || valueArea == null) return;
         JComboBox<Encoding> combo = key ? keyEncoding : valueEncoding;
@@ -319,8 +380,9 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
 
     private <T> void run(Callable<T> work, java.util.function.Consumer<T> apply, boolean mutation) {
         if (busy || closed) return;
-        busy = true; cancelRequested = false; updateActions(); statusLabel.setText(I18n.get("etcd.working"));
-        executor.execute(() -> {
+        busy = true; cancelRequested = false; updateActions();
+        setStatus(StatusStrip.Level.INFO, I18n.get("etcd.working"));
+        executor().execute(() -> {
             T result = null; Exception failure = null;
             requestThread.set(Thread.currentThread());
             try {
@@ -347,23 +409,36 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
             });
         });
     }
+
     private void cancel() {
         cancelRequested = true;
         Thread current = requestThread.get(); if (current != null) current.interrupt();
         EtcdClient candidate = opening.get(), connected = client;
         CompletableFuture.runAsync(() -> { if (candidate != null) candidate.cancel(); if (connected != null) connected.cancel(); });
-        statusLabel.setText(I18n.get("etcd.stopping"));
+        setStatus(StatusStrip.Level.WARN, I18n.get("etcd.stopping"));
     }
+
     private void disconnect() {
         if (busy) return;
         EtcdClient current = client; client = null;
-        if (current != null) executor.execute(current::close);
+        if (current != null) executor().execute(current::close);
         entries.clear(); more = false; nextKey = null; revision = 0; cachedBytes = 0; activePrefix = null; renderEntries(); resetEditor();
-        statusLabel.setText(I18n.get("etcd.disconnected")); updateActions();
+        setStatus(StatusStrip.Level.NEUTRAL, I18n.get("etcd.disconnected"));
+        updateActions();
     }
+
     private void updateActions() {
         if (connectBtn == null || saveBtn == null || sshCombo == null) return;
         boolean idle = !closed && !busy, connected = client != null;
+        if (statusBadge != null) {
+            if (connected) {
+                statusBadge.setBadge(I18n.get("data.kit.connected"), Badges.Tone.SUCCESS);
+            } else if (busy) {
+                statusBadge.setBadge(I18n.get("etcd.working"), Badges.Tone.WARNING);
+            } else {
+                statusBadge.setBadge(I18n.get("data.kit.disconnected"), Badges.Tone.NEUTRAL);
+            }
+        }
         connectBtn.setEnabled(idle && !connected); disconnectBtn.setEnabled(idle && connected);
         settingsBtn.setEnabled(idle && !connected); endpointField.setEnabled(idle && !connected); apiCombo.setEnabled(idle && !connected);
         useSshCheck.setEnabled(idle && !connected);
@@ -380,6 +455,7 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         ttlSpinner.setEnabled(idle && connected && (loaded == null || !loaded.directory()));
         sshCombo.setEnabled(idle && !connected && useSshCheck.isSelected());
     }
+
     private void refreshSshConfigs() {
         SwingUtilities.invokeLater(() -> {
             if (closed || sshCombo == null) return;
@@ -391,6 +467,7 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
             updateActions();
         });
     }
+
     private Api api() { return (Api)apiCombo.getSelectedItem(); }
     private byte[] queryPrefix() { return queryField.getText().getBytes(StandardCharsets.UTF_8); }
     private byte[] editorKey() {
@@ -398,14 +475,17 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         if (key.length == 0) throw new IllegalArgumentException("etcd.error.key");
         return key;
     }
+
     private void showError(Exception error, boolean mutation) {
         String message = error.getMessage();
         if (message == null || message.isBlank() || error instanceof InterruptedException || error instanceof java.io.InterruptedIOException)
             message = I18n.get("etcd.error.cancelled");
         else if (message.startsWith("etcd.")) message = I18n.get(message);
-        statusLabel.setText((mutation ? I18n.get("etcd.error.mutation") + " " : "") + message);
-        statusLabel.setToolTipText(statusLabel.getText());
+        String text = (mutation ? I18n.get("etcd.error.mutation") + " " : "") + message;
+        setStatus(StatusStrip.Level.ERROR, text);
+        statusLabel.setToolTipText(text);
     }
+
     @Override public void closeResources() {
         if (closed) return;
         closed = true;
@@ -414,9 +494,13 @@ public class EtcdPanel extends ToolPanel implements ManagedResourceOwner {
         Thread current = requestThread.get(); if (current != null) current.interrupt();
         EtcdClient candidate = opening.get(), connected = client; client = null;
         CompletableFuture.runAsync(() -> { if (candidate != null) candidate.cancel(); if (connected != null) connected.close(); });
-        executor.shutdown();
+        ExecutorService exec = executor;
+        if (exec != null) {
+            exec.shutdown();
+        }
         SwingUtilities.invokeLater(() -> { if (passwordField != null) passwordField.setText(""); if (settingsDialog != null) settingsDialog.dispose(); });
     }
+
     private record Connected(EtcdClient client, Page page, String version) { }
 
     /** Keep the form within the dialog width so certificate pickers remain visible. */

@@ -1,39 +1,45 @@
 package com.aqishi.toolbox.feature.network.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
-import com.aqishi.toolbox.feature.network.domain.HttpWorkspace;
 import com.aqishi.toolbox.feature.network.application.OpenApiRequestExecutor;
-import com.aqishi.toolbox.infra.secrets.SecretStore;
-import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.feature.network.domain.CurlCommand;
-import com.aqishi.toolbox.util.JsonFormatter;
+import com.aqishi.toolbox.feature.network.domain.HttpWorkspace;
 import com.aqishi.toolbox.feature.network.ssh.domain.RemoteEndpoint;
-import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.domain.SshConnectionConfig;
+import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.infra.SshTunnelBridge;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
+import com.aqishi.toolbox.infra.secrets.SecretStore;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.Errors;
-import com.aqishi.toolbox.util.Json;
-import com.aqishi.toolbox.util.UIUtils;
 import com.aqishi.toolbox.util.FormatUtils;
+import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.Json;
+import com.aqishi.toolbox.util.JsonFormatter;
+import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+import javax.swing.event.TableModelEvent;
+import javax.swing.table.DefaultTableModel;
 import java.awt.*;
+import java.io.File;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 /**
  * 轻量级 HTTP 接口测试面板。
- * 支持常见 HTTP 方法、请求集合与环境变量，网络请求通过共享执行器异步执行。
+ * 支持常见 HTTP 方法、Query 参数双向同步表、请求集合与环境变量、SSH 隧道与无弹窗状态反馈。
  */
 public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
 
@@ -43,20 +49,26 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
     private JButton cancelBtn;
     private SwingWorker<ResponseData, Void> requestWorker;
     private HttpBodyEditor bodyEditor;
-    private final java.util.concurrent.atomic.AtomicLong uploadedBytes=new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong uploadedBytes = new java.util.concurrent.atomic.AtomicLong();
     private javax.swing.Timer uploadTimer;
     private JButton browseBtn;
     private JCheckBox useSshCheck;
     private JComboBox<SshConnectionConfig> sshCombo;
 
+    private DefaultTableModel queryTableModel;
+    private JTable queryTable;
+    private boolean syncingQuery;
     private JTextArea reqHeadersArea;
     private JTextArea reqBodyArea;
 
     private JLabel statusLabel;
+    private Badges.BadgeLabel httpStatusBadge;
+    private StatusStrip statusStrip;
     private JTextArea respBodyArea;
     private JTextArea respHeadersArea;
 
     private JButton copyRespBtn;
+    private JButton saveRespBtn;
     private volatile SshTunnelBridge.BridgeResult activeSshBridge;
 
     private final SecretStore workspaceSecrets;
@@ -68,61 +80,90 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         if (state != SecretStore.Status.UNLOCKED) SwingUtilities.invokeLater(() -> {
             if (workspace == null) return;
             if (requestWorker != null) requestWorker.cancel(true);
-            requestName = ""; requestFavorite = false;
-            urlField.setText(""); reqHeadersArea.setText(""); reqBodyArea.setText("");
-            respBodyArea.setText(""); respHeadersArea.setText(""); copyRespBtn.setEnabled(false);
-            if(bodyEditor!=null)bodyEditor.apply(com.aqishi.toolbox.feature.network.domain.HttpBody.raw());
+            requestName = "";
+            requestFavorite = false;
+            urlField.setText("");
+            syncQueryTableFromUrl();
+            reqHeadersArea.setText("");
+            reqBodyArea.setText("");
+            respBodyArea.setText("");
+            respHeadersArea.setText("");
+            copyRespBtn.setEnabled(false);
+            if (saveRespBtn != null) saveRespBtn.setEnabled(false);
+            if (httpStatusBadge != null) httpStatusBadge.setBadge(I18n.get("ui.http.ready"), Badges.Tone.NEUTRAL);
+            if (bodyEditor != null) bodyEditor.apply(com.aqishi.toolbox.feature.network.domain.HttpBody.raw());
         });
     };
 
-    public HttpTestPanel() { this(SecretStore.disabled()); }
+    public HttpTestPanel() {
+        this(SecretStore.disabled());
+    }
+
     public HttpTestPanel(SecretStore secrets) {
         super(ToolCatalog.HTTP_CLIENT);
         this.workspaceSecrets = secrets;
     }
 
     private HttpWorkspace.Request captureRequest() {
-        return new HttpWorkspace.Request(requestName, (String) methodBox.getSelectedItem(), urlField.getText(),
-                reqHeadersArea.getText(), reqBodyArea.getText(), requestFavorite,bodyEditor==null?com.aqishi.toolbox.feature.network.domain.HttpBody.raw():bodyEditor.snapshot());
+        return new HttpWorkspace.Request(
+                requestName,
+                (String) methodBox.getSelectedItem(),
+                urlField.getText(),
+                reqHeadersArea.getText(),
+                reqBodyArea.getText(),
+                requestFavorite,
+                bodyEditor == null ? com.aqishi.toolbox.feature.network.domain.HttpBody.raw() : bodyEditor.snapshot());
     }
+
     private void applyRequest(HttpWorkspace.Request r) {
-        requestName = r.name(); requestFavorite = r.favorite();
-        methodBox.setSelectedItem(r.method()); urlField.setText(r.url());
-        reqHeadersArea.setText(r.headers()); reqBodyArea.setText(r.body());
-        if(bodyEditor!=null)bodyEditor.apply(r.bodySpec());
+        requestName = r.name();
+        requestFavorite = r.favorite();
+        methodBox.setSelectedItem(r.method());
+        urlField.setText(r.url());
+        syncQueryTableFromUrl();
+        reqHeadersArea.setText(r.headers());
+        reqBodyArea.setText(r.body());
+        if (bodyEditor != null) bodyEditor.apply(r.bodySpec());
     }
 
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("ui.http.ready"));
 
-        // ===== 顶部：请求配置卡片（方法 / URL / Header / Body 是一次请求的完整描述） =====
         methodBox = Fields.combo(new String[]{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}, 96);
         urlField = Fields.mono("https://httpbin.org/get");
+        urlField.addActionListener(e -> {
+            if (sendBtn.isEnabled()) sendBtn.doClick();
+        });
 
-        sendBtn = Buttons.primary(I18n.get("ui.http.send"));
+        sendBtn = Buttons.primary(I18n.get("ui.http.send"), WorkbenchIcons.play());
         sendBtn.setToolTipText(I18n.get("ui.http.sendHint"));
         sendBtn.addActionListener(e -> sendRequest());
-        cancelBtn = Buttons.secondary(I18n.get("tool.openapi.btn.cancel"));
+        cancelBtn = Buttons.secondary(I18n.get("tool.openapi.btn.cancel"), WorkbenchIcons.stop());
         cancelBtn.setEnabled(false);
-        cancelBtn.addActionListener(e -> { if (requestWorker != null) requestWorker.cancel(true); });
+        cancelBtn.addActionListener(e -> {
+            if (requestWorker != null) requestWorker.cancel(true);
+        });
 
         JMenuItem importCurlBtn = new JMenuItem(I18n.get("ui.http.importCurl"));
         importCurlBtn.addActionListener(e -> importCurl());
-
         JMenuItem exportCurlBtn = new JMenuItem(I18n.get("ui.http.exportCurl"));
         exportCurlBtn.addActionListener(e -> exportCurl());
 
         browseBtn = Buttons.secondary(I18n.get("ui.http.browser"));
         browseBtn.addActionListener(e -> openInBrowser());
         JPopupMenu requestMenu = new JPopupMenu();
-        requestMenu.add(importCurlBtn); requestMenu.add(exportCurlBtn); requestMenu.addSeparator();
+        requestMenu.add(importCurlBtn);
+        requestMenu.add(exportCurlBtn);
+        requestMenu.addSeparator();
         JMenuItem browserItem = new JMenuItem(browseBtn.getText());
-        browserItem.addActionListener(e -> browseBtn.doClick()); requestMenu.add(browserItem);
+        browserItem.addActionListener(e -> browseBtn.doClick());
+        requestMenu.add(browserItem);
         JButton more = Buttons.snug(I18n.get("ui.actions.more"));
         more.addActionListener(e -> requestMenu.show(more, 0, more.getHeight()));
 
-        // 方法下拉定宽靠左，URL 放 CENTER 才能随窗口一起拉伸
         JPanel urlRow = Layouts.box(Tokens.SPACE_SM, 0);
         urlRow.add(methodBox, BorderLayout.WEST);
         urlRow.add(urlField, BorderLayout.CENTER);
@@ -140,70 +181,91 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         sshRow.add(useSshCheck, BorderLayout.WEST);
         sshRow.add(sshCombo, BorderLayout.CENTER);
 
+        workspace = new HttpWorkspaceBar(workspaceSecrets, this::captureRequest, this::applyRequest);
+        JPanel requestTop = Layouts.box(0, Tokens.SPACE_SM);
+        requestTop.add(urlRow, BorderLayout.NORTH);
+        requestTop.add(workspace, BorderLayout.CENTER);
+
         JTabbedPane reqTabs = new JTabbedPane();
         reqTabs.setBorder(null);
-        reqHeadersArea = Fields.area(3, 40);
-        reqHeadersArea.setText("Content-Type: application/json\nUser-Agent: JavaToolbox/1.2\nAccept: */*");
-        reqTabs.addTab(I18n.get("ui.http.requestHeaders"), Fields.scroll(reqHeadersArea));
 
-        reqBodyArea = Fields.area(3, 40);
+        reqHeadersArea = Fields.area(4, 40);
+        reqHeadersArea.setText("Content-Type: application/json\nUser-Agent: JavaToolbox/1.2\nAccept: */*");
+        reqTabs.addTab(I18n.get("ui.http.requestHeaders"), CodeEditor.wrap(reqHeadersArea, false));
+
+        reqBodyArea = Fields.area(4, 40);
         reqBodyArea.setText("{\n  \"name\": \"toolbox\",\n  \"value\": \"hello\"\n}");
-        reqBodyArea.setEnabled(false); // 默认GET，禁用请求体
-        bodyEditor=new HttpBodyEditor(reqBodyArea);
+        reqBodyArea.setEnabled(false);
+        bodyEditor = new HttpBodyEditor(reqBodyArea);
         reqTabs.addTab(I18n.get("ui.http.requestBody"), bodyEditor);
 
-        JPanel reqBody = Layouts.box(0, Tokens.SPACE_MD);
-        reqBody.add(urlRow, BorderLayout.NORTH);
+        reqTabs.addTab(I18n.get("network.kit.queryParams"), buildQueryTab());
+
+        JPanel reqBody = Layouts.box(0, Tokens.SPACE_SM);
+        reqBody.add(requestTop, BorderLayout.NORTH);
         reqBody.add(reqTabs, BorderLayout.CENTER);
         reqBody.add(sshRow, BorderLayout.SOUTH);
 
-        Card requestCard = Card.titled(I18n.get("ui.http.request"));
+        Card requestCard = Card.collapsible(I18n.get("ui.http.request"));
         requestCard.setContent(reqBody);
         requestCard.addHeaderAction(more);
         requestCard.addHeaderAction(cancelBtn);
         requestCard.addHeaderAction(sendBtn);
+        requestCard.setMinimumSize(new Dimension(0, 210));
 
         methodBox.addActionListener(e -> {
             String method = (String) methodBox.getSelectedItem();
             reqBodyArea.setEnabled(!"GET".equals(method) && !"HEAD".equals(method));
         });
-        workspace = new HttpWorkspaceBar(workspaceSecrets, this::captureRequest, this::applyRequest);
-        JPanel requestTop = new JPanel(new BorderLayout(0, Tokens.SPACE_SM));
-        requestTop.setOpaque(false); requestTop.add(urlRow, BorderLayout.NORTH); requestTop.add(workspace, BorderLayout.CENTER);
-        reqBody.add(requestTop, BorderLayout.NORTH);
 
-        // ===== 响应卡片：放 CENTER 吸收剩余高度，状态行贴在结果上方 =====
+        urlField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { syncQueryTableFromUrl(); }
+            @Override public void removeUpdate(DocumentEvent e) { syncQueryTableFromUrl(); }
+            @Override public void changedUpdate(DocumentEvent e) { syncQueryTableFromUrl(); }
+        });
+        syncQueryTableFromUrl();
+
+        // ===== 响应卡片 =====
+        httpStatusBadge = Badges.neutral(I18n.get("ui.http.ready"));
         statusLabel = new JLabel(I18n.get("ui.http.ready"));
-        statusLabel.setFont(Tokens.fontBody());
+        statusLabel.setFont(Tokens.fontCaption());
 
-        copyRespBtn = Buttons.ghost(I18n.get("ui.http.copyResponse"));
+        copyRespBtn = Buttons.ghost(I18n.get("ui.http.copyResponse"), WorkbenchIcons.copy());
         copyRespBtn.setEnabled(false);
-        copyRespBtn.addActionListener(e -> UIUtils.copyToClipboard(respBodyArea.getText()));
+
+        saveRespBtn = Buttons.ghost(I18n.get("network.kit.saveResponse"), WorkbenchIcons.download());
+        saveRespBtn.setEnabled(false);
+        saveRespBtn.addActionListener(e -> saveResponseBody());
 
         JTabbedPane respTabs = new JTabbedPane();
         respTabs.setBorder(null);
         respBodyArea = Fields.output(10, 40);
-        respTabs.addTab(I18n.get("ui.http.responseBody"), Fields.scroll(respBodyArea));
+        respTabs.addTab(I18n.get("ui.http.responseBody"), CodeEditor.wrap(respBodyArea, true));
 
         respHeadersArea = Fields.output(10, 40);
-        respTabs.addTab(I18n.get("ui.http.responseHeaders"), Fields.scroll(respHeadersArea));
+        respTabs.addTab(I18n.get("ui.http.responseHeaders"), CodeEditor.wrap(respHeadersArea, false));
 
-        JPanel respBody = Layouts.box(0, Tokens.SPACE_SM);
+        Buttons.bindCopy(copyRespBtn, respBodyArea::getText, statusStrip);
+
+        JPanel respBody = Layouts.box(0, Tokens.SPACE_XS);
         respBody.add(statusLabel, BorderLayout.NORTH);
         respBody.add(respTabs, BorderLayout.CENTER);
 
-        Card responseCard = Card.titled(I18n.get("ui.http.response"));
-        responseCard.setContent(respBody);
+        Card responseCard = Card.collapsible(I18n.get("ui.http.response"));
+        responseCard.addHeaderStatus(httpStatusBadge);
+        responseCard.addHeaderAction(saveRespBtn);
         responseCard.addHeaderAction(copyRespBtn);
-
-        JScrollPane requestScroll = Fields.scrollVertical(requestCard);
-        requestScroll.setMinimumSize(new Dimension(0, 210));
+        responseCard.setContent(respBody);
         responseCard.setMinimumSize(new Dimension(0, 160));
-        root.add(Layouts.splitVertical(requestScroll, responseCard, 0.55, 0.60), BorderLayout.CENTER);
+
+        root.add(Layouts.splitVertical(requestCard, responseCard, 0.50, 0.50), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
         root.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
                 .put(KeyStroke.getKeyStroke("ctrl ENTER"), "sendRequest");
         root.getActionMap().put("sendRequest", new AbstractAction() {
-            @Override public void actionPerformed(java.awt.event.ActionEvent event) {
+            @Override
+            public void actionPerformed(java.awt.event.ActionEvent event) {
                 if (sendBtn.isEnabled()) sendBtn.doClick();
             }
         });
@@ -211,31 +273,181 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         return root;
     }
 
+    private JComponent buildQueryTab() {
+        queryTableModel = new DefaultTableModel(new Object[]{
+                I18n.get("codec.kit.url.colEnable"),
+                I18n.get("codec.kit.url.colKey"),
+                I18n.get("codec.kit.url.colValue")
+        }, 0) {
+            @Override
+            public Class<?> getColumnClass(int columnIndex) {
+                return columnIndex == 0 ? Boolean.class : String.class;
+            }
+        };
+        queryTable = new JTable(queryTableModel);
+        Tables.style(queryTable);
+        queryTable.getColumnModel().getColumn(0).setMaxWidth(60);
+
+        queryTableModel.addTableModelListener(e -> {
+            if (!syncingQuery && (e.getType() == TableModelEvent.UPDATE
+                    || e.getType() == TableModelEvent.INSERT
+                    || e.getType() == TableModelEvent.DELETE)) {
+                syncUrlFromQueryTable();
+            }
+        });
+
+        JButton addParamBtn = Buttons.snug(I18n.get("codec.kit.url.addParam"));
+        addParamBtn.addActionListener(e -> queryTableModel.addRow(new Object[]{Boolean.TRUE, "key", "value"}));
+        JButton removeParamBtn = Buttons.snug(I18n.get("codec.kit.url.removeParam"));
+        removeParamBtn.addActionListener(e -> {
+            int row = queryTable.getSelectedRow();
+            if (row >= 0) {
+                if (queryTable.isEditing() && queryTable.getCellEditor() != null) {
+                    queryTable.getCellEditor().stopCellEditing();
+                }
+                queryTableModel.removeRow(row);
+            }
+        });
+
+        JPanel panel = Layouts.box(0, Tokens.SPACE_XS);
+        panel.add(Layouts.wrapRow(Tokens.SPACE_XS, 0, addParamBtn, removeParamBtn), BorderLayout.NORTH);
+        panel.add(Fields.scroll(queryTable), BorderLayout.CENTER);
+        return panel;
+    }
+
+    private void syncQueryTableFromUrl() {
+        if (syncingQuery || queryTableModel == null) {
+            return;
+        }
+        syncingQuery = true;
+        try {
+            queryTableModel.setRowCount(0);
+            String raw = urlField.getText();
+            if (raw == null || raw.isEmpty()) {
+                return;
+            }
+            int qIdx = raw.indexOf('?');
+            if (qIdx < 0 || qIdx + 1 >= raw.length()) {
+                return;
+            }
+            String query = raw.substring(qIdx + 1);
+            int hashIdx = query.indexOf('#');
+            if (hashIdx >= 0) {
+                query = query.substring(0, hashIdx);
+            }
+            for (String pair : query.split("&")) {
+                if (pair.isEmpty()) continue;
+                int eq = pair.indexOf('=');
+                String k = eq >= 0 ? urlDecode(pair.substring(0, eq)) : urlDecode(pair);
+                String v = eq >= 0 ? urlDecode(pair.substring(eq + 1)) : "";
+                queryTableModel.addRow(new Object[]{Boolean.TRUE, k, v});
+            }
+        } finally {
+            syncingQuery = false;
+        }
+    }
+
+    private void syncUrlFromQueryTable() {
+        if (syncingQuery || urlField == null) {
+            return;
+        }
+        syncingQuery = true;
+        try {
+            String raw = urlField.getText();
+            int qIdx = raw.indexOf('?');
+            int hashIdx = raw.indexOf('#');
+            String base = qIdx >= 0 ? raw.substring(0, qIdx)
+                    : (hashIdx >= 0 ? raw.substring(0, hashIdx) : raw);
+            String fragment = hashIdx >= 0 ? raw.substring(hashIdx) : "";
+
+            StringBuilder qs = new StringBuilder();
+            for (int i = 0; i < queryTableModel.getRowCount(); i++) {
+                boolean enabled = !Boolean.FALSE.equals(queryTableModel.getValueAt(i, 0));
+                String key = queryTableModel.getValueAt(i, 1) == null ? "" : queryTableModel.getValueAt(i, 1).toString();
+                String val = queryTableModel.getValueAt(i, 2) == null ? "" : queryTableModel.getValueAt(i, 2).toString();
+                if (!enabled || key.isEmpty()) continue;
+                if (!qs.isEmpty()) qs.append('&');
+                qs.append(urlEncode(key)).append('=').append(urlEncode(val));
+            }
+            urlField.setText(base + (qs.isEmpty() ? "" : "?" + qs) + fragment);
+        } finally {
+            syncingQuery = false;
+        }
+    }
+
+    private static String urlDecode(String s) {
+        try {
+            return URLDecoder.decode(s, StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+            return s;
+        }
+    }
+
+    private static String urlEncode(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+    }
+
+    @Override
+    public void receivePayload(String payload, String sourceToolId) {
+        if (payload == null || payload.isBlank()) {
+            return;
+        }
+        String trimmed = payload.trim();
+        if (trimmed.startsWith("curl ")) {
+            try {
+                parseAndApplyCurl(trimmed);
+                if (statusStrip != null) statusStrip.info("cURL loaded from " + sourceToolId);
+            } catch (Exception ex) {
+                if (statusStrip != null) statusStrip.error(Errors.describeRoot(ex));
+            }
+        } else {
+            urlField.setText(trimmed);
+            syncQueryTableFromUrl();
+        }
+    }
+
     private void sendRequest() {
         final HttpWorkspace.Request template;
-        try { template = captureRequest(); }
-        catch (Exception error) { UIUtils.error(getView(), Errors.describeRoot(error)); return; }
+        try {
+            template = captureRequest();
+        } catch (Exception error) {
+            UIUtils.error(getView(), Errors.describeRoot(error));
+            return;
+        }
         final HttpWorkspace.Request resolved;
-        try { resolved = workspace.resolve(template, false); }
-        catch (Exception error) { UIUtils.error(getView(), Errors.describeRoot(error)); return; }
+        try {
+            resolved = workspace.resolve(template, false);
+        } catch (Exception error) {
+            UIUtils.error(getView(), Errors.describeRoot(error));
+            return;
+        }
         String urlStr = resolved.url().trim();
         if (urlStr.isEmpty()) {
+            statusStrip.warn("URL required");
             UIUtils.error(getView(), "请输入有效的请求 URL！");
             return;
         }
         final java.util.function.UnaryOperator<String> redactError;
-        try { redactError = workspace.errorRedactor(); }
-        catch (Exception error) { UIUtils.error(getView(), Errors.describeRoot(error)); return; }
-        if(resolved.bodySpec().mode()!=com.aqishi.toolbox.feature.network.domain.HttpBody.Mode.RAW
-                && (resolved.method().equals("GET")||resolved.method().equals("HEAD"))) {
-            UIUtils.error(getView(),I18n.get("upload.method"));return;
+        try {
+            redactError = workspace.errorRedactor();
+        } catch (Exception error) {
+            UIUtils.error(getView(), Errors.describeRoot(error));
+            return;
+        }
+        if (resolved.bodySpec().mode() != com.aqishi.toolbox.feature.network.domain.HttpBody.Mode.RAW
+                && ("GET".equals(resolved.method()) || "HEAD".equals(resolved.method()))) {
+            UIUtils.error(getView(), I18n.get("upload.method"));
+            return;
         }
 
         sendBtn.setEnabled(false);
         cancelBtn.setEnabled(true);
         methodBox.setEnabled(false);
         copyRespBtn.setEnabled(false);
-        statusLabel.setText("请求中，请稍候...");
+        saveRespBtn.setEnabled(false);
+        httpStatusBadge.setBadge("...", Badges.Tone.WARNING);
+        statusLabel.setText(I18n.get("devtools.working"));
+        statusStrip.info(I18n.get("devtools.working"));
         respBodyArea.setText("");
         respHeadersArea.setText("");
 
@@ -243,17 +455,23 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         String headersText = resolved.headers();
         String bodyText = resolved.body();
         uploadedBytes.set(0);
-        uploadTimer=new javax.swing.Timer(200,e->{if(uploadedBytes.get()>0)statusLabel.setText(I18n.get("upload.progress",FormatUtils.bytes(uploadedBytes.get())));});uploadTimer.start();
+        uploadTimer = new javax.swing.Timer(200, e -> {
+            if (uploadedBytes.get() > 0) {
+                String p = I18n.get("upload.progress", FormatUtils.bytes(uploadedBytes.get()));
+                statusLabel.setText(p);
+                statusStrip.info(p);
+            }
+        });
+        uploadTimer.start();
         workspace.remember(template);
         final boolean sshEnabled = useSshCheck != null && useSshCheck.isSelected();
         final String sshConfigId = sshEnabled && sshCombo.getSelectedItem() != null
                 ? ((SshConnectionConfig) sshCombo.getSelectedItem()).getId() : null;
         releaseSshBridge();
 
-        // 采用 SwingWorker 异步发起请求，防 GUI 卡死
         requestWorker = new SwingWorker<ResponseData, Void>() {
             @Override
-            protected ResponseData doInBackground() throws Exception {
+            protected ResponseData doInBackground() {
                 ResponseData resp = new ResponseData();
                 long start = System.currentTimeMillis();
                 SshTunnelBridge.BridgeResult requestBridge = null;
@@ -270,16 +488,26 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
                         if (colon > 0) headers.put(line.substring(0, colon).trim(), line.substring(colon + 1).trim());
                         else if (!line.isBlank()) throw new IllegalArgumentException(I18n.get("http.workspace.headerLine"));
                     }
-                    boolean hasBody=!"GET".equals(method)&&!"HEAD".equals(method);
-                    var prepared=com.aqishi.toolbox.feature.network.application.HttpBodies.prepare(hasBody?bodyText:"",
-                            hasBody?resolved.bodySpec():com.aqishi.toolbox.feature.network.domain.HttpBody.raw(),uploadedBytes::set);
-                    if(prepared.contentType()!=null){headers.keySet().removeIf("Content-Type"::equalsIgnoreCase);headers.put("Content-Type",prepared.contentType());}
-                    var response = new OpenApiRequestExecutor().executeBody(requestUrl.toString(), method, headers, prepared.publisher(),
-                            java.time.Duration.ofSeconds(resolved.bodySpec().mode()==com.aqishi.toolbox.feature.network.domain.HttpBody.Mode.RAW?15:300));
-                    resp.code = response.status(); resp.message = "";
+                    boolean hasBody = !"GET".equals(method) && !"HEAD".equals(method);
+                    var prepared = com.aqishi.toolbox.feature.network.application.HttpBodies.prepare(
+                            hasBody ? bodyText : "",
+                            hasBody ? resolved.bodySpec() : com.aqishi.toolbox.feature.network.domain.HttpBody.raw(),
+                            uploadedBytes::set);
+                    if (prepared.contentType() != null) {
+                        headers.keySet().removeIf("Content-Type"::equalsIgnoreCase);
+                        headers.put("Content-Type", prepared.contentType());
+                    }
+                    var response = new OpenApiRequestExecutor().executeBody(
+                            requestUrl.toString(), method, headers, prepared.publisher(),
+                            java.time.Duration.ofSeconds(
+                                    resolved.bodySpec().mode() == com.aqishi.toolbox.feature.network.domain.HttpBody.Mode.RAW ? 15 : 300));
+                    resp.code = response.status();
+                    resp.message = "";
                     StringBuilder responseHeaders = new StringBuilder();
-                    response.headers().forEach((key, values) -> responseHeaders.append(key).append(": ").append(String.join(", ", values)).append("\n"));
-                    resp.headers = responseHeaders.toString(); resp.body = response.body();
+                    response.headers().forEach((key, values) -> responseHeaders.append(key).append(": ")
+                            .append(String.join(", ", values)).append("\n"));
+                    resp.headers = responseHeaders.toString();
+                    resp.body = response.body();
                     resp.sizeBytes = resp.body.getBytes(StandardCharsets.UTF_8).length;
                 } catch (Exception ex) {
                     resp.error = redactError.apply(Errors.describeRoot(ex));
@@ -293,22 +521,36 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
             @Override
             protected void done() {
                 try {
-                    if (isCancelled()) { statusLabel.setText(I18n.get("tool.openapi.status.cancelled")); return; }
+                    if (isCancelled()) {
+                        httpStatusBadge.setBadge(I18n.get("tool.openapi.status.cancelled"), Badges.Tone.NEUTRAL);
+                        statusLabel.setText(I18n.get("tool.openapi.status.cancelled"));
+                        statusStrip.neutral(I18n.get("tool.openapi.status.cancelled"));
+                        return;
+                    }
                     ResponseData resp = get();
                     if (resp.error != null) {
-                        statusLabel.setText("请求失败");
-                        respBodyArea.setText("错误信息: " + resp.error);
+                        httpStatusBadge.setBadge("ERROR", Badges.Tone.DANGER);
+                        statusLabel.setText(resp.error);
+                        statusStrip.error(resp.error);
+                        respBodyArea.setText(resp.error);
                     } else {
-                        String statusStr = String.format("Status: %d %s  |  Time: %d ms  |  Size: %s",
-                                resp.code, resp.message, resp.timeMs, FormatUtils.bytes(resp.sizeBytes));
+                        Badges.Tone tone = resp.code >= 200 && resp.code < 300 ? Badges.Tone.SUCCESS
+                                : resp.code >= 300 && resp.code < 400 ? Badges.Tone.ACCENT
+                                : resp.code >= 400 && resp.code < 500 ? Badges.Tone.WARNING
+                                : Badges.Tone.DANGER;
+                        httpStatusBadge.setBadge("HTTP " + resp.code, tone);
+                        String statusStr = String.format("Status: %d  |  Time: %d ms  |  Size: %s",
+                                resp.code, resp.timeMs, FormatUtils.bytes(resp.sizeBytes));
                         statusLabel.setText(statusStr);
+                        statusStrip.setStatus(tone == Badges.Tone.DANGER ? StatusStrip.Level.ERROR
+                                : tone == Badges.Tone.WARNING ? StatusStrip.Level.WARN
+                                : StatusStrip.Level.SUCCESS, statusStr);
                         respHeadersArea.setText(resp.headers);
 
-                        // 如果响应是 JSON，则自动美化
                         String rawBody = resp.body.trim();
-                        if ((resp.headers != null && resp.headers.toLowerCase().contains("application/json")) ||
-                            (rawBody.startsWith("{") && rawBody.endsWith("}")) ||
-                            (rawBody.startsWith("[") && rawBody.endsWith("]"))) {
+                        if ((resp.headers != null && resp.headers.toLowerCase().contains("application/json"))
+                                || (rawBody.startsWith("{") && rawBody.endsWith("}"))
+                                || (rawBody.startsWith("[") && rawBody.endsWith("]"))) {
                             try {
                                 com.fasterxml.jackson.databind.ObjectMapper mapper = Json.prettyMapper();
                                 Object json = mapper.readValue(rawBody, Object.class);
@@ -323,16 +565,20 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
                         } else {
                             respBodyArea.setText(rawBody);
                         }
+                        respBodyArea.setCaretPosition(0);
                         copyRespBtn.setEnabled(true);
+                        saveRespBtn.setEnabled(true);
                     }
                 } catch (Exception ex) {
-                    statusLabel.setText("内部错误");
+                    httpStatusBadge.setBadge("ERROR", Badges.Tone.DANGER);
+                    statusLabel.setText(Errors.describeRoot(ex));
+                    statusStrip.error(Errors.describeRoot(ex));
                     respBodyArea.setText(ex.getMessage());
                 } finally {
                     sendBtn.setEnabled(true);
                     cancelBtn.setEnabled(false);
                     requestWorker = null;
-                    if(uploadTimer!=null)uploadTimer.stop();
+                    if (uploadTimer != null) uploadTimer.stop();
                     methodBox.setEnabled(true);
                 }
             }
@@ -340,10 +586,31 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         requestWorker.execute();
     }
 
+    private void saveResponseBody() {
+        String content = respBodyArea.getText();
+        if (content == null || content.isEmpty()) {
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new File("response.txt"));
+        if (chooser.showSaveDialog(getView()) == JFileChooser.APPROVE_OPTION) {
+            try {
+                Files.writeString(chooser.getSelectedFile().toPath(), content, StandardCharsets.UTF_8);
+                statusStrip.success(chooser.getSelectedFile().getAbsolutePath());
+            } catch (Exception ex) {
+                statusStrip.error(Errors.describeRoot(ex));
+            }
+        }
+    }
+
     private void openInBrowser() {
         final String urlStr;
-        try { urlStr = workspace.resolve(captureRequest(), false).url().trim(); }
-        catch (Exception error) { UIUtils.error(getView(), Errors.describeRoot(error)); return; }
+        try {
+            urlStr = workspace.resolve(captureRequest(), false).url().trim();
+        } catch (Exception error) {
+            UIUtils.error(getView(), Errors.describeRoot(error));
+            return;
+        }
         if (urlStr.isEmpty()) {
             UIUtils.error(getView(), "请输入有效的请求 URL！");
             return;
@@ -362,9 +629,10 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
             }
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
                 Desktop.getDesktop().browse(browserUrl.toURI());
-                statusLabel.setText("已在浏览器中打开: " + browserUrl);
+                statusLabel.setText(browserUrl.toString());
+                statusStrip.info(browserUrl.toString());
             } else {
-                statusLabel.setText("当前环境不支持自动打开浏览器: " + browserUrl);
+                statusLabel.setText(browserUrl.toString());
             }
         } catch (Exception error) {
             if (bridge != null) bridge.close();
@@ -401,7 +669,7 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         workspaceSecrets.removeListener(workspaceLockListener);
         SwingWorker<ResponseData, Void> worker = requestWorker;
         if (worker != null) worker.cancel(true);
-        if(uploadTimer!=null)uploadTimer.stop();
+        if (uploadTimer != null) uploadTimer.stop();
         SshConfigStore.getInstance().removeChangeListener(sshConfigListener);
         if (workspace != null) {
             if (SwingUtilities.isEventDispatchThread()) workspace.close();
@@ -439,7 +707,10 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
     }
 
     private void exportCurl() {
-        if(bodyEditor.snapshot().mode()!=com.aqishi.toolbox.feature.network.domain.HttpBody.Mode.RAW){UIUtils.info(getView(),I18n.get("upload.curlUnsupported"));return;}
+        if (bodyEditor.snapshot().mode() != com.aqishi.toolbox.feature.network.domain.HttpBody.Mode.RAW) {
+            statusStrip.warn(I18n.get("upload.curlUnsupported"));
+            return;
+        }
         String method = (String) methodBox.getSelectedItem();
         String url = urlField.getText().trim();
         String headersText = reqHeadersArea.getText();
@@ -456,24 +727,23 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         CurlCommand curl = new CurlCommand(method, url, headers, hasBody ? bodyText : "");
 
         UIUtils.copyToClipboard(curl.toShell());
-        UIUtils.info(getView(), "cURL 命令已成功复制到剪贴板！");
+        statusStrip.success(I18n.get("kit.editor.copied"));
     }
 
     private void importCurl() {
-        JTextArea textArea = new JTextArea(10, 50);
-        textArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        JScrollPane scrollPane = new JScrollPane(textArea);
-        int result = JOptionPane.showConfirmDialog(getView(), scrollPane, "请粘贴 cURL 命令字符串", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        JTextArea textArea = Fields.area(10, 50);
+        textArea.setFont(Tokens.fontMono());
+        int result = JOptionPane.showConfirmDialog(getView(), Fields.scroll(textArea),
+                I18n.get("ui.http.importCurl"), JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
 
         if (result == JOptionPane.OK_OPTION) {
             String curlCmd = textArea.getText();
             if (curlCmd == null || curlCmd.trim().isEmpty()) return;
-
             try {
                 parseAndApplyCurl(curlCmd);
-                UIUtils.info(getView(), "cURL 导入解析成功！");
+                statusStrip.success("cURL imported");
             } catch (Exception ex) {
-                UIUtils.error(getView(), "cURL 解析失败: " + ex.getMessage());
+                statusStrip.error(Errors.describeRoot(ex));
             }
         }
     }
@@ -483,23 +753,23 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         try {
             curl = CurlCommand.parse(curlStr);
         } catch (IllegalArgumentException invalid) {
-            throw new IllegalArgumentException("未能解析 cURL 命令：" + invalid.getMessage(), invalid);
+            throw new IllegalArgumentException(Errors.describeRoot(invalid), invalid);
         }
         String method = curl.method();
         String url = curl.url();
         String body = curl.body();
-        StringBuilder headersSb = new StringBuilder(String.join("\n", curl.headers()));
+        String headersJoined = String.join("\n", curl.headers());
 
-        // 应用到 UI
         methodBox.setSelectedItem(method);
         urlField.setText(url);
-        reqHeadersArea.setText(headersSb.toString());
+        syncQueryTableFromUrl();
+        reqHeadersArea.setText(headersJoined);
         reqBodyArea.setText(body);
         bodyEditor.apply(com.aqishi.toolbox.feature.network.domain.HttpBody.raw());
-        requestName = ""; requestFavorite = false;
+        requestName = "";
+        requestFavorite = false;
         reqBodyArea.setEnabled(!"GET".equals(method) && !"HEAD".equals(method));
     }
-
 
     private static class ResponseData {
         int code;

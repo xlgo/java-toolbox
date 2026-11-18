@@ -8,10 +8,12 @@ import com.aqishi.toolbox.feature.network.domain.SocketEvent;
 import com.aqishi.toolbox.feature.network.domain.SocketOpenException;
 import com.aqishi.toolbox.feature.network.domain.SocketStats;
 import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
+import com.aqishi.toolbox.ui.kit.Badges;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.Timers;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
@@ -21,11 +23,11 @@ import java.awt.*;
 import java.io.IOException;
 
 /**
- * 一个会话标签页：连接表单 + 状态/统计 + 收发日志 + 发送区 + 快捷发送（服务端另有客户端列表）。
+ * 一个会话标签页：可折叠连接表单 + 顶栏状态/统计与开关 + 收发日志 + 发送区 + 快捷发送（服务端另有客户端列表）。
  *
  * <p>线程约定：会话事件在网络线程上到达；收发数据直接投递给日志视图的无锁队列，
  * 连接状态类事件（低频）经 invokeLater 回到 EDT 处理。每次连接递增 generation，
- * 旧会话迟到的事件只记日志、不改界面状态。</p>
+ * 旧会话迟到的事件只记日志、不改界面状态。未连接或视图隐藏时自动停止统计定时器。</p>
  */
 final class SocketSessionView extends JPanel {
 
@@ -38,12 +40,14 @@ final class SocketSessionView extends JPanel {
     private final SocketSendFileBar fileBar;
     private final SocketClientTable clientTable;
     private final JButton toggleBtn;
-    private final JLabel statusLabel = Fields.caption("");
+    private final Badges.BadgeLabel statusBadge;
     private final JLabel statsLabel = Fields.caption("");
+    private final Card topCard;
     private final Timer statsTimer;
 
     private volatile SocketSession session;
     private volatile int generation;
+    private volatile boolean disposed;
     private UiState state = UiState.IDLE;
     private SocketStats.Snapshot lastSnapshot;
 
@@ -53,6 +57,7 @@ final class SocketSessionView extends JPanel {
         this.kind = kind;
         this.form = new SocketConnectionForm(kind);
         this.toggleBtn = Buttons.primary(idleLabel());
+        this.statusBadge = Badges.neutral(I18n.get("tool.socketdebug.status.idle"));
 
         SocketSendRouter router = new SocketSendRouter(kind, () -> session, form, log::post);
         fileBar = new SocketSendFileBar(router);
@@ -61,25 +66,34 @@ final class SocketSessionView extends JPanel {
         router.attach(sendBox, clientTable);
         QuickSendList quick = new QuickSendList(presets, router);
 
-        JScrollPane config = Fields.scrollVertical(buildTop());
-        config.setMinimumSize(new Dimension(0, 125));
+        this.topCard = buildTop();
         JComponent content = buildCenter(quick);
         content.setMinimumSize(new Dimension(0, 240));
-        JPanel connectionStatus = Layouts.wrapRow(Tokens.SPACE_MD, Tokens.SPACE_XS, toggleBtn, statusLabel, statsLabel);
-        add(connectionStatus, BorderLayout.NORTH);
-        add(Layouts.splitVertical(config, content, 0.25, 0.33), BorderLayout.CENTER);
+        add(topCard, BorderLayout.NORTH);
+        add(content, BorderLayout.CENTER);
 
         toggleBtn.addActionListener(e -> toggle());
         wireRuntimeOptions();
         statsTimer = new Timer(1000, e -> refreshStats());
-        statsTimer.start();
+        Timers.bindToShowing(this, statsTimer, () -> !disposed && state != UiState.IDLE, this::refreshStats);
         applyState(UiState.IDLE);
     }
 
     private Card buildTop() {
-        Card card = Card.plain();
+        Card card = Card.collapsible(kindTitle(kind));
+        card.addHeaderStatus(statusBadge);
+        card.addHeaderStatus(statsLabel);
+        card.addHeaderAction(toggleBtn);
         card.setContent(form);
         return card;
+    }
+
+    private static String kindTitle(SocketSession.Kind kind) {
+        return switch (kind) {
+            case TCP_SERVER -> I18n.get("tool.socketdebug.kind.tcpServer");
+            case UDP -> I18n.get("tool.socketdebug.kind.udp");
+            default -> I18n.get("tool.socketdebug.kind.tcpClient");
+        };
     }
 
     private JComponent buildCenter(QuickSendList quick) {
@@ -100,10 +114,10 @@ final class SocketSessionView extends JPanel {
 
         Card sendCard = Card.flush(I18n.get("tool.socketdebug.card.send"));
         sendCard.addHeaderAction(sendBox.sendButton());
-        sendCard.setContent(Fields.scrollVertical(sendBox));
+        sendCard.setContent(sendBox);
         sendCard.setMinimumSize(new Dimension(0, 160));
         upper.setMinimumSize(new Dimension(0, 140));
-        return Layouts.splitVertical(upper, sendCard, 0.5, 0.43);
+        return Layouts.splitVertical(upper, sendCard, 0.55, 0.52);
     }
 
     private String idleLabel() {
@@ -270,23 +284,31 @@ final class SocketSessionView extends JPanel {
         if (!active) {
             sendBox.stopAutoSend();
             fileBar.cancel();
+            if (statsTimer.isRunning()) {
+                statsTimer.stop();
+            }
+        } else {
+            Timers.startIfShowing(this, statsTimer);
         }
         switch (next) {
             case CONNECTING:
                 toggleBtn.setText(I18n.get("tool.socketdebug.btn.cancel"));
-                setStatus(I18n.get("tool.socketdebug.status.connecting"), Tokens.warning());
+                statusBadge.setBadge(I18n.get("tool.socketdebug.status.connecting"), Badges.Tone.WARNING);
                 break;
             case RECONNECTING:
                 toggleBtn.setText(openLabel());
-                setStatus(I18n.get("tool.socketdebug.status.reconnecting"), Tokens.warning());
+                statusBadge.setBadge(I18n.get("tool.socketdebug.status.reconnecting"), Badges.Tone.WARNING);
                 break;
             case OPEN:
                 toggleBtn.setText(openLabel());
-                setStatus(describeOpen(), Tokens.success());
+                statusBadge.setBadge(describeOpen(), Badges.Tone.SUCCESS);
+                if (topCard != null && !topCard.isCollapsed()) {
+                    topCard.setCollapsed(true);
+                }
                 break;
             default:
                 toggleBtn.setText(idleLabel());
-                setStatus(I18n.get("tool.socketdebug.status.idle"), Tokens.mutedForeground());
+                statusBadge.setBadge(I18n.get("tool.socketdebug.status.idle"), Badges.Tone.NEUTRAL);
                 break;
         }
         // 连接中/已连接时按钮用危险色提示"再点就断开"
@@ -309,11 +331,6 @@ final class SocketSessionView extends JPanel {
             return I18n.get("tool.socketdebug.status.listening", local);
         }
         return I18n.get("tool.socketdebug.status.bound", local);
-    }
-
-    private void setStatus(String text, Color color) {
-        statusLabel.setText(text);
-        statusLabel.setForeground(color);
     }
 
     private void refreshStats() {
@@ -384,6 +401,7 @@ final class SocketSessionView extends JPanel {
 
     /** 关闭会话并停止所有定时器；标签关闭或面板释放时调用，可重复调用。 */
     void dispose() {
+        disposed = true;
         statsTimer.stop();
         sendBox.dispose();
         fileBar.cancel();

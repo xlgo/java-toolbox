@@ -148,6 +148,27 @@ public final class SimpleEval {
                 return Math.sqrt(arguments(name, 1)[0]);
             case "abs":
                 return Math.abs(arguments(name, 1)[0]);
+            case "sin":
+                return Math.sin(arguments(name, 1)[0]);
+            case "cos":
+                return Math.cos(arguments(name, 1)[0]);
+            case "tan":
+                return Math.tan(arguments(name, 1)[0]);
+            case "ln":
+                return Math.log(arguments(name, 1)[0]);
+            case "log10":
+                return Math.log10(arguments(name, 1)[0]);
+            case "fact": {
+                double n = arguments(name, 1)[0];
+                if (!Double.isFinite(n) || n != Math.rint(n) || n < 0 || n > 20) {
+                    throw new IllegalArgumentException("fact argument must be an integer in [0, 20]");
+                }
+                long r = 1;
+                for (int i = 2; i <= (int) n; i++) {
+                    r *= i;
+                }
+                return r;
+            }
             case "pow": {
                 double[] args = arguments(name, 2);
                 return Math.pow(args[0], args[1]);

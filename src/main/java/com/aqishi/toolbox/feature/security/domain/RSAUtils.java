@@ -42,15 +42,22 @@ public final class RSAUtils {
     }
 
     /**
-     * 公钥加密 (使用 RSA/ECB/PKCS1Padding)
+     * 公钥加密 (默认使用 RSA/ECB/PKCS1Padding)
      */
     public static String encrypt(String plainText, String publicKeyBase64) throws Exception {
+        return encrypt(plainText, publicKeyBase64, "RSA/ECB/PKCS1Padding");
+    }
+
+    /**
+     * 公钥加密（指定填充方案，如 RSA/ECB/PKCS1Padding 或 RSA/ECB/OAEPWithSHA-256AndMGF1Padding）
+     */
+    public static String encrypt(String plainText, String publicKeyBase64, String transformation) throws Exception {
         byte[] keyBytes = Base64.getDecoder().decode(publicKeyBase64.trim());
         X509EncodedKeySpec spec = new X509EncodedKeySpec(keyBytes);
         KeyFactory kf = KeyFactory.getInstance("RSA");
         PublicKey pubKey = kf.generatePublic(spec);
 
-        Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        Cipher cipher = Cipher.getInstance(transformation == null || transformation.isBlank() ? "RSA/ECB/PKCS1Padding" : transformation);
         cipher.init(Cipher.ENCRYPT_MODE, pubKey);
 
         byte[] plainBytes = plainText.getBytes(StandardCharsets.UTF_8);
@@ -59,15 +66,22 @@ public final class RSAUtils {
     }
 
     /**
-     * 私钥解密 (使用 RSA/ECB/PKCS1Padding)
+     * 私钥解密 (默认使用 RSA/ECB/PKCS1Padding)
      */
     public static String decrypt(String cipherTextBase64, String privateKeyBase64) throws Exception {
+        return decrypt(cipherTextBase64, privateKeyBase64, "RSA/ECB/PKCS1Padding");
+    }
+
+    /**
+     * 私钥解密（指定填充方案）
+     */
+    public static String decrypt(String cipherTextBase64, String privateKeyBase64, String transformation) throws Exception {
         byte[] keyBytes = Base64.getDecoder().decode(privateKeyBase64.trim());
         PKCS8EncodedKeySpec spec = new PKCS8EncodedKeySpec(keyBytes);
         KeyFactory kf = KeyFactory.getInstance("RSA");
         PrivateKey priKey = kf.generatePrivate(spec);
 
-        Cipher cipher = Cipher.getInstance("RSA/ECB/PKCS1Padding");
+        Cipher cipher = Cipher.getInstance(transformation == null || transformation.isBlank() ? "RSA/ECB/PKCS1Padding" : transformation);
         cipher.init(Cipher.DECRYPT_MODE, priKey);
 
         byte[] cipherBytes = Base64.getDecoder().decode(cipherTextBase64.trim());

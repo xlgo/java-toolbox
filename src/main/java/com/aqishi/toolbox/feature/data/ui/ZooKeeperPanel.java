@@ -1,20 +1,16 @@
 package com.aqishi.toolbox.feature.data.ui;
 
-import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.network.ssh.domain.RemoteEndpoint;
-import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.domain.SshConnectionConfig;
+import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.infra.SshTunnelBridge;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.FormGrid;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.kit.*;
+import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.JsonFormatter;
 import com.aqishi.toolbox.util.UIUtils;
 import org.apache.zookeeper.CreateMode;
 import org.apache.zookeeper.WatchedEvent;
@@ -24,6 +20,8 @@ import org.apache.zookeeper.ZooKeeper;
 import org.apache.zookeeper.data.Stat;
 
 import javax.swing.*;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.event.TreeSelectionEvent;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
@@ -32,8 +30,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** ZooKeeper node browser and editor with optional SSH local forwarding. */
 public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
@@ -43,9 +43,12 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
     private JCheckBox useSshCheck;
     private JComboBox<SshConnectionConfig> sshCombo;
     private Card connectionCard;
+    private Badges.BadgeLabel statusBadge;
     private JButton connectBtn;
     private JLabel statusLabel;
+    private StatusStrip statusStrip;
 
+    private JTextField treeSearchField;
     private JTree nodeTree;
     private DefaultTreeModel treeModel;
     private JTextField pathField;
@@ -63,8 +66,10 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
     private volatile boolean connected;
     private volatile boolean closed;
     private volatile List<SshTunnelBridge.BridgeResult> activeSshBridges = new ArrayList<>();
-    private final java.util.concurrent.atomic.AtomicLong connectGeneration = new java.util.concurrent.atomic.AtomicLong();
+    private final AtomicLong connectGeneration = new AtomicLong();
+    private final AtomicLong dataGeneration = new AtomicLong();
     private final Runnable sshChanges = this::refreshSshConfigs;
+    private List<String> lastRootChildren = List.of();
 
     public ZooKeeperPanel() {
         super(ToolCatalog.ZOOKEEPER_MANAGEMENT);
@@ -72,9 +77,19 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
     @Override
     protected JComponent build() {
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("data.kit.disconnected"));
+        statusLabel = Fields.caption(I18n.get("data.kit.disconnected"));
+        statusLabel.setVisible(false);
+
         JPanel root = Layouts.page();
         root.add(buildConnectionCard(), BorderLayout.NORTH);
-        root.add(Layouts.splitHorizontal(buildTreeCard(), buildDataCard(), 0.32), BorderLayout.CENTER);
+        root.add(Layouts.splitHorizontal(buildTreeCard(), buildDataCard(), 0.34, 0.32), BorderLayout.CENTER);
+        JPanel south = Layouts.box();
+        south.add(statusLabel, BorderLayout.WEST);
+        south.add(statusStrip, BorderLayout.CENTER);
+        root.add(south, BorderLayout.SOUTH);
+
         setConnectionInputsEnabled(true);
         return root;
     }
@@ -82,6 +97,7 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
     private Card buildConnectionCard() {
         serversField = Fields.mono("127.0.0.1:2181");
         timeoutSpinner = Fields.spinner(15000, 2000, 60000, 1000);
+        statusBadge = Badges.neutral(I18n.get("data.kit.disconnected"));
         connectBtn = Buttons.primary("连接");
         connectBtn.addActionListener(e -> toggleConnection());
 
@@ -101,20 +117,24 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
         FormGrid form = new FormGrid();
         form.row("连接地址:", serversField);
-        form.row("会话超时:", Layouts.wrapRow(timeoutSpinner, Fields.caption("毫秒")));
+        form.row("会话超时:", Layouts.wrapRow(timeoutSpinner, Fields.caption("ms")));
         form.row("SSH 隧道:", sshRow);
 
-        JPanel body = Layouts.box();
-        body.add(form, BorderLayout.CENTER);
-        connectionCard = Card.titled("ZooKeeper 连接").setCollapsible(true);
-        connectionCard.setContent(body);
+        connectionCard = Card.titled(getLabel()).setCollapsible(true);
+        connectionCard.addHeaderAction(statusBadge);
         connectionCard.addHeaderAction(connectBtn);
-        statusLabel = Fields.caption("未连接");
-        connectionCard.setFooter(statusLabel);
+        connectionCard.setContent(form);
         return connectionCard;
     }
 
     private Card buildTreeCard() {
+        treeSearchField = Fields.text("", I18n.get("network.kit.filterPlaceholder"));
+        treeSearchField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { applyTreeFilter(); }
+            @Override public void removeUpdate(DocumentEvent e) { applyTreeFilter(); }
+            @Override public void changedUpdate(DocumentEvent e) { applyTreeFilter(); }
+        });
+
         DefaultMutableTreeNode root = new DefaultMutableTreeNode(new NodeRef("/"));
         treeModel = new DefaultTreeModel(root);
         nodeTree = new JTree(treeModel);
@@ -130,10 +150,12 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
         deleteBtn = Buttons.danger("删除节点");
         deleteBtn.addActionListener(e -> deleteNode());
 
-        JPanel toolbar = Layouts.wrapRow(refreshBtn, createBtn, deleteBtn);
+        JPanel top = Layouts.stack(Tokens.SPACE_XS,
+                Layouts.wrapRow(Tokens.SPACE_XS, Tokens.SPACE_XS, refreshBtn, createBtn, deleteBtn),
+                treeSearchField);
         Card card = Card.flush("节点树");
         JPanel content = Layouts.box(0, Tokens.SPACE_SM);
-        content.add(toolbar, BorderLayout.NORTH);
+        content.add(top, BorderLayout.NORTH);
         content.add(Fields.scroll(nodeTree), BorderLayout.CENTER);
         card.setContent(content);
         return card;
@@ -141,11 +163,23 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
     private Card buildDataCard() {
         pathField = Fields.mono("");
-        pathField.setEditable(false);
+        pathField.setEditable(true);
+        pathField.addActionListener(e -> jumpToTypedPath());
         versionLabel = Fields.caption("未选择节点");
         dataArea = Fields.area(16, 60);
         saveDataBtn = Buttons.primary("保存数据");
         saveDataBtn.addActionListener(e -> saveNodeData());
+
+        JButton beautifyBtn = Buttons.secondary(I18n.get("network.kit.beautify"));
+        beautifyBtn.addActionListener(e -> {
+            try {
+                dataArea.setText(JsonFormatter.pretty(dataArea.getText()));
+            } catch (Exception ex) {
+                setStatus(StatusStrip.Level.WARN, safeMessage(ex));
+            }
+        });
+        JButton copyBtn = Buttons.secondary(I18n.get("devtools.copy"));
+        Buttons.bindCopy(copyBtn, dataArea::getText, statusStrip);
 
         JPanel pathRow = Layouts.box(Tokens.SPACE_MD, 0);
         pathRow.add(pathField, BorderLayout.CENTER);
@@ -153,12 +187,38 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
         JPanel content = Layouts.box(0, Tokens.SPACE_SM);
         content.add(pathRow, BorderLayout.NORTH);
-        content.add(Fields.scrollBoxed(dataArea), BorderLayout.CENTER);
+        content.add(CodeEditor.wrap(dataArea), BorderLayout.CENTER);
 
         Card card = Card.titled("节点数据");
         card.setContent(content);
+        card.addHeaderAction(copyBtn);
+        card.addHeaderAction(beautifyBtn);
         card.addHeaderAction(saveDataBtn);
         return card;
+    }
+
+    private void jumpToTypedPath() {
+        if (!connected) {
+            return;
+        }
+        String typed = pathField.getText().trim();
+        if (typed.isEmpty()) {
+            typed = "/";
+        }
+        if (!typed.startsWith("/")) {
+            typed = "/" + typed;
+        }
+        pathField.setText(typed);
+        loadNodeData(typed);
+    }
+
+    private void setStatus(StatusStrip.Level level, String text) {
+        if (statusLabel != null) {
+            statusLabel.setText(text);
+        }
+        if (statusStrip != null) {
+            statusStrip.setStatus(level, text);
+        }
     }
 
     private void toggleConnection() {
@@ -175,18 +235,19 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
         final boolean sshEnabled = useSshCheck.isSelected();
         final SshConnectionConfig sshConfig = (SshConnectionConfig) sshCombo.getSelectedItem();
         if (rawServers.isEmpty()) {
-            UIUtils.error(getView(), "请输入 ZooKeeper 连接地址");
+            setStatus(StatusStrip.Level.WARN, "ZooKeeper endpoint empty");
             return;
         }
         if (sshEnabled && sshConfig == null) {
-            UIUtils.error(getView(), "请选择用于隧道的 SSH 服务器配置");
+            setStatus(StatusStrip.Level.WARN, "SSH config required");
             return;
         }
 
         closeConnection();
         final long gen = connectGeneration.incrementAndGet();
         connectBtn.setEnabled(false);
-        statusLabel.setText("正在连接...");
+        statusBadge.setBadge("Connecting...", Badges.Tone.WARNING);
+        setStatus(StatusStrip.Level.INFO, "正在连接...");
 
         new SwingWorker<ConnectionResult, Void>() {
             @Override
@@ -221,10 +282,10 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
                         SwingUtilities.invokeLater(() -> updateWatcherStatus(event));
                     });
                     if (!connectedLatch.await(Math.max(15000L, sessionTimeout + 5000L), TimeUnit.MILLISECONDS)) {
-                        throw new IllegalStateException("ZooKeeper 连接超时");
+                        throw new IllegalStateException("ZooKeeper timeout");
                     }
                     if (!Watcher.Event.KeeperState.SyncConnected.name().equals(state[0])) {
-                        throw new IllegalStateException("ZooKeeper 会话未建立: " + state[0]);
+                        throw new IllegalStateException("ZooKeeper state: " + state[0]);
                     }
                     return new ConnectionResult(client, bridges);
                 } catch (Exception error) {
@@ -251,7 +312,8 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
                     setConnectionInputsEnabled(false);
                     connectBtn.setText("断开");
                     connectBtn.setEnabled(true);
-                    statusLabel.setText(sshEnabled ? "已连接（SSH 隧道）" : "已连接");
+                    statusBadge.setBadge(I18n.get("data.kit.connected"), Badges.Tone.SUCCESS);
+                    setStatus(StatusStrip.Level.SUCCESS, sshEnabled ? "已连接（SSH 隧道）" : "已连接");
                     if (connectionCard != null && !connectionCard.isCollapsed()) connectionCard.setCollapsed(true);
                     refreshRoot();
                 } catch (Exception error) {
@@ -262,8 +324,8 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
                     connectBtn.setText("连接");
                     connectBtn.setEnabled(true);
                     setConnectionInputsEnabled(true);
-                    statusLabel.setText("连接失败");
-                    UIUtils.error(getView(), "连接 ZooKeeper 失败:\n" + safeMessage(error));
+                    statusBadge.setBadge(I18n.get("data.kit.disconnected"), Badges.Tone.DANGER);
+                    setStatus(StatusStrip.Level.ERROR, safeMessage(error));
                 }
             }
         }.execute();
@@ -271,7 +333,7 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
     private void updateWatcherStatus(WatchedEvent event) {
         if (connected) {
-            statusLabel.setText("会话状态: " + event.getState());
+            setStatus(StatusStrip.Level.INFO, "State: " + event.getState());
         }
     }
 
@@ -281,7 +343,9 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
         setConnectionInputsEnabled(true);
         connectBtn.setText("连接");
         connectBtn.setEnabled(true);
-        statusLabel.setText("未连接");
+        statusBadge.setBadge(I18n.get("data.kit.disconnected"), Badges.Tone.NEUTRAL);
+        setStatus(StatusStrip.Level.NEUTRAL, I18n.get("data.kit.disconnected"));
+        lastRootChildren = List.of();
         resetTree();
         pathField.setText("");
         versionLabel.setText("未选择节点");
@@ -290,6 +354,7 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
     private void closeConnection() {
         connectGeneration.incrementAndGet();
+        dataGeneration.incrementAndGet();
         ZooKeeper client = zooKeeper;
         zooKeeper = null;
         connected = false;
@@ -340,12 +405,29 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
         refreshChildren(selected, true);
     }
 
+    private void applyTreeFilter() {
+        if (!connected || treeModel == null) {
+            return;
+        }
+        String kw = treeSearchField == null ? ""
+                : treeSearchField.getText().trim().toLowerCase(Locale.ROOT);
+        DefaultMutableTreeNode root = (DefaultMutableTreeNode) treeModel.getRoot();
+        root.removeAllChildren();
+        for (String child : lastRootChildren) {
+            if (kw.isEmpty() || child.toLowerCase(Locale.ROOT).contains(kw)) {
+                root.add(new DefaultMutableTreeNode(new NodeRef(childPath("/", child))));
+            }
+        }
+        treeModel.reload(root);
+    }
+
     private void refreshChildren(DefaultMutableTreeNode treeNode, boolean showStatus) {
         ZooKeeper client = zooKeeper;
         NodeRef ref = nodeRef(treeNode);
         if (!connected || client == null || ref == null) return;
-        if (showStatus) statusLabel.setText("正在刷新 " + ref.path + " ...");
+        if (showStatus) setStatus(StatusStrip.Level.INFO, ref.path);
         final DefaultMutableTreeNode targetNode = treeNode;
+        final long gen = connectGeneration.get();
         new SwingWorker<List<String>, Void>() {
             @Override
             protected List<String> doInBackground() throws Exception {
@@ -354,17 +436,28 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
             @Override
             protected void done() {
+                if (closed || !connected || gen != connectGeneration.get()) return;
                 try {
                     List<String> children = get();
                     Collections.sort(children);
+                    if ("/".equals(ref.path)) {
+                        lastRootChildren = List.copyOf(children);
+                    }
+                    String kw = ("/".equals(ref.path) && treeSearchField != null)
+                            ? treeSearchField.getText().trim().toLowerCase(Locale.ROOT)
+                            : "";
                     targetNode.removeAllChildren();
                     for (String child : children) {
-                        targetNode.add(new DefaultMutableTreeNode(new NodeRef(childPath(ref.path, child))));
+                        if (kw.isEmpty() || child.toLowerCase(Locale.ROOT).contains(kw)) {
+                            targetNode.add(new DefaultMutableTreeNode(new NodeRef(childPath(ref.path, child))));
+                        }
                     }
                     treeModel.reload(targetNode);
-                    if (showStatus) statusLabel.setText("已刷新 " + ref.path + "，共 " + children.size() + " 个子节点");
+                    if (showStatus) {
+                        setStatus(StatusStrip.Level.SUCCESS, ref.path + " (" + children.size() + ")");
+                    }
                 } catch (Exception error) {
-                    statusLabel.setText("刷新失败: " + safeMessage(error));
+                    setStatus(StatusStrip.Level.ERROR, safeMessage(error));
                 }
             }
         }.execute();
@@ -382,39 +475,46 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
     private void loadNodeData(String path) {
         ZooKeeper client = zooKeeper;
         if (!connected || client == null) return;
+        final long ticket = dataGeneration.incrementAndGet();
         new SwingWorker<NodeData, Void>() {
             @Override
             protected NodeData doInBackground() throws Exception {
                 Stat stat = new Stat();
                 byte[] data = client.getData(path, false, stat);
-                return new NodeData(data, stat.getVersion());
+                return new NodeData(data, stat);
             }
 
             @Override
             protected void done() {
+                if (closed || ticket != dataGeneration.get()) return;
                 try {
                     NodeData nodeData = get();
                     if (path.equals(pathField.getText())) {
                         loadedPath = path;
-                        loadedVersion = nodeData.version;
-                        // 非 UTF-8 的二进制数据按文本显示再写回就会被损坏：只读展示十六进制，禁止保存。
+                        loadedVersion = nodeData.stat.getVersion();
+                        String meta = "v" + nodeData.stat.getVersion()
+                                + " | " + nodeData.stat.getDataLength() + " B"
+                                + " | children: " + nodeData.stat.getNumChildren()
+                                + (nodeData.stat.getEphemeralOwner() != 0 ? " | EPHEMERAL" : "");
                         String text = decodeUtf8Strict(nodeData.data);
                         if (text == null) {
                             dataArea.setText(com.aqishi.toolbox.util.Hex.toHex(nodeData.data));
                             dataArea.setEditable(false);
                             saveDataBtn.setEnabled(false);
-                            versionLabel.setText(I18n.get("tool.zookeeper.binaryReadOnly", String.valueOf(nodeData.version)));
+                            versionLabel.setText(I18n.get("tool.zookeeper.binaryReadOnly", meta));
                         } else {
                             dataArea.setText(text);
                             dataArea.setEditable(true);
                             saveDataBtn.setEnabled(true);
-                            versionLabel.setText("version: " + nodeData.version);
+                            versionLabel.setText(meta);
                         }
+                        dataArea.setCaretPosition(0);
                     }
                 } catch (Exception error) {
                     if (path.equals(pathField.getText())) {
                         dataArea.setText("");
-                        versionLabel.setText("读取失败");
+                        versionLabel.setText("Error");
+                        setStatus(StatusStrip.Level.ERROR, safeMessage(error));
                     }
                 }
             }
@@ -425,14 +525,14 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
         DefaultMutableTreeNode selected = selectedTreeNode();
         NodeRef parent = nodeRef(selected);
         if (parent == null || !connected) return;
-        String name = UIUtils.input(getView(), "请输入子节点名称（不能包含 /）:", "");
+        String name = UIUtils.input(getView(), "Node Name:", "");
         if (name == null) return;
         name = name.trim();
         if (name.isEmpty() || name.contains("/")) {
-            UIUtils.error(getView(), "子节点名称不能为空且不能包含 / ");
+            setStatus(StatusStrip.Level.WARN, "Invalid node name");
             return;
         }
-        String data = UIUtils.input(getView(), "请输入节点数据（可留空）:", "");
+        String data = UIUtils.input(getView(), "Node Data:", "");
         if (data == null) return;
         String path = childPath(parent.path, name);
         ZooKeeper client = zooKeeper;
@@ -447,10 +547,10 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
             protected void done() {
                 try {
                     get();
-                    statusLabel.setText("节点已创建: " + path);
+                    setStatus(StatusStrip.Level.SUCCESS, path);
                     refreshChildren(selected, true);
                 } catch (Exception error) {
-                    UIUtils.error(getView(), "创建节点失败:\n" + safeMessage(error));
+                    setStatus(StatusStrip.Level.ERROR, safeMessage(error));
                 }
             }
         }.execute();
@@ -461,11 +561,10 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
         ZooKeeper client = zooKeeper;
         if (!connected || client == null || path.isEmpty()) return;
         if (!path.equals(loadedPath)) {
-            UIUtils.error(getView(), I18n.get("tool.zookeeper.notLoaded"));
+            setStatus(StatusStrip.Level.WARN, I18n.get("tool.zookeeper.notLoaded"));
             return;
         }
         String data = dataArea.getText();
-        // 带上读取时的版本号：期间若有人改过该节点，ZooKeeper 会拒绝写入，而不是悄悄覆盖对方的修改。
         int expectedVersion = loadedVersion;
         saveDataBtn.setEnabled(false);
         new SwingWorker<Void, Void>() {
@@ -480,13 +579,13 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
                 saveDataBtn.setEnabled(true);
                 try {
                     get();
-                    statusLabel.setText("节点数据已保存: " + path);
+                    setStatus(StatusStrip.Level.SUCCESS, I18n.get("data.kit.savedOk") + ": " + path);
                     loadNodeData(path);
                 } catch (Exception error) {
                     if (error.getCause() instanceof org.apache.zookeeper.KeeperException.BadVersionException) {
-                        UIUtils.error(getView(), I18n.get("tool.zookeeper.badVersion"));
+                        setStatus(StatusStrip.Level.ERROR, I18n.get("tool.zookeeper.badVersion"));
                     } else {
-                        UIUtils.error(getView(), "保存节点数据失败:\n" + safeMessage(error));
+                        setStatus(StatusStrip.Level.ERROR, safeMessage(error));
                     }
                 }
             }
@@ -498,17 +597,17 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
         NodeRef ref = nodeRef(selected);
         ZooKeeper client = zooKeeper;
         if (!connected || client == null || ref == null || "/".equals(ref.path)) {
-            UIUtils.info(getView(), "请选择要删除的非根节点");
+            setStatus(StatusStrip.Level.WARN, "Select non-root node");
             return;
         }
-        boolean confirm = UIUtils.confirm(getView(), "确认删除节点 " + ref.path + "？", "确认删除");
+        boolean confirm = UIUtils.confirm(getView(), "Delete " + ref.path + " ?", "Confirm");
         if (!confirm) return;
 
         new SwingWorker<Void, Void>() {
             @Override
             protected Void doInBackground() throws Exception {
                 List<String> children = client.getChildren(ref.path, false);
-                if (!children.isEmpty()) throw new IllegalStateException("节点包含子节点，请先删除子节点");
+                if (!children.isEmpty()) throw new IllegalStateException("Node has children");
                 client.delete(ref.path, -1);
                 return null;
             }
@@ -517,14 +616,14 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
             protected void done() {
                 try {
                     get();
-                    statusLabel.setText("节点已删除: " + ref.path);
+                    setStatus(StatusStrip.Level.SUCCESS, ref.path);
                     DefaultMutableTreeNode parent = (DefaultMutableTreeNode) selected.getParent();
                     if (parent != null) refreshChildren(parent, true);
                     pathField.setText("");
                     dataArea.setText("");
                     versionLabel.setText("未选择节点");
                 } catch (Exception error) {
-                    UIUtils.error(getView(), "删除节点失败:\n" + safeMessage(error));
+                    setStatus(StatusStrip.Level.ERROR, safeMessage(error));
                 }
             }
         }.execute();
@@ -640,11 +739,11 @@ public class ZooKeeperPanel extends ToolPanel implements ManagedResourceOwner {
 
     private static final class NodeData {
         private final byte[] data;
-        private final int version;
+        private final Stat stat;
 
-        private NodeData(byte[] data, int version) {
+        private NodeData(byte[] data, Stat stat) {
             this.data = data == null ? new byte[0] : data;
-            this.version = version;
+            this.stat = stat;
         }
     }
 

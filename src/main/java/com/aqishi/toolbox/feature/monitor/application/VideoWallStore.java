@@ -82,6 +82,10 @@ public final class VideoWallStore {
         return secrets;
     }
 
+    public Settings settings() {
+        return settings;
+    }
+
     /** 密码能否持久保存：只有保险库解锁时才能。 */
     public boolean canPersistSecrets() {
         return secrets.status() == SecretStore.Status.UNLOCKED;

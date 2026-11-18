@@ -49,16 +49,21 @@ public final class SqlFormatter {
     }
 
     public static String format(String sql) {
+        return format(sql, true, 2);
+    }
+
+    public static String format(String sql, boolean uppercaseKeywords, int indentSpaces) {
         if (sql == null || sql.trim().isEmpty()) {
             return "";
         }
+        String indent = " ".repeat(Math.max(1, indentSpaces));
         List<String> tokens = tokenize(sql);
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < tokens.size(); i++) {
             String token = tokens.get(i);
             String upper = token.toUpperCase(Locale.ROOT);
             boolean keyword = KEYWORDS.contains(upper);
-            String display = keyword ? upper : token;
+            String display = keyword ? (uppercaseKeywords ? upper : upper.toLowerCase(Locale.ROOT)) : token;
 
             if (keyword) {
                 String next = i + 1 < tokens.size() ? tokens.get(i + 1).toUpperCase(Locale.ROOT) : "";
@@ -72,7 +77,7 @@ public final class SqlFormatter {
                     newline(out);
                 } else if ("AND".equals(upper) || "OR".equals(upper)) {
                     newline(out);
-                    out.append("  ");
+                    out.append(indent);
                 }
             }
 

@@ -12,11 +12,13 @@ import com.aqishi.toolbox.feature.system.domain.ProcessKillPolicy;
 import com.aqishi.toolbox.feature.system.infra.PortProcessProbe;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
@@ -30,6 +32,11 @@ import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.awt.event.HierarchyEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -174,10 +181,11 @@ public class PortProcessPanel extends ToolPanel implements ManagedResourceOwner 
 
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.portprocess.label.port"), searchRow);
+        form.row(I18n.get("system.kit.port.quickPorts"), quickPortRow());
         form.row(I18n.get("tool.portprocess.label.options"), optionsRow);
         form.row(I18n.get("tool.portprocess.label.portFree"), freeRow);
 
-        Card card = Card.titled(I18n.get("tool.portprocess.card.query"),
+        Card card = Card.collapsible(I18n.get("tool.portprocess.card.query"),
                 I18n.get("tool.portprocess.card.query.subtitle"));
         card.setContent(form);
 
@@ -216,15 +224,28 @@ public class PortProcessPanel extends ToolPanel implements ManagedResourceOwner 
         return card;
     }
 
+    private JPanel quickPortRow() {
+        List<Component> chips = new ArrayList<>();
+        for (int port : new int[]{8080, 3306, 6379, 5432, 9200, 27017}) {
+            String s = String.valueOf(port);
+            JButton btn = Buttons.snug(s);
+            btn.addActionListener(e -> {
+                portField.setText(s);
+                find();
+            });
+            chips.add(btn);
+        }
+        return Layouts.wrapRow(chips.toArray(new Component[0]));
+    }
+
     // ==========================================
     // 表格
     // ==========================================
     private Card buildTableCard() {
         model = new PortTableModel();
         table = new JTable(model);
-        table.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
+        Tables.style(table);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        table.setFillsViewportHeight(true);
         sorter = new TableRowSorter<>(model);
         table.setRowSorter(sorter);
         table.getColumnModel().getColumn(PortTableModel.COL_PROTOCOL).setMaxWidth(70);
@@ -241,6 +262,7 @@ public class PortProcessPanel extends ToolPanel implements ManagedResourceOwner 
                 selectionChanged();
             }
         });
+        installTableContextMenu();
 
         Card card = Card.flush(I18n.get("tool.portprocess.card.table"));
         card.setContent(Fields.scroll(table));
@@ -611,6 +633,113 @@ public class PortProcessPanel extends ToolPanel implements ManagedResourceOwner 
                     entry.processName()));
         }
         setStatus(I18n.get("tool.portprocess.status.copied"), Tokens.success());
+    }
+
+    private void installTableContextMenu() {
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem copyPid = new JMenuItem(I18n.get("system.kit.port.copyPid"));
+        copyPid.addActionListener(e -> copySelected(true));
+        JMenuItem copyCmd = new JMenuItem(I18n.get("system.kit.port.copyCmd"));
+        copyCmd.addActionListener(e -> copyCommandLine());
+        JMenuItem openDir = new JMenuItem(I18n.get("system.kit.port.openDir"));
+        openDir.addActionListener(e -> openProcessDirectory());
+        JMenuItem kill = new JMenuItem(I18n.get("tool.portprocess.btn.kill"));
+        kill.addActionListener(e -> requestKill(false));
+        menu.add(copyPid);
+        menu.add(copyCmd);
+        menu.add(openDir);
+        menu.addSeparator();
+        menu.add(kill);
+
+        table.addMouseListener(new MouseAdapter() {
+            @Override public void mousePressed(MouseEvent e) { show(e); }
+            @Override public void mouseReleased(MouseEvent e) { show(e); }
+            private void show(MouseEvent e) {
+                if (!e.isPopupTrigger()) return;
+                int row = table.rowAtPoint(e.getPoint());
+                if (row >= 0) {
+                    table.setRowSelectionInterval(row, row);
+                    boolean hasPid = selectedEntry().map(PortEntry::hasPid).orElse(false);
+                    copyPid.setEnabled(hasPid);
+                    copyCmd.setEnabled(hasPid);
+                    openDir.setEnabled(hasPid);
+                    kill.setEnabled(hasPid && !killing);
+                    menu.show(e.getComponent(), e.getX(), e.getY());
+                }
+            }
+        });
+    }
+
+    private void copyCommandLine() {
+        Optional<PortEntry> sel = selectedEntry();
+        if (sel.isEmpty() || !sel.get().hasPid()) return;
+        ProcessDetails details = detailCache.get(sel.get().pid());
+        if (details != null && details.commandLine() != null && !details.commandLine().isBlank()) {
+            UIUtils.copyToClipboard(details.commandLine());
+            setStatus(I18n.get("tool.portprocess.status.copied"), Tokens.success());
+            return;
+        }
+        long pid = sel.get().pid();
+        new SwingWorker<ProcessDetails, Void>() {
+            @Override
+            protected ProcessDetails doInBackground() throws Exception {
+                return probe.withCommandLine(probe.basicDetails(pid));
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    ProcessDetails d = get();
+                    if (d != null && d.alive()) detailCache.put(pid, d);
+                    String cmd = d == null ? "" : (d.commandLine() != null && !d.commandLine().isBlank() ? d.commandLine() : d.executable());
+                    if (cmd != null && !cmd.isBlank()) {
+                        UIUtils.copyToClipboard(cmd);
+                        setStatus(I18n.get("tool.portprocess.status.copied"), Tokens.success());
+                    }
+                } catch (Exception ex) {
+                    setStatus(Errors.describeRoot(ex), Tokens.warning());
+                }
+            }
+        }.execute();
+    }
+
+    private void openProcessDirectory() {
+        Optional<PortEntry> sel = selectedEntry();
+        if (sel.isEmpty() || !sel.get().hasPid()) return;
+        long pid = sel.get().pid();
+        ProcessDetails cached = detailCache.get(pid);
+        Runnable opener = () -> {
+            ProcessDetails d = detailCache.get(pid);
+            String exe = d != null ? d.executable() : null;
+            if (exe == null || exe.isBlank()) {
+                setStatus(I18n.get("tool.portprocess.detail.unavailable"), Tokens.warning());
+                return;
+            }
+            File parent = new File(exe).getParentFile();
+            if (parent != null && parent.isDirectory() && Desktop.isDesktopSupported()) {
+                try {
+                    Desktop.getDesktop().open(parent);
+                } catch (Exception ex) {
+                    setStatus(Errors.describeRoot(ex), Tokens.warning());
+                }
+            }
+        };
+        if (cached != null) {
+            opener.run();
+        } else {
+            new SwingWorker<ProcessDetails, Void>() {
+                @Override protected ProcessDetails doInBackground() { return probe.basicDetails(pid); }
+                @Override protected void done() {
+                    try {
+                        ProcessDetails d = get();
+                        if (d != null && d.alive()) detailCache.put(pid, d);
+                        opener.run();
+                    } catch (Exception ex) {
+                        setStatus(Errors.describeRoot(ex), Tokens.warning());
+                    }
+                }
+            }.execute();
+        }
     }
 
     private void updateActions() {

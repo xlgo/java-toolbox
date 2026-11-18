@@ -5,16 +5,18 @@ import com.aqishi.toolbox.feature.network.application.OpenApiRequestExecutor;
 import com.aqishi.toolbox.feature.network.domain.GraphQLRequest;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.FormatUtils;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.Json;
-import com.aqishi.toolbox.util.UIUtils;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -24,8 +26,8 @@ import java.util.Map;
 /**
  * GraphQL 调试客户端与 Schema 内省工作台。
  *
- * <p>支持原生 GraphQL Query 与 JSON 变量分离编辑、自定义请求头、
- * 一键 Schema 内省解析，以及响应美化与耗时统计。</p>
+ * <p>采用惰性组件构建，Query 与 Variables/Headers 同屏对照编辑，支持 Bearer Token 快捷鉴权、
+ * {@code Ctrl+Enter} 快捷键执行及非模态状态反馈。</p>
  */
 public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwner {
 
@@ -48,23 +50,23 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
             """;
     private static final String SAMPLE_VARIABLES = "{\n  \"code\": \"CN\"\n}";
 
-    private final JTextField urlField = Fields.text(SAMPLE_URL);
-    private final JComboBox<String> methodCombo = Fields.combo(new String[]{"POST", "GET"}, 80);
+    private JTextField urlField;
+    private JComboBox<String> methodCombo;
+    private JTextField tokenField;
+    private JTextArea queryArea;
+    private JTextArea variablesArea;
+    private JTextArea headersArea;
 
-    private final JTextArea queryArea = Fields.area(10, 40);
-    private final JTextArea variablesArea = Fields.area(6, 40);
-    private final JTextArea headersArea = Fields.area(6, 40);
+    private JTextArea responseArea;
+    private JTextArea respHeadersArea;
+    private JTextArea schemaArea;
 
-    private final JTextArea responseArea = Fields.output(12, 45);
-    private final JTextArea respHeadersArea = Fields.output(12, 45);
-    private final JTextArea schemaArea = Fields.output(12, 45);
-
-    private final JButton sendBtn = Buttons.primary(I18n.get("graphql.send"));
-    private final JButton cancelBtn = Buttons.secondary(I18n.get("devtools.cancel"));
-    private final JButton introspectBtn = Buttons.secondary(I18n.get("graphql.introspect"));
-    private final JLabel statusLabel = Fields.caption(" ");
-
-    private final JTabbedPane responseTabs = new JTabbedPane();
+    private JButton sendBtn;
+    private JButton cancelBtn;
+    private JButton introspectBtn;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
+    private JTabbedPane responseTabs;
 
     private SwingWorker<?, ?> currentWorker;
 
@@ -75,59 +77,103 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("graphql.hint"));
 
-        // 顶部地址栏
-        JPanel addressBar = Layouts.box(Tokens.SPACE_SM, 0);
-        addressBar.add(methodCombo, BorderLayout.WEST);
-        addressBar.add(urlField, BorderLayout.CENTER);
-        addressBar.add(Layouts.wrapRow(introspectBtn, cancelBtn, sendBtn), BorderLayout.EAST);
+        urlField = Fields.mono(SAMPLE_URL);
+        methodCombo = Fields.combo(new String[]{"POST", "GET"}, 86);
+        tokenField = Fields.mono("");
+        tokenField.putClientProperty("JTextField.placeholderText", I18n.get("network.kit.authToken") + "...");
 
-        // 请求区域 Tabs
-        JTabbedPane requestTabs = new JTabbedPane();
-        requestTabs.addTab(I18n.get("graphql.tab.query"), Fields.scroll(queryArea));
-        requestTabs.addTab(I18n.get("graphql.tab.variables"), Fields.scroll(variablesArea));
-        requestTabs.addTab(I18n.get("graphql.tab.headers"), Fields.scroll(headersArea));
+        sendBtn = Buttons.primary(I18n.get("graphql.send"), WorkbenchIcons.play());
+        cancelBtn = Buttons.ghost(I18n.get("devtools.cancel"), WorkbenchIcons.stop());
+        cancelBtn.setEnabled(false);
+        introspectBtn = Buttons.secondary(I18n.get("graphql.introspect"));
 
-        Card requestCard = Card.flush(I18n.get("graphql.section.request"));
-        requestCard.setContent(requestTabs);
-        requestCard.setMinimumSize(new Dimension(200, 160));
+        JPanel endpointRow = Layouts.box(Tokens.SPACE_SM, 0);
+        endpointRow.add(methodCombo, BorderLayout.WEST);
+        endpointRow.add(urlField, BorderLayout.CENTER);
 
-        // 响应区域 Tabs
-        responseTabs.addTab(I18n.get("graphql.tab.response"), Fields.scroll(responseArea));
-        responseTabs.addTab(I18n.get("graphql.tab.respHeaders"), Fields.scroll(respHeadersArea));
-        responseTabs.addTab(I18n.get("graphql.tab.schema"), Fields.scroll(schemaArea));
+        FormGrid endpointForm = new FormGrid();
+        endpointForm.row("Endpoint", endpointRow);
+        endpointForm.row(I18n.get("network.kit.authToken"), tokenField);
+
+        Card endpointCard = Card.collapsible(I18n.get("graphql.section.request"));
+        endpointCard.addHeaderAction(introspectBtn);
+        endpointCard.addHeaderAction(cancelBtn);
+        endpointCard.addHeaderAction(sendBtn);
+        endpointCard.setContent(endpointForm);
+
+        queryArea = Fields.area(10, 40);
+        variablesArea = Fields.area(6, 30);
+        headersArea = Fields.area(6, 30);
+
+        JTabbedPane sideRequestTabs = new JTabbedPane();
+        sideRequestTabs.addTab(I18n.get("graphql.tab.variables"), CodeEditor.wrap(variablesArea, true));
+        sideRequestTabs.addTab(I18n.get("graphql.tab.headers"), CodeEditor.wrap(headersArea, false));
+
+        Card queryCard = Card.flush(I18n.get("graphql.tab.query"));
+        queryCard.setContent(CodeEditor.wrap(queryArea, true));
+        Card sideCard = Card.flush(I18n.get("graphql.tab.variables") + " / " + I18n.get("graphql.tab.headers"));
+        sideCard.setContent(sideRequestTabs);
+        JSplitPane requestSplit = Layouts.splitHorizontal(queryCard, sideCard, 0.58, 0.58);
+        requestSplit.setMinimumSize(new Dimension(200, 150));
+
+        responseArea = Fields.output(12, 45);
+        respHeadersArea = Fields.output(12, 45);
+        schemaArea = Fields.output(12, 45);
+        responseTabs = new JTabbedPane();
+        responseTabs.addTab(I18n.get("graphql.tab.response"), CodeEditor.wrap(responseArea, true));
+        responseTabs.addTab(I18n.get("graphql.tab.respHeaders"), CodeEditor.wrap(respHeadersArea, false));
+        responseTabs.addTab(I18n.get("graphql.tab.schema"), CodeEditor.wrap(schemaArea, true));
+
+        statusBadge = Badges.neutral("IDLE");
+        JButton copyBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, () -> {
+            int sel = responseTabs.getSelectedIndex();
+            if (sel == 0) return responseArea.getText();
+            if (sel == 1) return respHeadersArea.getText();
+            return schemaArea.getText();
+        }, statusStrip);
 
         Card responseCard = Card.flush(I18n.get("graphql.section.response"));
-        responseCard.setContent(responseTabs);
-        JButton copyBtn = Buttons.snug(I18n.get("devtools.copy"));
-        copyBtn.addActionListener(e -> {
-            int sel = responseTabs.getSelectedIndex();
-            if (sel == 0) UIUtils.copyToClipboard(responseArea.getText());
-            else if (sel == 1) UIUtils.copyToClipboard(respHeadersArea.getText());
-            else UIUtils.copyToClipboard(schemaArea.getText());
-        });
+        responseCard.addHeaderStatus(statusBadge);
         responseCard.addHeaderAction(copyBtn);
-        responseCard.setMinimumSize(new Dimension(200, 160));
+        responseCard.setContent(responseTabs);
+        responseCard.setMinimumSize(new Dimension(200, 150));
 
-        Component centerSplit = Layouts.splitVertical(requestCard, responseCard, 0.45);
+        JSplitPane centerSplit = Layouts.splitVertical(requestSplit, responseCard, 0.45, 0.45);
 
-        // 底部状态栏
-        JPanel bottomBar = Layouts.box();
-        bottomBar.add(statusLabel, BorderLayout.WEST);
-        bottomBar.add(Fields.note(I18n.get("graphql.hint")), BorderLayout.EAST);
-
-        root.add(addressBar, BorderLayout.NORTH);
+        root.add(endpointCard, BorderLayout.NORTH);
         root.add(centerSplit, BorderLayout.CENTER);
-        root.add(bottomBar, BorderLayout.SOUTH);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        cancelBtn.setEnabled(false);
         sendBtn.addActionListener(e -> executeRequest(false));
+        urlField.addActionListener(e -> executeRequest(false));
         introspectBtn.addActionListener(e -> executeRequest(true));
         cancelBtn.addActionListener(e -> cancelCurrent());
 
+        int mask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        KeyStroke ctrlEnter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, mask);
+        Action runAction = new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                executeRequest(false);
+            }
+        };
+        for (JComponent comp : new JComponent[]{queryArea, variablesArea, headersArea, root}) {
+            comp.getInputMap(JComponent.WHEN_FOCUSED).put(ctrlEnter, "graphql.run");
+            comp.getActionMap().put("graphql.run", runAction);
+        }
+        root.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(ctrlEnter, "graphql.run");
+        root.getActionMap().put("graphql.run", runAction);
+
         queryArea.setText(SAMPLE_QUERY);
+        queryArea.setCaretPosition(0);
         variablesArea.setText(SAMPLE_VARIABLES);
+        variablesArea.setCaretPosition(0);
         headersArea.setText("Content-Type: application/json\n");
+        headersArea.setCaretPosition(0);
 
         return root;
     }
@@ -137,7 +183,7 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
 
         String url = urlField.getText().trim();
         if (url.isEmpty()) {
-            UIUtils.error(urlField, I18n.get("graphql.urlRequired"));
+            statusStrip.warn(I18n.get("graphql.urlRequired"));
             return;
         }
 
@@ -147,6 +193,10 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
         if (method == null) method = "POST";
 
         Map<String, String> headers = parseHeaders(headersArea.getText());
+        String token = tokenField == null ? "" : tokenField.getText().trim();
+        if (!token.isEmpty()) {
+            headers.putIfAbsent("Authorization", token.startsWith("Bearer ") ? token : "Bearer " + token);
+        }
         headers.putIfAbsent("Content-Type", "application/json");
         headers.putIfAbsent("Accept", "application/json");
 
@@ -154,7 +204,8 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
         sendBtn.setEnabled(false);
         introspectBtn.setEnabled(false);
         cancelBtn.setEnabled(true);
-        statusLabel.setText(I18n.get("devtools.working"));
+        statusBadge.setBadge("...", Badges.Tone.WARNING);
+        statusStrip.info(I18n.get("devtools.working"));
 
         currentWorker = new SwingWorker<OpenApiRequestExecutor.Response, Void>() {
             private long elapsedMs;
@@ -187,7 +238,8 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
             protected void done() {
                 try {
                     if (isCancelled()) {
-                        statusLabel.setText(I18n.get("devtools.cancelled"));
+                        statusBadge.setBadge("CANCELLED", Badges.Tone.NEUTRAL);
+                        statusStrip.neutral(I18n.get("devtools.cancelled"));
                         return;
                     }
 
@@ -198,18 +250,22 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
                     responseArea.setText(prettyBody);
                     responseArea.setCaretPosition(0);
 
-                    // 响应头
                     StringBuilder hb = new StringBuilder();
                     resp.headers().forEach((k, v) -> hb.append(k).append(": ").append(String.join(", ", v)).append("\n"));
                     respHeadersArea.setText(hb.toString());
 
-                    // 状态说明
                     int byteLen = rawBody.getBytes(StandardCharsets.UTF_8).length;
                     String statusText = String.format("Status: %d | Time: %d ms | Size: %s",
                             resp.status(), elapsedMs, FormatUtils.bytes(byteLen));
-                    statusLabel.setText(statusText);
+                    statusBadge.setBadge(String.valueOf(resp.status()),
+                            resp.status() >= 200 && resp.status() < 400 ? Badges.Tone.SUCCESS
+                                    : resp.status() >= 500 ? Badges.Tone.DANGER : Badges.Tone.WARNING);
+                    if (resp.status() >= 200 && resp.status() < 400) {
+                        statusStrip.success(statusText);
+                    } else {
+                        statusStrip.warn(statusText);
+                    }
 
-                    // 若是内省请求，自动解析 Schema 概览并切换至 Schema Tab
                     if (isIntrospection) {
                         String summary = GraphQLRequest.summarizeIntrospection(rawBody);
                         schemaArea.setText(summary);
@@ -219,8 +275,10 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
                         responseTabs.setSelectedIndex(0);
                     }
                 } catch (Exception err) {
-                    statusLabel.setText(Errors.describeRoot(err));
-                    responseArea.setText(Errors.describeRoot(err));
+                    String errMsg = Errors.describeRoot(err);
+                    statusBadge.setBadge("ERR", Badges.Tone.DANGER);
+                    statusStrip.error(errMsg);
+                    responseArea.setText(errMsg);
                 } finally {
                     currentWorker = null;
                     sendBtn.setEnabled(true);

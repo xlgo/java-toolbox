@@ -11,6 +11,7 @@ import com.aqishi.toolbox.feature.diagram.domain.FlowNode;
 import com.aqishi.toolbox.feature.diagram.domain.NodeDto;
 import com.aqishi.toolbox.feature.diagram.domain.PointDto;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
@@ -18,7 +19,9 @@ import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
 import javax.imageio.ImageIO;
@@ -129,6 +132,8 @@ public class FlowchartPanel extends ToolPanel {
     String dragStartState = null;
     private JButton undoBtn;
     private JButton redoBtn;
+    private StatusStrip statusStrip;
+    private String clipboardNodesJson;
 
     // 缩放因子
     double zoomFactor = 1.0;
@@ -175,7 +180,6 @@ public class FlowchartPanel extends ToolPanel {
 
     public FlowchartPanel() {
         super(ToolCatalog.FLOWCHART);
-        initDefaultDiagram();
     }
 
     private void initDefaultDiagram() {
@@ -212,34 +216,34 @@ public class FlowchartPanel extends ToolPanel {
 
         // 1. 基础流程
         JPanel flowGrid = shapeGrid();
-        flowGrid.add(new ShapeDragLabel("🟢", "起止框", TYPE_START_END));
-        flowGrid.add(new ShapeDragLabel("🟦", "步骤框", TYPE_PROCESS));
-        flowGrid.add(new ShapeDragLabel("🔶", "判定框", TYPE_DECISION));
-        flowGrid.add(new ShapeDragLabel("▱", "数据框", TYPE_DATA));
-        flowGrid.add(new ShapeDragLabel("♊", "预设子过程", TYPE_PREDEFINED));
-        flowGrid.add(new ShapeDragLabel("🔘", "终结符/起止", TYPE_TERMINATOR));
-        flowGrid.add(new ShapeDragLabel("⛛", "离页连接符", TYPE_OFF_PAGE_CONNECTOR));
+        flowGrid.add(new ShapeDragLabel("起止框", TYPE_START_END));
+        flowGrid.add(new ShapeDragLabel("步骤框", TYPE_PROCESS));
+        flowGrid.add(new ShapeDragLabel("判定框", TYPE_DECISION));
+        flowGrid.add(new ShapeDragLabel("数据框", TYPE_DATA));
+        flowGrid.add(new ShapeDragLabel("预设子过程", TYPE_PREDEFINED));
+        flowGrid.add(new ShapeDragLabel("终结符/起止", TYPE_TERMINATOR));
+        flowGrid.add(new ShapeDragLabel("离页连接符", TYPE_OFF_PAGE_CONNECTOR));
         addAccordionGroup("基础流程", flowGrid, accordionPanel);
 
         // 2. 系统/数据
         JPanel sysGrid = shapeGrid();
-        sysGrid.add(new ShapeDragLabel("🛢️", "数据库", TYPE_DATABASE));
-        sysGrid.add(new ShapeDragLabel("☁️", "外部系统", TYPE_CLOUD));
-        sysGrid.add(new ShapeDragLabel("📑", "文档框", TYPE_DOCUMENT));
-        sysGrid.add(new ShapeDragLabel("⬡", "准备工作", TYPE_PREPARATION));
-        sysGrid.add(new ShapeDragLabel("⧄", "手工输入", TYPE_MANUAL_INPUT));
-        sysGrid.add(new ShapeDragLabel("⏳", "延时符", TYPE_DELAY));
-        sysGrid.add(new ShapeDragLabel("📺", "显示器", TYPE_DISPLAY));
-        sysGrid.add(new ShapeDragLabel("💾", "内部存储", TYPE_INTERNAL_STORAGE));
-        sysGrid.add(new ShapeDragLabel("🃏", "卡片登记", TYPE_CARD));
-        sysGrid.add(new ShapeDragLabel("💬", "注释文本", TYPE_ANNOTATION));
+        sysGrid.add(new ShapeDragLabel("数据库", TYPE_DATABASE));
+        sysGrid.add(new ShapeDragLabel("外部系统", TYPE_CLOUD));
+        sysGrid.add(new ShapeDragLabel("文档框", TYPE_DOCUMENT));
+        sysGrid.add(new ShapeDragLabel("准备工作", TYPE_PREPARATION));
+        sysGrid.add(new ShapeDragLabel("手工输入", TYPE_MANUAL_INPUT));
+        sysGrid.add(new ShapeDragLabel("延时符", TYPE_DELAY));
+        sysGrid.add(new ShapeDragLabel("显示器", TYPE_DISPLAY));
+        sysGrid.add(new ShapeDragLabel("内部存储", TYPE_INTERNAL_STORAGE));
+        sysGrid.add(new ShapeDragLabel("卡片登记", TYPE_CARD));
+        sysGrid.add(new ShapeDragLabel("注释文本", TYPE_ANNOTATION));
         addAccordionGroup("系统/数据", sysGrid, accordionPanel);
 
         // 3. 时序图组件
         JPanel seqGrid = shapeGrid();
-        seqGrid.add(new ShapeDragLabel("💈", "生命线", TYPE_LIFELINE));
-        seqGrid.add(new ShapeDragLabel("🧍", "角色线", TYPE_ACTOR));
-        seqGrid.add(new ShapeDragLabel("▮", "激活条", TYPE_ACTIVATION));
+        seqGrid.add(new ShapeDragLabel("生命线", TYPE_LIFELINE));
+        seqGrid.add(new ShapeDragLabel("角色线", TYPE_ACTOR));
+        seqGrid.add(new ShapeDragLabel("激活条", TYPE_ACTIVATION));
         addAccordionGroup("时序组件", seqGrid, accordionPanel);
 
         // 添加垂直胶水，使折叠时内容紧贴顶部，不被拉长拉高
@@ -265,30 +269,39 @@ public class FlowchartPanel extends ToolPanel {
         }
         ToolBarHelper helper = new ToolBarHelper();
 
-        JToggleButton selectBtn = helper.addToggle("选择/移动 (支持框选)", Mode.SELECT, "🖲️ 选择");
+        JToggleButton selectBtn = helper.addToggle("选择/移动 (支持框选)", Mode.SELECT, "选择");
         selectBtn.setSelected(true);
 
-        JToggleButton connectBtn = helper.addToggle("建立吸附连线", Mode.CONNECT, "🔗 建立连线");
+        JToggleButton connectBtn = helper.addToggle("建立吸附连线", Mode.CONNECT, "建立连线");
 
         // ===== 顶部动作条：左侧编辑动作，右侧文件动作，销毁性操作用 danger =====
-        JButton layoutBtn = Buttons.secondary("📐 自动排版");
+        JButton layoutBtn = Buttons.secondary("自动排版");
         layoutBtn.addActionListener(e -> autoLayout());
 
-        JButton clearBtn = Buttons.danger("🗑️ 清空");
+        JButton duplicateBtn = Buttons.secondary(I18n.get("diagram.kit.duplicate"), WorkbenchIcons.copy());
+        duplicateBtn.addActionListener(e -> duplicateSelected());
+
+        JButton alignLeftBtn = Buttons.ghost(I18n.get("diagram.kit.alignLeft"));
+        alignLeftBtn.addActionListener(e -> alignSelectedLeft());
+
+        JButton alignCenterBtn = Buttons.ghost(I18n.get("diagram.kit.alignCenter"));
+        alignCenterBtn.addActionListener(e -> alignSelectedCenterX());
+
+        JButton clearBtn = Buttons.danger("清空");
         clearBtn.addActionListener(e -> clearCanvas());
 
-        undoBtn = Buttons.secondary("↩️ 撤销");
+        undoBtn = Buttons.secondary("撤销");
         undoBtn.setToolTipText("撤销上一步操作 (Ctrl+Z)");
         undoBtn.setEnabled(false);
         undoBtn.addActionListener(e -> undo());
 
-        redoBtn = Buttons.secondary("↪️ 重做");
+        redoBtn = Buttons.secondary("重做");
         redoBtn.setToolTipText("重做上一步撤销的操作 (Ctrl+Y)");
         redoBtn.setEnabled(false);
         redoBtn.addActionListener(e -> redo());
 
         // 缩放是画布自身的显示状态，放画布卡片底部状态条，顺手给出快捷键提示
-        JButton zoomInBtn = snugButton("🔍+ 放大", Tokens.fontBody());
+        JButton zoomInBtn = snugButton("+", Tokens.fontBody());
         zoomInBtn.setToolTipText("放大画布 (Ctrl + Mouse Wheel Up / Ctrl + =)");
         zoomInBtn.addActionListener(e -> {
             zoomFactor = Math.min(3.0, zoomFactor + 0.1);
@@ -296,7 +309,7 @@ public class FlowchartPanel extends ToolPanel {
             canvasPanel.repaint();
         });
 
-        JButton zoomOutBtn = snugButton("🔍- 缩小", Tokens.fontBody());
+        JButton zoomOutBtn = snugButton("-", Tokens.fontBody());
         zoomOutBtn.setToolTipText("缩小画布 (Ctrl + Mouse Wheel Down / Ctrl + -)");
         zoomOutBtn.addActionListener(e -> {
             zoomFactor = Math.max(0.3, zoomFactor - 0.1);
@@ -312,14 +325,17 @@ public class FlowchartPanel extends ToolPanel {
             canvasPanel.repaint();
         });
 
-        JButton exportBtn = Buttons.primary("💾 导出图片");
+        JButton exportBtn = Buttons.primary("导出图片", WorkbenchIcons.download());
         exportBtn.addActionListener(e -> exportImage());
 
-        JButton importBtn = Buttons.secondary("📂 导入图表");
+        JButton importBtn = Buttons.secondary("导入图表", WorkbenchIcons.upload());
         importBtn.addActionListener(e -> importDiagram());
 
         ActionBar actions = new ActionBar();
         actions.left(layoutBtn);
+        actions.left(duplicateBtn);
+        actions.left(alignLeftBtn);
+        actions.left(alignCenterBtn);
         actions.left(undoBtn);
         actions.left(redoBtn);
         actions.right(clearBtn);
@@ -603,8 +619,30 @@ public class FlowchartPanel extends ToolPanel {
         canvasStatus.right(zoomResetBtn);
         canvasCard.setFooter(canvasStatus);
 
+        if (nodes.isEmpty()) {
+            initDefaultDiagram();
+        }
+        statusStrip = new StatusStrip();
         root.add(actions, BorderLayout.NORTH);
         root.add(workspace(shapesCard, canvasCard, propCard), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
+        int shortcutMask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_D, shortcutMask), "duplicateNodes");
+        root.getActionMap().put("duplicateNodes", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent evt) { duplicateSelected(); }
+        });
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_C, shortcutMask), "copyNodes");
+        root.getActionMap().put("copyNodes", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent evt) { copySelectedToClipboardBuffer(); }
+        });
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                .put(KeyStroke.getKeyStroke(KeyEvent.VK_V, shortcutMask), "pasteNodes");
+        root.getActionMap().put("pasteNodes", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent evt) { pasteClipboardBuffer(); }
+        });
 
         // 全局快捷键注册以支持撤销和重做 (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z)
         root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK), "undoAction");
@@ -1017,6 +1055,7 @@ public class FlowchartPanel extends ToolPanel {
                     saveState();
                     deserializeFromJson(json);
                     UIUtils.info(getView(), "导入成功，已恢复可编辑状态！");
+                    if (statusStrip != null) statusStrip.success(src.getName());
                 } else {
                     UIUtils.error(getView(), "导入失败：选择的文件不包含有效的图表编辑数据！");
                 }
@@ -1096,6 +1135,7 @@ public class FlowchartPanel extends ToolPanel {
                 }
 
                 UIUtils.info(getView(), "成功导出可再次编辑的高清图片！");
+                if (statusStrip != null) statusStrip.success(dest.getName());
             } catch (Exception e) {
                 UIUtils.error(getView(), "导出失败:\n" + e.getMessage());
             }
@@ -1107,6 +1147,9 @@ public class FlowchartPanel extends ToolPanel {
             String state = serializeToJson();
             if (undoStack.isEmpty() || !undoStack.peek().equals(state)) {
                 undoStack.push(state);
+                while (undoStack.size() > 50) {
+                    undoStack.remove(0);
+                }
                 redoStack.clear();
                 updateUndoRedoButtons();
             }
@@ -1284,18 +1327,124 @@ public class FlowchartPanel extends ToolPanel {
 
 
 
+    private void duplicateSelected() {
+        if (selectedNodes.isEmpty()) return;
+        saveState();
+        List<FlowNode> cloned = new ArrayList<>();
+        for (FlowNode n : selectedNodes) {
+            FlowNode copy = new FlowNode(n.type, "Node_" + UUID.randomUUID().toString().substring(0, 8),
+                    n.name, n.x + 24, n.y + 24);
+            copy.w = n.w;
+            copy.h = n.h;
+            copy.bgColor = n.bgColor;
+            copy.borderColor = n.borderColor;
+            copy.textColor = n.textColor;
+            copy.fontSize = n.fontSize;
+            copy.isBold = n.isBold;
+            copy.isDashedBorder = n.isDashedBorder;
+            copy.borderThickness = n.borderThickness;
+            nodes.add(copy);
+            cloned.add(copy);
+        }
+        selectedNodes.clear();
+        selectedNodes.addAll(cloned);
+        selectedNode = cloned.get(0);
+        selectedEdge = null;
+        adjustCanvasSize();
+        updatePropertyPanel();
+        canvasPanel.repaint();
+    }
+
+    private void copySelectedToClipboardBuffer() {
+        if (selectedNodes.isEmpty()) return;
+        try {
+            DiagramData partial = new DiagramData();
+            partial.nodes = new ArrayList<>();
+            partial.edges = new ArrayList<>();
+            for (FlowNode n : selectedNodes) {
+                NodeDto dto = new NodeDto();
+                dto.id = n.id; dto.type = n.type; dto.name = n.name;
+                dto.x = n.x; dto.y = n.y; dto.w = n.w; dto.h = n.h;
+                dto.bgColor = n.bgColor.getRGB(); dto.borderColor = n.borderColor.getRGB();
+                dto.textColor = n.textColor.getRGB(); dto.fontSize = n.fontSize;
+                dto.isBold = n.isBold; dto.isDashedBorder = n.isDashedBorder;
+                dto.borderThickness = n.borderThickness;
+                partial.nodes.add(dto);
+            }
+            clipboardNodesJson = Json.mapper().writeValueAsString(partial);
+        } catch (Exception ex) {
+            Errors.ignored("FlowchartPanel.copySelected", ex);
+        }
+    }
+
+    private void pasteClipboardBuffer() {
+        if (clipboardNodesJson == null || clipboardNodesJson.isEmpty()) return;
+        try {
+            DiagramData data = Json.mapper().readValue(clipboardNodesJson, DiagramData.class);
+            if (data.nodes == null || data.nodes.isEmpty()) return;
+            saveState();
+            List<FlowNode> pasted = new ArrayList<>();
+            for (NodeDto nd : data.nodes) {
+                FlowNode n = new FlowNode(nd.type, "Node_" + UUID.randomUUID().toString().substring(0, 8),
+                        nd.name, nd.x + 24, nd.y + 24);
+                n.w = nd.w; n.h = nd.h;
+                n.bgColor = new Color(nd.bgColor, true);
+                n.borderColor = new Color(nd.borderColor, true);
+                n.textColor = new Color(nd.textColor, true);
+                n.fontSize = nd.fontSize; n.isBold = nd.isBold;
+                n.isDashedBorder = nd.isDashedBorder; n.borderThickness = nd.borderThickness;
+                nodes.add(n);
+                pasted.add(n);
+            }
+            selectedNodes.clear();
+            selectedNodes.addAll(pasted);
+            selectedNode = pasted.get(0);
+            selectedEdge = null;
+            adjustCanvasSize();
+            updatePropertyPanel();
+            canvasPanel.repaint();
+        } catch (Exception ex) {
+            Errors.ignored("FlowchartPanel.pasteClipboardBuffer", ex);
+        }
+    }
+
+    private void alignSelectedLeft() {
+        if (selectedNodes.size() < 2) return;
+        saveState();
+        int minX = Integer.MAX_VALUE;
+        for (FlowNode n : selectedNodes) minX = Math.min(minX, n.x);
+        for (FlowNode n : selectedNodes) n.x = minX;
+        adjustCanvasSize();
+        canvasPanel.repaint();
+    }
+
+    private void alignSelectedCenterX() {
+        if (selectedNodes.size() < 2) return;
+        saveState();
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+        for (FlowNode n : selectedNodes) {
+            minX = Math.min(minX, n.x);
+            maxX = Math.max(maxX, n.x + n.w);
+        }
+        int midX = (minX + maxX) / 2;
+        for (FlowNode n : selectedNodes) n.x = midX - n.w / 2;
+        adjustCanvasSize();
+        canvasPanel.repaint();
+    }
+
     // ==========================================
     // 侧边图形备选列表小组件 ShapeDragLabel
     // ==========================================
     private static class ShapeDragLabel extends JLabel {
         private final String shapeType;
 
-        ShapeDragLabel(String emoji, String name, String type) {
-            super(emoji, SwingConstants.CENTER);
+        ShapeDragLabel(String name, String type) {
+            super(name, WorkbenchIcons.shape(type), SwingConstants.LEFT);
             this.shapeType = type;
             setToolTipText(name);
-            setFont(Tokens.fontBody().deriveFont(15f));
-            setPreferredSize(new Dimension(72, 32));
+            setIconTextGap(Tokens.SPACE_XS);
+            setFont(Tokens.fontCaption());
+            setPreferredSize(new Dimension(96, 32));
             setBorder(BorderFactory.createCompoundBorder(
                     KitBorders.lineSubtle(1, 1, 1, 1),
                     KitBorders.padding(3)

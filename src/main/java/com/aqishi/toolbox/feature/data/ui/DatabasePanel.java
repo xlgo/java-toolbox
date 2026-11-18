@@ -23,30 +23,29 @@ import com.aqishi.toolbox.infra.secrets.SecretStore;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.secrets.ProfileSecretUi;
 import com.aqishi.toolbox.domain.JdbcUrlSecrets;
-import com.aqishi.toolbox.infra.secrets.ProfileSecretManager;
-import com.aqishi.toolbox.ui.kit.ActionBar;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.FormGrid;
-import com.aqishi.toolbox.ui.kit.KitBorders;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.Errors;
-import com.aqishi.toolbox.util.UIUtils;
 import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.JsonFormatter;
+import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
+import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.swing.tree.DefaultTreeCellRenderer;
 import javax.swing.tree.TreePath;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.sql.*;
 import java.util.*;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 
 /**
  * 数据库客户端面板：支持 MySQL、PostgreSQL、Oracle 及自定义驱动链接自定义数据库。
@@ -73,10 +72,10 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
     private boolean ignoreUrlUpdate = false;
 
     // Collapsible Connection Panel
-    private JPanel connHeaderPanel;
-    private JPanel connBodyPanel;
-    private JLabel connToggleLabel;
-    private boolean connCollapsed = false;
+    private Card connectionCard;
+    private JPanel customDriverPanel;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
 
     private JComboBox<String> dbTypeCombo;
     private JTextField hostField;
@@ -100,7 +99,7 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
     private volatile DatabaseMetadataService metadataService;
     private volatile SshTunnelBridge.BridgeResult activeSshBridge;
     private final java.util.concurrent.atomic.AtomicLong connectGeneration = new java.util.concurrent.atomic.AtomicLong();
-    private final java.util.concurrent.ExecutorService metadataExecutor = DaemonThreads.single("db-metadata");
+    private ExecutorService metadataExecutor;
     private final Runnable sshChanges = this::refreshSshConfigs;
 
     // Database & Schema Switchers in Workspace
@@ -139,7 +138,7 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
     private JButton cancelSqlBtn;
     private SwingWorker<QueryResult, Void> sqlWorker;
     private volatile SqlExecutionService.Cancellation sqlCancellation;
-    private final java.util.concurrent.ExecutorService cancellationExecutor = DaemonThreads.single("jdbc-cancel");
+    private ExecutorService cancellationExecutor;
     private volatile boolean closed;
     private final java.util.concurrent.atomic.AtomicBoolean closeStarted = new java.util.concurrent.atomic.AtomicBoolean();
     private JButton formatBtn;
@@ -239,17 +238,33 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         return name == null ? null : profiles.get(name.toString());
     }
 
+    private synchronized ExecutorService metadataExecutor() {
+        if (metadataExecutor == null) {
+            metadataExecutor = DaemonThreads.single("db-metadata");
+        }
+        return metadataExecutor;
+    }
+
+    private synchronized ExecutorService cancellationExecutor() {
+        if (cancellationExecutor == null) {
+            cancellationExecutor = DaemonThreads.single("jdbc-cancel");
+        }
+        return cancellationExecutor;
+    }
+
     @Override
     protected JComponent build() {
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("data.kit.disconnected"));
         JPanel root = Layouts.page();
 
-        // 数据库客户端的常规三段式：连接配置吃首选高度放页首，
-        // 下方工作区（左元数据树 / 右上编辑器 / 右下结果）吸收全部剩余空间。
+        // 数据库客户端的三段式：可折叠连接卡放页首，下方工作区吸收剩余空间，底部状态条提供轻量反馈。
         root.add(buildConnectionCard(), BorderLayout.NORTH);
         root.add(initialSplit(Layouts.splitHorizontal(
                 buildBrowserCard(),
                 initialSplit(Layouts.splitVertical(buildEditorCard(), buildResultCard(), 0.35), 0.48),
                 0.22), 0.22), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         // --- Hook Listeners ---
         setupListeners();
@@ -299,42 +314,16 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         return split;
     }
 
-    /**
-     * 连接配置卡片。
-     *
-     * <p>标题带本身要响应点击折叠，所以用铺满型无标题卡片 + 自建标题带，而不是
-     * {@code Card.titled} 的静态标题；折叠时只隐藏 {@code connBodyPanel}，
-     * 卡片就只剩一条标题带，不会留下一圈空的内边距。</p>
-     */
+    /** 连接配置卡片：连接状态徽章与测试/连接/断开置顶 Header，自定义驱动参数按需显示。 */
     private Card buildConnectionCard() {
-        // ===== 标题带：左侧折叠开关，右侧配置档案管理（下拉固定宽度 + 保存 / 删除）=====
-        connToggleLabel = new JLabel("▼ 数据库连接配置 (点击折叠)");
-        connToggleLabel.setFont(Tokens.fontSectionTitle());
-        connToggleLabel.setForeground(Tokens.foreground());
-
         profileCombo = Fields.combo(new String[0], 180);
         profileCombo.addActionListener(e -> onProfileSelected());
         saveProfileBtn = Buttons.secondary("保存配置");
         delProfileBtn = Buttons.danger("删除配置");
-        ActionBar profileActions = new ActionBar();
-        profileActions.left(Fields.label("已存配置"));
-        profileActions.left(profileCombo);
-        profileActions.right(saveProfileBtn);
-        profileActions.right(delProfileBtn);
 
-        connHeaderPanel = Layouts.box(Tokens.SPACE_SM, 0);
-        connHeaderPanel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        connHeaderPanel.setBorder(KitBorders.padding(
-                Tokens.SPACE_MD - 2, Tokens.CARD_PADDING, Tokens.SPACE_SM, Tokens.CARD_PADDING));
-        connHeaderPanel.add(connToggleLabel, BorderLayout.WEST);
-        connHeaderPanel.add(profileActions, BorderLayout.EAST);
-
-        // ===== 连接动作跟在 JDBC URL 行尾：URL 就是连接目标，动作紧随其后最直观 =====
+        statusBadge = Badges.neutral(I18n.get("data.kit.disconnected"));
         testBtn = Buttons.secondary("测试连接");
         connBtn = Buttons.primary("连接");
-        ActionBar connActions = new ActionBar();
-        connActions.left(testBtn);
-        connActions.left(connBtn);
 
         dbTypeCombo = Fields.combo(new String[]{"MySQL", "PostgreSQL", "Oracle", "Custom"}, 160);
         hostField = Fields.text("127.0.0.1");
@@ -347,13 +336,9 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         jarPathField.setToolTipText("对于非内置的数据库，可在此指定其 JDBC 驱动的 JAR 包路径");
         browseJarBtn = Buttons.secondary("浏览...");
         browseJarBtn.addActionListener(e -> browseJar());
-        // 先建空框再填初值：Fields.text 会把首选宽度锁在初始文本的宽度上，
-        // 这条 URL 有 80 多个字符，直接传进去会把整张表单的首选宽度顶到窗口之外，
-        // GridBagLayout 随即退化到最小尺寸，行尾按钮就会被压到 64px 截断文案
         urlField = Fields.text("");
         urlField.setText("jdbc:mysql://127.0.0.1:3306/test?useSSL=false&serverTimezone=UTC&characterEncoding=utf-8");
 
-        // 左列＝连到哪里，右列＝用什么身份；这六项都是纯输入框，分两列后卡片高度减半
         FormGrid target = new FormGrid(Tokens.SPACE_MD, Tokens.SPACE_XS);
         target.rowCompact("数据库类型", dbTypeCombo);
         target.row("主机", hostField);
@@ -364,44 +349,37 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         credential.row("用户名", userField);
         credential.row("密码", passField);
 
-        // 带行尾按钮的行与 JDBC URL 都跨整卡宽度：
-        // 把它们塞进半栏会把两列的首选宽度顶到窗口之外，GridBagLayout 一旦退化到最小尺寸
-        // 就会先把按钮压到 64px，"测试连接" 之类的文案会被截断。
         useSshCheck = new JCheckBox("启用 SSH 隧道");
         java.util.List<SshConnectionConfig> sshList = SshConfigStore.getInstance().getAll();
         sshCombo = Fields.combo(sshList.toArray(new SshConnectionConfig[0]));
         sshCombo.setEnabled(false);
-        useSshCheck.addActionListener(e -> sshCombo.setEnabled(useSshCheck.isSelected()));
+        useSshCheck.addActionListener(e -> sshCombo.setEnabled(useSshCheck.isSelected() && !isConnected));
         SshConfigStore.getInstance().addChangeListener(sshChanges);
 
         JPanel sshRow = Layouts.box(Tokens.SPACE_MD, 0);
         sshRow.add(useSshCheck, BorderLayout.WEST);
         sshRow.add(sshCombo, BorderLayout.CENTER);
 
+        FormGrid customGrid = new FormGrid(Tokens.SPACE_MD, Tokens.SPACE_XS);
+        customGrid.row("驱动类名", driverClassField);
+        customGrid.row("驱动 JAR 路径", jarPathField, browseJarBtn);
+        customDriverPanel = customGrid;
+        customDriverPanel.setVisible(false);
+
         FormGrid form = new FormGrid(Tokens.SPACE_MD, Tokens.SPACE_XS);
+        form.row("已存配置", Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
+                profileCombo, saveProfileBtn, delProfileBtn));
         form.fullRow(Layouts.columns(Tokens.SPACE_XL, target, credential));
         form.row("SSH 隧道", sshRow);
-        form.row("驱动类名", driverClassField);
-        form.row("驱动 JAR 路径", jarPathField, browseJarBtn);
-        form.row("JDBC URL", urlField, connActions);
+        form.fullRow(customDriverPanel);
+        form.row("JDBC URL", urlField);
 
-        JPanel formBox = Layouts.box();
-        formBox.setBorder(KitBorders.padding(
-                Tokens.SPACE_MD, Tokens.CARD_PADDING, Tokens.CARD_PADDING, Tokens.CARD_PADDING));
-        formBox.add(form, BorderLayout.CENTER);
-
-        // 细线放在 body 里而不是标题带下面，折叠后才会跟着一起消失
-        connBodyPanel = Layouts.box();
-        connBodyPanel.add(new Card.Hairline(), BorderLayout.NORTH);
-        connBodyPanel.add(formBox, BorderLayout.CENTER);
-
-        JPanel body = Layouts.box();
-        body.add(connHeaderPanel, BorderLayout.NORTH);
-        body.add(connBodyPanel, BorderLayout.CENTER);
-
-        Card card = Card.plain().setFlush(true);
-        card.setContent(body);
-        return card;
+        connectionCard = Card.titled(getLabel()).setCollapsible(true);
+        connectionCard.addHeaderAction(statusBadge);
+        connectionCard.addHeaderAction(testBtn);
+        connectionCard.addHeaderAction(connBtn);
+        connectionCard.setContent(form);
+        return connectionCard;
     }
 
     /** 左栏：库 / 模式切换 + 过滤框在上，元数据树铺满剩余高度 */
@@ -444,8 +422,6 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
     private Card buildEditorCard() {
         sqlEditor = new JTextArea();
         sqlEditor.setFont(Tokens.fontMono());
-        // 给编辑器一个 5 行的首选高度：纵向分隔条初始位置由上半区首选高度决定，
-        // 行数给大了结果区就会被挤到只剩一条缝
         sqlEditor.setRows(5);
         sqlEditor.setBorder(KitBorders.padding(
                 Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM));
@@ -453,13 +429,14 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
 
         editorTabbedPane = new JTabbedPane();
         editorTabbedPane.setBorder(null);
-        editorTabbedPane.addTab("SQL 编辑器", Fields.scroll(sqlEditor));
+        editorTabbedPane.addTab("SQL 编辑器", CodeEditor.wrap(sqlEditor));
         editorTabbedPane.addTab("可视化查询 (条件编辑器)", buildVisualQueryTab());
 
         runBtn = Buttons.primary("运行 SQL");
+        runBtn.setToolTipText(I18n.get("data.kit.runSelected"));
         cancelSqlBtn = Buttons.secondary(I18n.get("devtools.cancel"));
         cancelSqlBtn.setEnabled(false);
-        formatBtn = Buttons.secondary("格式化");
+        formatBtn = Buttons.secondary(I18n.get("data.kit.formatSql"));
         clearSqlBtn = Buttons.ghost("清空");
 
         Card card = Card.flush("SQL 工作区");
@@ -472,10 +449,30 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         return card;
     }
 
-    /** 右下：结果表格 / 控制台日志，行数与耗时走卡片底部状态条 */
+    /** 右下：结果表格 / 控制台日志，支持 [NULL] 区分显示、单元格复制及大字段查看 */
     private Card buildResultCard() {
         resultTable = new JTable();
+        Tables.style(resultTable);
         resultTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF); // allow horizontal scroll bar
+        resultTable.setDefaultRenderer(Object.class, new DefaultTableCellRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(JTable table, Object value,
+                                                           boolean isSelected, boolean hasFocus, int row, int col) {
+                if (value == null) {
+                    Component comp = super.getTableCellRendererComponent(table, "[NULL]", isSelected, hasFocus, row, col);
+                    if (!isSelected) {
+                        comp.setForeground(Tokens.mutedForeground());
+                    }
+                    return comp;
+                }
+                Component comp = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, col);
+                if (!isSelected) {
+                    comp.setForeground(Tokens.foreground());
+                }
+                return comp;
+            }
+        });
+        installResultTableMenu();
 
         consoleOutput = new JTextArea();
         consoleOutput.setFont(Tokens.fontMono());
@@ -501,24 +498,82 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         return card;
     }
 
-    private void setupListeners() {
-        // Collapsible connection config listener
-        connHeaderPanel.addMouseListener(new java.awt.event.MouseAdapter() {
-            @Override
-            public void mouseClicked(java.awt.event.MouseEvent e) {
-                toggleConnPanel();
+    private void installResultTableMenu() {
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem copyCellItem = new JMenuItem(I18n.get("data.kit.copyCell"));
+        copyCellItem.addActionListener(e -> {
+            String val = selectedCellText();
+            if (val != null) {
+                UIUtils.copyToClipboard(val);
+                if (statusStrip != null) statusStrip.success(I18n.get("kit.editor.copied"));
             }
         });
+        JMenuItem viewCellItem = new JMenuItem(I18n.get("data.kit.viewCell"));
+        viewCellItem.addActionListener(e -> showSelectedCellDialog());
+        menu.add(copyCellItem);
+        menu.add(viewCellItem);
+        resultTable.setComponentPopupMenu(menu);
+        resultTable.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                int r = resultTable.rowAtPoint(e.getPoint());
+                int c = resultTable.columnAtPoint(e.getPoint());
+                if (r >= 0 && c >= 0) {
+                    resultTable.setRowSelectionInterval(r, r);
+                    resultTable.setColumnSelectionInterval(c, c);
+                }
+            }
 
-        // Automatically update ports and URLs on DB Type change
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    showSelectedCellDialog();
+                }
+            }
+        });
+    }
+
+    private String selectedCellText() {
+        int r = resultTable.getSelectedRow();
+        int c = resultTable.getSelectedColumn();
+        if (r < 0 || c < 0) return null;
+        Object val = resultTable.getValueAt(r, c);
+        return val == null ? "" : String.valueOf(val);
+    }
+
+    private void showSelectedCellDialog() {
+        String text = selectedCellText();
+        if (text == null) return;
+        String display = text;
+        String trimmed = text.trim();
+        if ((trimmed.startsWith("{") && trimmed.endsWith("}"))
+                || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+            try {
+                display = JsonFormatter.pretty(trimmed);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        JTextArea area = Fields.output(16, 64);
+        area.setText(display);
+        area.setCaretPosition(0);
+        JOptionPane.showMessageDialog(getView(), CodeEditor.wrap(area),
+                I18n.get("data.kit.viewCell"), JOptionPane.PLAIN_MESSAGE);
+    }
+
+    private void setupListeners() {
+        // Automatically update ports, visibility of custom driver fields, and URLs on DB Type change
         dbTypeCombo.addActionListener(e -> {
             if (ignoreProfileEvents) return;
             String type = (String) dbTypeCombo.getSelectedItem();
             boolean isCustom = "Custom".equals(type);
-            
+
             driverClassField.setEditable(isCustom);
             jarPathField.setEnabled(isCustom);
             browseJarBtn.setEnabled(isCustom);
+            if (customDriverPanel != null) {
+                customDriverPanel.setVisible(isCustom);
+                if (connectionCard != null) connectionCard.revalidate();
+            }
 
             if ("MySQL".equals(type)) {
                 portField.setText("3306");
@@ -549,8 +604,19 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         testBtn.addActionListener(e -> testConnection());
         connBtn.addActionListener(e -> toggleConnection());
 
-        // SQL Buttons
+        // SQL Buttons & Shortcuts (Ctrl+Enter / F5)
         runBtn.addActionListener(e -> executeSql());
+        KeyStroke ctrlEnter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER,
+                Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx());
+        KeyStroke f5 = KeyStroke.getKeyStroke(KeyEvent.VK_F5, 0);
+        sqlEditor.getInputMap(JComponent.WHEN_FOCUSED).put(ctrlEnter, "db.execSql");
+        sqlEditor.getInputMap(JComponent.WHEN_FOCUSED).put(f5, "db.execSql");
+        sqlEditor.getActionMap().put("db.execSql", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                executeSql();
+            }
+        });
         cancelSqlBtn.addActionListener(e -> {
             cancelSqlBtn.setEnabled(false);
             resultStatusLabel.setText(I18n.get("data.query.cancelling"));
@@ -577,32 +643,36 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
             switchSchema(schema);
         });
 
-        // JTree Selection -> prefill SQL Editor & Load columns for autocomplete/conditions
+        // 单击节点仅按需加载当前表列（不覆盖 SQL 草稿），双击或右键菜单才生成查询模板
         metadataTree.addTreeSelectionListener(e -> {
             TreePath path = metadataTree.getSelectionPath();
-            if (path != null && path.getLastPathComponent() instanceof MetadataNode) {
-                MetadataNode node = (MetadataNode) path.getLastPathComponent();
-                String name = node.getName();
-                String dbType = (String) dbTypeCombo.getSelectedItem();
-
+            if (path != null && path.getLastPathComponent() instanceof MetadataNode node) {
                 if (node.getType() == MetadataType.TABLE || node.getType() == MetadataType.VIEW) {
-                    if ("Oracle".equals(dbType)) {
-                        sqlEditor.setText("SELECT * FROM " + name + " WHERE ROWNUM <= 100");
-                    } else {
-                        sqlEditor.setText("SELECT * FROM " + name + " LIMIT 100");
-                    }
-                } else if (node.getType() == MetadataType.FUNCTION) {
-                    if ("Oracle".equals(dbType)) {
-                        sqlEditor.setText("SELECT " + name + "() FROM DUAL");
-                    } else {
-                        sqlEditor.setText("SELECT " + name + "()");
-                    }
+                    updateConditionEditorColumns(node.getName());
                 }
-                
-                // Automatically retrieve columns for suggestions and condition builder
-                updateConditionEditorColumns(name);
             }
         });
+        metadataTree.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    TreePath path = metadataTree.getPathForLocation(e.getX(), e.getY());
+                    if (path != null && path.getLastPathComponent() instanceof MetadataNode node) {
+                        applyTemplateSqlForNode(node);
+                    }
+                }
+            }
+        });
+        JPopupMenu treeMenu = new JPopupMenu();
+        JMenuItem genSelectItem = new JMenuItem(I18n.get("data.kit.genSelect"));
+        genSelectItem.addActionListener(e -> {
+            TreePath path = metadataTree.getSelectionPath();
+            if (path != null && path.getLastPathComponent() instanceof MetadataNode node) {
+                applyTemplateSqlForNode(node);
+            }
+        });
+        treeMenu.add(genSelectItem);
+        metadataTree.setComponentPopupMenu(treeMenu);
 
         // Refresh Tables Manual Action
         refreshTablesBtn.addActionListener(e -> loadMetadataTree());
@@ -618,15 +688,20 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         });
     }
 
-    private void toggleConnPanel() {
-        connCollapsed = !connCollapsed;
-        connBodyPanel.setVisible(!connCollapsed);
-        connToggleLabel.setText(connCollapsed ? "▶ 数据库连接配置 (点击展开)" : "▼ 数据库连接配置 (点击折叠)");
-        JComponent v = getView();
-        if (v != null) {
-            v.revalidate();
-            v.repaint();
+    private void applyTemplateSqlForNode(MetadataNode node) {
+        if (node == null) return;
+        String name = node.getName();
+        String dbType = (String) dbTypeCombo.getSelectedItem();
+        if (node.getType() == MetadataType.TABLE || node.getType() == MetadataType.VIEW) {
+            sqlEditor.setText("Oracle".equals(dbType)
+                    ? "SELECT * FROM " + name + " WHERE ROWNUM <= 100"
+                    : "SELECT * FROM " + name + " LIMIT 100");
+        } else if (node.getType() == MetadataType.FUNCTION) {
+            sqlEditor.setText("Oracle".equals(dbType)
+                    ? "SELECT " + name + "() FROM DUAL"
+                    : "SELECT " + name + "()");
         }
+        editorTabbedPane.setSelectedIndex(0);
     }
 
     private void addUrlUpdateListener(JTextField field) {
@@ -772,10 +847,11 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
                 testBtn.setEnabled(true);
                 connBtn.setEnabled(true);
                 if (error == null) {
-                    UIUtils.info(getView(), "连接测试成功！");
+                    if (statusStrip != null) statusStrip.success(I18n.get("data.kit.connected"));
                     consoleLog("连接测试成功。");
                 } else {
-                    UIUtils.error(getView(), "连接测试失败：\n" + JdbcUrlSecrets.redact(error));
+                    String safeErr = JdbcUrlSecrets.redact(error);
+                    if (statusStrip != null) statusStrip.error(safeErr);
                     consoleLog("连接测试失败：" + error);
                 }
             }
@@ -834,24 +910,35 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
                             DatabasePanel.this::consoleLog);
                     connBtn.setText("断开");
                     connBtn.setEnabled(true);
-                    
+                    if (statusBadge != null) {
+                        statusBadge.setBadge(I18n.get("data.kit.connected"), Badges.Tone.SUCCESS);
+                    }
+                    if (statusStrip != null) {
+                        statusStrip.success(I18n.get("data.kit.connected"));
+                    }
+
                     // Disable inputs while connected
+                    profileCombo.setEnabled(false);
+                    saveProfileBtn.setEnabled(false);
+                    delProfileBtn.setEnabled(false);
                     dbTypeCombo.setEnabled(false);
                     hostField.setEnabled(false);
                     portField.setEnabled(false);
                     databaseField.setEnabled(false);
                     userField.setEnabled(false);
                     passField.setEnabled(false);
+                    useSshCheck.setEnabled(false);
+                    sshCombo.setEnabled(false);
                     driverClassField.setEnabled(false);
                     jarPathField.setEnabled(false);
                     browseJarBtn.setEnabled(false);
                     urlField.setEnabled(false);
 
                     consoleLog("成功连接到数据库！");
-                    
+
                     // Collapse panel upon success
-                    if (!connCollapsed) {
-                        toggleConnPanel();
+                    if (connectionCard != null && !connectionCard.isCollapsed()) {
+                        connectionCard.setCollapsed(true);
                     }
 
                     // Load database & schema lists
@@ -863,7 +950,12 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
                     error = Errors.describeRoot(ex);
                     connBtn.setEnabled(true);
                     testBtn.setEnabled(true);
-                    UIUtils.error(getView(), "连接失败：\n" + error);
+                    if (statusBadge != null) {
+                        statusBadge.setBadge(I18n.get("data.kit.disconnected"), Badges.Tone.DANGER);
+                    }
+                    if (statusStrip != null) {
+                        statusStrip.error(JdbcUrlSecrets.redact(error));
+                    }
                     consoleLog("连接建立失败：" + error);
                 }
             }
@@ -900,26 +992,40 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         isConnected = false;
         connBtn.setText("连接");
         testBtn.setEnabled(true);
+        if (statusBadge != null) {
+            statusBadge.setBadge(I18n.get("data.kit.disconnected"), Badges.Tone.NEUTRAL);
+        }
+        if (statusStrip != null) {
+            statusStrip.neutral(I18n.get("data.kit.disconnected"));
+        }
 
         // Re-enable inputs
+        profileCombo.setEnabled(true);
+        saveProfileBtn.setEnabled(true);
+        delProfileBtn.setEnabled(true);
         dbTypeCombo.setEnabled(true);
         hostField.setEnabled(true);
         portField.setEnabled(true);
         databaseField.setEnabled(true);
         userField.setEnabled(true);
         passField.setEnabled(true);
-        
+        useSshCheck.setEnabled(true);
+        sshCombo.setEnabled(useSshCheck.isSelected());
+
         String type = (String) dbTypeCombo.getSelectedItem();
         boolean isCustom = "Custom".equals(type);
         driverClassField.setEnabled(true);
         driverClassField.setEditable(isCustom);
         jarPathField.setEnabled(isCustom);
         browseJarBtn.setEnabled(isCustom);
+        if (customDriverPanel != null) {
+            customDriverPanel.setVisible(isCustom);
+        }
         urlField.setEnabled(true);
 
         // Expand panel upon disconnect
-        if (connCollapsed) {
-            toggleConnPanel();
+        if (connectionCard != null && connectionCard.isCollapsed()) {
+            connectionCard.setCollapsed(false);
         }
 
         // Clear Switcher Combos
@@ -1180,9 +1286,8 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
                         visualTableCombo.addItem(table);
                     }
 
-                    // Background cache for autocomplete column suggestions
+                    // 列元数据改为单击选表时按需懒拉取，避免千表生产库连接时发起全库扫描风暴
                     tableColumnsCache.clear();
-                    cacheAllTableColumns(tables);
 
                     consoleLog("元数据加载成功，表共计 " + tables.size() + " 个，视图 " + views.size() + " 个，函数 " + funcs.size() + " 个。");
                 } catch (Exception ex) {
@@ -1190,40 +1295,6 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
                 }
             }
         }.execute();
-    }
-
-    private void cacheAllTableColumns(List<String> tables) {
-        if (tables == null || tables.isEmpty()) {
-            return;
-        }
-        // Swing 组件状态在提交前捕获，后台线程只碰 JDBC
-        String selectedDb = (String) dbSwitchCombo.getSelectedItem();
-        String selectedSchema = (String) schemaSwitchCombo.getSelectedItem();
-        final long gen = connectGeneration.get();
-        final DatabaseMetadataService service = metadataService;
-        if (!isConnected || service == null) {
-            return;
-        }
-        metadataExecutor.submit(() -> {
-            if (closed || !isConnected || gen != connectGeneration.get() || metadataService != service) {
-                return;
-            }
-            try {
-                Map<String, List<String>> colsByTable = service.allTableColumns(selectedDb, selectedSchema);
-                Map<String, List<String>> normalized = new HashMap<>();
-                for (Map.Entry<String, List<String>> entry : colsByTable.entrySet()) {
-                    normalized.put(entry.getKey().toLowerCase(Locale.ROOT), entry.getValue());
-                }
-                SwingUtilities.invokeLater(() -> {
-                    if (!closed && isConnected && gen == connectGeneration.get()) {
-                        tableColumnsCache.clear();
-                        tableColumnsCache.putAll(normalized);
-                    }
-                });
-            } catch (Throwable ignored) {
-                Errors.ignored("读取表字段元数据失败，字段补全列表留空", ignored);
-            }
-        });
     }
 
     private void filterMetadataTree() {
@@ -1625,6 +1696,7 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
             protected void done() {
                 try {
                     List<String> cols = get();
+                    tableColumnsCache.put(tableName.toLowerCase(Locale.ROOT), cols);
                     currentTableColumns.clear();
                     currentTableColumns.addAll(cols);
 
@@ -1675,10 +1747,13 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
     private void executeSql() {
         if (closed || sqlWorker != null) return;
         if (!isConnected || connection == null) {
-            UIUtils.info(getView(), "请先连接数据库！");
+            if (statusStrip != null) statusStrip.warn(I18n.get("data.kit.disconnected"));
             return;
         }
-        String sql = sqlEditor.getText().trim();
+        String selectedSql = sqlEditor.getSelectedText();
+        String sql = (selectedSql != null && !selectedSql.isBlank())
+                ? selectedSql.trim()
+                : sqlEditor.getText().trim();
         if (sql.isEmpty()) return;
 
         runBtn.setEnabled(false);
@@ -1764,10 +1839,25 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         SqlExecutionService.Cancellation cancellation = sqlCancellation;
         if (cancellation == null) return;
         cancellation.request();
-        cancellationExecutor.submit(() -> {
+        cancellationExecutor().submit(() -> {
             try { cancellation.cancelStatement(); }
             catch (Exception error) { Errors.ignored("JDBC cancellation failed", error); }
         });
+    }
+
+    @Override
+    public void receivePayload(String payload, String sourceToolId) {
+        if (sqlEditor == null || payload == null || payload.isBlank()) {
+            return;
+        }
+        sqlEditor.setText(payload);
+        sqlEditor.setCaretPosition(0);
+        if (editorTabbedPane != null) {
+            editorTabbedPane.setSelectedIndex(0);
+        }
+        if (statusStrip != null) {
+            statusStrip.info(I18n.get("data.kit.sentOk"));
+        }
     }
 
     /**
@@ -1781,8 +1871,10 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         connectGeneration.incrementAndGet();
         SshConfigStore.getInstance().removeChangeListener(sshChanges);
         cancelSqlExecution();
-        cancellationExecutor.shutdown();
-        DaemonThreads.shutdownQuietly(metadataExecutor);
+        ExecutorService cancelExec = cancellationExecutor;
+        if (cancelExec != null) cancelExec.shutdown();
+        ExecutorService metaExec = metadataExecutor;
+        if (metaExec != null) DaemonThreads.shutdownQuietly(metaExec);
         activeUrl = null;
         secretManager.removeListener(urlVaultListener);
         JdbcConnectionResource resource = connectionResource;
@@ -1791,6 +1883,13 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
         metadataService = null;
         if (resource != null) resource.close();
         releaseSshBridge();
+        if (suggestionWindow != null) {
+            SwingUtilities.invokeLater(() -> {
+                if (suggestionWindow != null) {
+                    suggestionWindow.dispose();
+                }
+            });
+        }
     }
 
     private static Object[][] toTableRows(QueryResult result) {
@@ -1823,11 +1922,14 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
                 resolvedUrl,
                 jarPathField.getText().trim()
         );
+        p.useSsh = useSshCheck != null && useSshCheck.isSelected();
+        SshConnectionConfig selectedSsh = sshCombo == null ? null : (SshConnectionConfig) sshCombo.getSelectedItem();
+        p.sshServerId = selectedSsh != null ? selectedSsh.getId() : null;
         final String savedName = name;
         // 密码交给保险库（锁定时会询问解锁或不保存密码），偏好里只留 secretStored 标记。
         secretUi.save(savedName, p, outcome -> {
             refreshProfilesCombo(savedName);
-            UIUtils.info(getView(), "配置 '" + savedName + "' 保存成功！");
+            if (statusStrip != null) statusStrip.success(I18n.get("data.kit.savedOk") + ": " + savedName);
         });
     }
 
@@ -1842,7 +1944,7 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
                 Errors.log("保存数据库连接配置失败", ex);
             }
             refreshProfilesCombo(null);
-            UIUtils.info(getView(), "配置已删除。");
+            if (statusStrip != null) statusStrip.info(name);
         }
     }
 
@@ -1900,6 +2002,23 @@ public class DatabasePanel extends ToolPanel implements ManagedResourceOwner {
             driverClassField.setEditable(isCustom);
             jarPathField.setEnabled(isCustom);
             browseJarBtn.setEnabled(isCustom);
+            if (customDriverPanel != null) {
+                customDriverPanel.setVisible(isCustom);
+                if (connectionCard != null) connectionCard.revalidate();
+            }
+            if (useSshCheck != null && sshCombo != null) {
+                useSshCheck.setSelected(p.useSsh);
+                sshCombo.setEnabled(p.useSsh && !isConnected);
+                if (p.sshServerId != null) {
+                    for (int i = 0; i < sshCombo.getItemCount(); i++) {
+                        SshConnectionConfig item = sshCombo.getItemAt(i);
+                        if (item != null && p.sshServerId.equals(item.getId())) {
+                            sshCombo.setSelectedIndex(i);
+                            break;
+                        }
+                    }
+                }
+            }
         } finally {
             ignoreProfileEvents = false;
             ignoreUrlUpdate = false;

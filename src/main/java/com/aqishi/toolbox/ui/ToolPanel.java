@@ -11,18 +11,21 @@ import java.util.Objects;
  * 工具面板基类。每个具体工具继承此类并实现 {@link #build()}。
  *
  * <p>身份元数据（稳定 ID、分类、标签键、搜索关键词）只在 {@code ToolCatalog} 里维护一份，
- * 面板通过构造器传入对应的 {@link ToolDescriptor}，自己不再声明任何一项——
- * 早期每个面板各写一份分类和关键词，目录重排后几乎全部过期而无人察觉。</p>
+ * 面板通过构造器传入对应的 {@link ToolDescriptor}，自己不再声明任何一项。</p>
  *
- * <p>{@code build()} 返回的组件会放进右侧内容区，且只构建一次。</p>
+ * <p>{@code build()} 返回的组件会放进右侧内容区，按需惰性构建。</p>
  */
-public abstract class ToolPanel {
+public abstract class ToolPanel implements ToolLifecycle {
 
     private final ToolDescriptor descriptor;
     private JComponent view;
 
     protected ToolPanel(ToolDescriptor descriptor) {
         this.descriptor = Objects.requireNonNull(descriptor, "descriptor");
+    }
+
+    public ToolDescriptor getDescriptor() {
+        return descriptor;
     }
 
     public String getGroup() {
@@ -72,12 +75,45 @@ public abstract class ToolPanel {
         return false;
     }
 
-    /** 返回面板视图，惰性构建且只构建一次 */
-    public final JComponent getView() {
+    /** 返回面板视图，惰性构建且只构建一次（被宿主驱逐后除外） */
+    public JComponent getView() {
         if (view == null) {
             view = build();
         }
         return view;
+    }
+
+    /** 当前是否已构建 Swing 视图 */
+    public boolean isViewBuilt() {
+        return view != null;
+    }
+
+    /**
+     * 视图在久未访问时是否可安全驱逐回收；
+     * 默认仅在无活跃会话且当前未修改核心输入时允许回收，避免丢失用户草稿。
+     */
+    @Override
+    public boolean canEvictView() {
+        return !hasActiveSession() && view != null && !hasModifiedDraft();
+    }
+
+    /** 子类可覆写以声明当前是否存在用户手动编辑中的未保存草稿 */
+    protected boolean hasModifiedDraft() {
+        return true;
+    }
+
+    /** 在宿主驱逐后台长期未用视图时释放 Swing 组件树引用 */
+    public boolean releaseViewIfIdle() {
+        if (!canEvictView()) {
+            return false;
+        }
+        onDeactivate();
+        view = null;
+        return true;
+    }
+
+    /** 工具间跳转携带载荷时的通用接收钩子，默认空实现 */
+    public void receivePayload(String payload, String sourceToolId) {
     }
 
     /** 子类实现：构建该工具的 UI */

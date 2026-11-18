@@ -2,6 +2,7 @@ package com.aqishi.toolbox.domain;
 
 import com.aqishi.toolbox.infra.secrets.SecretBearing;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.HashMap;
@@ -14,6 +15,7 @@ import java.util.Map;
  * <p>{@code password} is runtime/legacy only: it is read from older payloads for the
  * one-time vault migration and is never written unless that migration is still pending.</p>
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class DatabaseProfile implements SecretBearing {
     public String name;
     public String dbType;
@@ -26,6 +28,9 @@ public class DatabaseProfile implements SecretBearing {
     public String driverClass;
     public String url;
     public String jarPath;
+    public boolean useSsh;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String sshServerId;
 
     public DatabaseProfile() {
     }

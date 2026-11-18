@@ -55,6 +55,8 @@ public class RemoteControlWindow extends JFrame {
     private BufferedImage currentFrame;
     private ScreenPanel screenPanel;
     private JWindow floatToolbarWindow;
+    private boolean toolbarDraggedByUser;
+    private JPanel toolbarActionsPanel;
 
     // 功能子弹窗
     private FileTransferDialog fileTransferDialog;
@@ -240,6 +242,10 @@ public class RemoteControlWindow extends JFrame {
 
         JButton clearBtn = createToolbarButton(I18n.get("remote_desktop.toolbar_clear"));
         clearBtn.setEnabled(false);
+        JButton copyFrameBtn = createToolbarButton(I18n.get("monitor.kit.rdp.pullClipboard"));
+        JButton foldBtn = new JButton("<<");
+        foldBtn.setFont(new Font(Font.DIALOG, Font.PLAIN, 11));
+        foldBtn.setFocusable(false);
         fileTransferButton = ftBtn;
         terminalButton = cmdBtn;
         drawButton = drawBtn;
@@ -247,12 +253,37 @@ public class RemoteControlWindow extends JFrame {
 
         JButton disconnectBtn = createToolbarButton(I18n.get("remote_desktop.toolbar_disconnect"));
 
-        floatToolbarWindow.add(ssBtn);
-        floatToolbarWindow.add(ftBtn);
-        floatToolbarWindow.add(cmdBtn);
-        floatToolbarWindow.add(drawBtn);
-        floatToolbarWindow.add(clearBtn);
-        floatToolbarWindow.add(disconnectBtn);
+        toolbarActionsPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 6, 0));
+        toolbarActionsPanel.setOpaque(false);
+        toolbarActionsPanel.add(ssBtn);
+        toolbarActionsPanel.add(copyFrameBtn);
+        toolbarActionsPanel.add(ftBtn);
+        toolbarActionsPanel.add(cmdBtn);
+        toolbarActionsPanel.add(drawBtn);
+        toolbarActionsPanel.add(clearBtn);
+        toolbarActionsPanel.add(disconnectBtn);
+        floatToolbarWindow.add(toolbarActionsPanel);
+        floatToolbarWindow.add(foldBtn);
+
+        MouseAdapter dragAdapter = new MouseAdapter() {
+            private Point offset;
+            @Override public void mousePressed(MouseEvent e) { offset = e.getPoint(); }
+            @Override public void mouseDragged(MouseEvent e) {
+                if (offset == null) return;
+                Point screen = e.getLocationOnScreen();
+                toolbarDraggedByUser = true;
+                floatToolbarWindow.setLocation(screen.x - offset.x, screen.y - offset.y);
+            }
+        };
+        floatToolbarWindow.addMouseListener(dragAdapter);
+        floatToolbarWindow.addMouseMotionListener(dragAdapter);
+        foldBtn.addActionListener(e -> {
+            boolean nextVisible = !toolbarActionsPanel.isVisible();
+            toolbarActionsPanel.setVisible(nextVisible);
+            foldBtn.setText(nextVisible ? "<<" : ">>");
+            floatToolbarWindow.pack();
+        });
+        copyFrameBtn.addActionListener(e -> copyCurrentFrameToClipboard());
 
         ssBtn.addActionListener(e -> takeLocalScreenshot());
         ftBtn.addActionListener(e -> {
@@ -295,8 +326,27 @@ public class RemoteControlWindow extends JFrame {
         return btn;
     }
 
+    private void copyCurrentFrameToClipboard() {
+        BufferedImage frame = currentFrame;
+        if (frame == null) {
+            UIUtils.warn(this, I18n.get("remote_desktop.alert_no_frame"), I18n.get("remote_desktop.ft_title"));
+            return;
+        }
+        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new java.awt.datatransfer.Transferable() {
+            @Override public java.awt.datatransfer.DataFlavor[] getTransferDataFlavors() {
+                return new java.awt.datatransfer.DataFlavor[]{java.awt.datatransfer.DataFlavor.imageFlavor};
+            }
+            @Override public boolean isDataFlavorSupported(java.awt.datatransfer.DataFlavor flavor) {
+                return java.awt.datatransfer.DataFlavor.imageFlavor.equals(flavor);
+            }
+            @Override public Object getTransferData(java.awt.datatransfer.DataFlavor flavor) {
+                return frame;
+            }
+        }, null);
+    }
+
     private void positionFloatToolbar() {
-        if (floatToolbarWindow == null || !floatToolbarWindow.isShowing()) return;
+        if (floatToolbarWindow == null || !floatToolbarWindow.isShowing() || toolbarDraggedByUser) return;
         Point mainLoc = getLocationOnScreen();
         int toolbarX = mainLoc.x + (getWidth() - floatToolbarWindow.getWidth()) / 2;
         int toolbarY = mainLoc.y + 40;

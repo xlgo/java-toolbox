@@ -7,12 +7,17 @@ import com.aqishi.toolbox.feature.security.domain.CertUtils;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
@@ -23,8 +28,10 @@ import java.awt.*;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.spec.X509EncodedKeySpec;
 import java.util.*;
 import java.util.List;
 import java.util.concurrent.CompletionService;
@@ -60,6 +67,7 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
     // 结果表格
     private DefaultTableModel tableModel;
     private JTable resultTable;
+    private StatusStrip statusStrip;
 
     // 清单与签名
     private JTextArea checksumArea;
@@ -145,9 +153,10 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
         controlCard.setContent(configGrid);
 
         // ================= 2. 中部表格卡片 =================
-        Card tableCard = Card.flush(I18n.get("tool.batchdigest.table.title", "摘要计算结果清单"));
+        Card tableCard = Card.flush(I18n.get("tool.batchdigest.table.title", "摘要计算结果清单"),
+                I18n.get("security.batch.dropTip"));
 
-        String[] columnNames = {"比对状态", "文件名", "文件大小", "SHA-256", "MD5", "SM3", "耗时"};
+        String[] columnNames = {"比对状态", "文件名", "文件大小", "SHA-256", "SHA-1", "SHA-512", "MD5", "SM3", "耗时"};
         tableModel = new DefaultTableModel(columnNames, 0) {
             @Override
             public boolean isCellEditable(int row, int column) {
@@ -155,16 +164,18 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
             }
         };
         resultTable = new JTable(tableModel);
-        resultTable.setRowHeight(26);
+        Tables.style(resultTable);
         resultTable.getColumnModel().getColumn(0).setPreferredWidth(80);
         resultTable.getColumnModel().getColumn(1).setPreferredWidth(180);
         resultTable.getColumnModel().getColumn(2).setPreferredWidth(90);
-        resultTable.getColumnModel().getColumn(3).setPreferredWidth(260);
-        resultTable.getColumnModel().getColumn(4).setPreferredWidth(220);
-        resultTable.getColumnModel().getColumn(5).setPreferredWidth(260);
-        resultTable.getColumnModel().getColumn(6).setPreferredWidth(70);
+        resultTable.getColumnModel().getColumn(3).setPreferredWidth(240);
+        resultTable.getColumnModel().getColumn(4).setPreferredWidth(180);
+        resultTable.getColumnModel().getColumn(5).setPreferredWidth(240);
+        resultTable.getColumnModel().getColumn(6).setPreferredWidth(200);
+        resultTable.getColumnModel().getColumn(7).setPreferredWidth(240);
+        resultTable.getColumnModel().getColumn(8).setPreferredWidth(70);
 
-        // 状态列高亮着色
+        // 状态列高亮着色（自适应主题语义色）
         resultTable.getColumnModel().getColumn(0).setCellRenderer(new DefaultTableCellRenderer() {
             @Override
             public Component getTableCellRendererComponent(JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column) {
@@ -172,10 +183,10 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
                 setHorizontalAlignment(CENTER);
                 String val = String.valueOf(value);
                 if ("PASS".equalsIgnoreCase(val)) {
-                    setForeground(new Color(40, 167, 69));
+                    setForeground(Tokens.success());
                     setFont(Tokens.fontBodyStrong());
                 } else if ("FAIL".equalsIgnoreCase(val)) {
-                    setForeground(new Color(220, 53, 69));
+                    setForeground(Tokens.danger());
                     setFont(Tokens.fontBodyStrong());
                 } else {
                     setForeground(Tokens.mutedForeground());
@@ -185,7 +196,16 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
             }
         });
 
-        tableCard.setContent(Fields.scroll(resultTable));
+        JScrollPane tableScroll = Fields.scroll(resultTable);
+        DropZones.installFileDrop(tableScroll, this::handleDroppedPaths);
+        DropZones.installFileDrop(resultTable, this::handleDroppedPaths);
+        tableCard.setContent(tableScroll);
+        syncColumnVisibility();
+        md5Check.addActionListener(e -> syncColumnVisibility());
+        sha1Check.addActionListener(e -> syncColumnVisibility());
+        sha256Check.addActionListener(e -> syncColumnVisibility());
+        sha512Check.addActionListener(e -> syncColumnVisibility());
+        sm3Check.addActionListener(e -> syncColumnVisibility());
 
         // ================= 3. 底部选项卡：清单比对与数字签名 =================
         JTabbedPane bottomTabs = new JTabbedPane();
@@ -230,7 +250,8 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
         signatureField = Fields.mono("");
         signatureField.putClientProperty("JTextField.placeholderText", "十六进制或 Base64 签名串");
 
-        JComboBox<String> signAlgCombo = Fields.combo(new String[]{"SHA256withRSA", "SHA1withRSA", "SHA512withRSA"}, 160);
+        JComboBox<String> signAlgCombo = Fields.combo(
+                new String[]{"SHA256withRSA", "SHA1withRSA", "SHA512withRSA", "SM3withSM2"}, 160);
         JButton doSignBtn = Buttons.primary("为选中文件签名");
         JButton doVerifyBtn = Buttons.secondary("验证选中文件签名");
 
@@ -251,9 +272,14 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
         signPanel.add(signActions, BorderLayout.SOUTH);
         bottomTabs.addTab(I18n.get("tool.batchdigest.tab.sign", "数字签名与验签 (Signature)"), signPanel);
 
-        root.add(controlCard, BorderLayout.NORTH);
-        root.add(tableCard, BorderLayout.CENTER);
-        root.add(bottomTabs, BorderLayout.SOUTH);
+        statusStrip = new StatusStrip();
+        JPanel mainArea = Layouts.box(0, Tokens.SPACE_SM);
+        mainArea.add(controlCard, BorderLayout.NORTH);
+        mainArea.add(tableCard, BorderLayout.CENTER);
+        mainArea.add(bottomTabs, BorderLayout.SOUTH);
+
+        root.add(mainArea, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         return root;
     }
 
@@ -318,10 +344,80 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
 
     private void refreshTablePlaceholder() {
         tableModel.setRowCount(0);
+        String pending = "-";
         for (File f : selectedFiles) {
-            tableModel.addRow(new Object[]{"-", f.getName(), formatSize(f.length()), "待计算...", "待计算...", "待计算...", "-"});
+            tableModel.addRow(new Object[]{
+                    "-", f.getName(), formatSize(f.length()),
+                    sha256Check.isSelected() ? pending : "-",
+                    sha1Check.isSelected() ? pending : "-",
+                    sha512Check.isSelected() ? pending : "-",
+                    md5Check.isSelected() ? pending : "-",
+                    sm3Check.isSelected() ? pending : "-",
+                    "-"
+            });
         }
         progressLabel.setText("共 " + selectedFiles.size() + " 个文件就绪");
+    }
+
+    private void syncColumnVisibility() {
+        setDigestColumnVisible(3, sha256Check.isSelected(), 240);
+        setDigestColumnVisible(4, sha1Check.isSelected(), 190);
+        setDigestColumnVisible(5, sha512Check.isSelected(), 240);
+        setDigestColumnVisible(6, md5Check.isSelected(), 200);
+        setDigestColumnVisible(7, sm3Check.isSelected(), 240);
+    }
+
+    private void setDigestColumnVisible(int colIndex, boolean visible, int preferredWidth) {
+        var col = resultTable.getColumnModel().getColumn(colIndex);
+        if (visible) {
+            col.setMinWidth(60);
+            col.setMaxWidth(Integer.MAX_VALUE);
+            col.setPreferredWidth(preferredWidth);
+        } else {
+            col.setMinWidth(0);
+            col.setMaxWidth(0);
+            col.setPreferredWidth(0);
+        }
+    }
+
+    private void handleDroppedPaths(List<java.nio.file.Path> paths) {
+        Set<File> existing = new HashSet<>(selectedFiles);
+        boolean hasDir = false;
+        for (java.nio.file.Path path : paths) {
+            File f = path.toFile();
+            if (f.isFile() && existing.add(f)) {
+                selectedFiles.add(f);
+            } else if (f.isDirectory()) {
+                hasDir = true;
+            }
+        }
+        refreshTablePlaceholder();
+        if (hasDir) {
+            List<File> dirs = paths.stream().map(java.nio.file.Path::toFile).filter(File::isDirectory).toList();
+            new SwingWorker<List<File>, Void>() {
+                @Override
+                protected List<File> doInBackground() {
+                    List<File> added = new ArrayList<>();
+                    for (File dir : dirs) {
+                        for (File f : service.scanFiles(dir, true)) {
+                            if (existing.add(f)) {
+                                added.add(f);
+                            }
+                        }
+                    }
+                    return added;
+                }
+
+                @Override
+                protected void done() {
+                    try {
+                        selectedFiles.addAll(get());
+                        refreshTablePlaceholder();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }.execute();
+        }
     }
 
     private void startBatchCalculation() {
@@ -503,9 +599,11 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
         tableModel.setValueAt(r.getMatchStatus(), row, 0);
         tableModel.setValueAt(formatSize(r.getFileSize()), row, 2);
         tableModel.setValueAt(r.getHashes().getOrDefault("SHA-256", "-"), row, 3);
-        tableModel.setValueAt(r.getHashes().getOrDefault("MD5", "-"), row, 4);
-        tableModel.setValueAt(r.getHashes().getOrDefault("SM3", "-"), row, 5);
-        tableModel.setValueAt(r.getDurationMillis() + " ms", row, 6);
+        tableModel.setValueAt(r.getHashes().getOrDefault("SHA-1", "-"), row, 4);
+        tableModel.setValueAt(r.getHashes().getOrDefault("SHA-512", "-"), row, 5);
+        tableModel.setValueAt(r.getHashes().getOrDefault("MD5", "-"), row, 6);
+        tableModel.setValueAt(r.getHashes().getOrDefault("SM3", "-"), row, 7);
+        tableModel.setValueAt(r.getDurationMillis() + " ms", row, 8);
     }
 
     private void runChecksumMatch() {
@@ -605,7 +703,7 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
                 if (keyPem.contains("CERTIFICATE")) {
                     pk = CertUtils.parseCertFromPem(keyPem).getPublicKey();
                 } else {
-                    pk = CertUtils.parseCertFromPem(keyPem).getPublicKey(); // 尝试当作证书解析
+                    pk = parsePublicKeyFromPem(keyPem, alg);
                 }
                 byte[] sigBytes = Base64.getDecoder().decode(sigStr);
                 return service.verifyFileSignature(targetFile, pk, sigBytes, alg);
@@ -626,6 +724,18 @@ public class BatchDigestPanel extends ToolPanel implements ManagedResourceOwner 
                 }
             }
         }.execute();
+    }
+
+    private static PublicKey parsePublicKeyFromPem(String pem, String alg) throws Exception {
+        String body = pem.replaceAll("-----BEGIN [^-]+-----", "")
+                .replaceAll("-----END [^-]+-----", "")
+                .replaceAll("\\s+", "");
+        byte[] der = Base64.getDecoder().decode(body);
+        X509EncodedKeySpec spec = new X509EncodedKeySpec(der);
+        if (alg != null && alg.toUpperCase().contains("SM2")) {
+            return KeyFactory.getInstance("EC", "BC").generatePublic(spec);
+        }
+        return KeyFactory.getInstance("RSA").generatePublic(spec);
     }
 
     private static String formatSize(long bytes) {

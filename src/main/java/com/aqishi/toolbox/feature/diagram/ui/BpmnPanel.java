@@ -1,31 +1,44 @@
 package com.aqishi.toolbox.feature.diagram.ui;
 
-import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.diagram.domain.LayeredLayout;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
 import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
+import javax.swing.filechooser.FileNameExtensionFilter;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.geom.Line2D;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -93,14 +106,20 @@ public class BpmnPanel extends ToolPanel {
     private JLabel nameLabel;
     private JLabel condLabel;
     private JLabel propEmptyHint;
+    private StatusStrip statusStrip;
+    private JButton undoBtn;
+    private JButton redoBtn;
 
     private boolean updatingProperties = false;
+    private boolean orthogonalRouting = false;
+    private double zoomFactor = 1.0;
+
+    private final Deque<GraphSnapshot> undoStack = new ArrayDeque<>();
+    private final Deque<GraphSnapshot> redoStack = new ArrayDeque<>();
+    private static final int MAX_HISTORY = 50;
 
     public BpmnPanel() {
         super(ToolCatalog.BPMN_DESIGNER);
-        
-        // 初始化默认流程
-        initDefaultProcess();
     }
 
     private void initDefaultProcess() {
@@ -233,16 +252,41 @@ public class BpmnPanel extends ToolPanel {
                 layoutBtn.getPreferredSize().width + Tokens.SPACE_MD, Tokens.CONTROL_HEIGHT));
         layoutBtn.addActionListener(e -> autoLayout());
 
-        JButton exportXmlBtn = Buttons.primary("导出 XML");
+        JButton importXmlBtn = Buttons.secondary(I18n.get("diagram.kit.importFile"), WorkbenchIcons.upload());
+        importXmlBtn.addActionListener(e -> importBpmXml());
+
+        JButton exportXmlBtn = Buttons.primary("导出 XML", WorkbenchIcons.download());
         exportXmlBtn.addActionListener(e -> exportBpmXml());
 
         JButton exportPngBtn = Buttons.secondary("导出图片");
         exportPngBtn.addActionListener(e -> exportPng());
 
+        undoBtn = Buttons.ghost(I18n.get("diagram.kit.undo"));
+        undoBtn.setEnabled(false);
+        undoBtn.addActionListener(e -> undo());
+
+        redoBtn = Buttons.ghost(I18n.get("diagram.kit.redo"));
+        redoBtn.setEnabled(false);
+        redoBtn.addActionListener(e -> redo());
+
+        JCheckBox orthoCheck = Fields.check(I18n.get("diagram.kit.orthogonal"), false);
+        orthoCheck.addActionListener(e -> {
+            orthogonalRouting = orthoCheck.isSelected();
+            canvasPanel.repaint();
+        });
+
+        JButton fitViewBtn = Buttons.ghost(I18n.get("diagram.kit.fitView"));
+        fitViewBtn.addActionListener(e -> fitToView());
+
         ActionBar actions = new ActionBar();
         actions.left(layoutBtn);
+        actions.left(undoBtn);
+        actions.left(redoBtn);
+        actions.left(orthoCheck);
+        actions.left(fitViewBtn);
         actions.left(deleteBtn);
         actions.left(clearBtn);
+        actions.right(importXmlBtn);
         actions.right(exportPngBtn);
         actions.right(exportXmlBtn);
 
@@ -302,8 +346,33 @@ public class BpmnPanel extends ToolPanel {
 
         updatePropertyPanelVisibility();
 
+        if (nodes.isEmpty()) {
+            initDefaultProcess();
+        }
+        statusStrip = new StatusStrip();
         root.add(actions, BorderLayout.NORTH);
         root.add(workspace(paletteCard, canvasCard, propCard), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
+        DropZones.installSingleFileDrop(canvasPanel, this::loadBpmnFile);
+
+        canvasPanel.addMouseWheelListener(e -> {
+            if (e.isControlDown()) {
+                double factor = e.getWheelRotation() < 0 ? 1.1 : 0.9;
+                setZoom(zoomFactor * factor);
+                e.consume();
+            }
+        });
+
+        int shortcutMask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke(KeyEvent.VK_Z, shortcutMask), "bpmnUndo");
+        root.getActionMap().put("bpmnUndo", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent e) { undo(); }
+        });
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke(KeyEvent.VK_Y, shortcutMask), "bpmnRedo");
+        root.getActionMap().put("bpmnRedo", new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent e) { redo(); }
+        });
 
         // 快捷键支持
         canvasPanel.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(KeyStroke.getKeyStroke(KeyEvent.VK_DELETE, 0), "deleteAction");
@@ -352,12 +421,15 @@ public class BpmnPanel extends ToolPanel {
             @Override
             public void mousePressed(MouseEvent e) {
                 canvasPanel.requestFocusInWindow();
+                if (SwingUtilities.isLeftMouseButton(e)) {
+                    lastMousePoint = toModelPoint(e.getPoint());
+                }
                 if (checkPopupTrigger(e)) return;
                 // 只有左键开始拖动、框选或连线。Windows 上右键菜单在松开时才触发、松开事件会直接返回，
                 // 若按下时就进入了框选或连线状态，这些状态会残留到下一次左键操作。
                 if (!SwingUtilities.isLeftMouseButton(e)) return;
 
-                Point p = e.getPoint();
+                Point p = toModelPoint(e.getPoint());
                 lastMousePoint = p;
 
                 if (currentMode == Mode.SELECT) {
@@ -385,6 +457,7 @@ public class BpmnPanel extends ToolPanel {
 
                     BpmnNode clickedNode = findNodeAt(p);
                     if (clickedNode != null) {
+                        saveHistory();
                         if (selectedNodes.contains(clickedNode)) {
                             draggedNode = clickedNode;
                         } else {
@@ -418,6 +491,7 @@ public class BpmnPanel extends ToolPanel {
                         currentMousePoint = p;
                     }
                 } else {
+                    saveHistory();
                     // 新增节点
                     String type = "";
                     String prefix = "";
@@ -507,7 +581,7 @@ public class BpmnPanel extends ToolPanel {
         canvasPanel.addMouseMotionListener(new MouseMotionAdapter() {
             @Override
             public void mouseDragged(MouseEvent e) {
-                Point p = e.getPoint();
+                Point p = toModelPoint(e.getPoint());
                 if (currentMode == Mode.SELECT) {
                     if (isConnectingViaHandle) {
                         checkForMagnet(p);
@@ -747,11 +821,13 @@ public class BpmnPanel extends ToolPanel {
 
     private void deleteSelected() {
         if (selectedNode != null) {
+            saveHistory();
             edges.removeIf(edge -> selectedNodes.contains(edge.source) || selectedNodes.contains(edge.target));
             nodes.removeAll(selectedNodes);
             clearSelection();
             adjustCanvasSize();
         } else if (selectedEdge != null) {
+            saveHistory();
             edges.remove(selectedEdge);
             clearSelection();
         }
@@ -1131,17 +1207,17 @@ public class BpmnPanel extends ToolPanel {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
 
-                g2.setColor(canvasPanel.getBackground());
+                g2.setColor(Color.WHITE);
                 g2.fillRect(0, 0, w, h);
 
                 g2.translate(-minX, -minY);
-                canvasPanel.drawAll(g2);
+                canvasPanel.drawExport(g2);
                 g2.dispose();
 
                 ImageIO.write(image, "png", file);
-                UIUtils.info(canvasPanel, "导出成功：" + file.getName());
+                if (statusStrip != null) statusStrip.success(file.getName());
             } catch (Exception ex) {
-                UIUtils.error(canvasPanel, "导出失败: " + ex.getMessage());
+                if (statusStrip != null) statusStrip.error(ex.getMessage());
             }
         }
     }
@@ -1440,18 +1516,20 @@ public class BpmnPanel extends ToolPanel {
             setFocusable(true);
         }
 
+        // 绘制框选虚线范围矩形
         @Override
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
-            Graphics2D g2 = (Graphics2D) g;
+            Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+            g2.scale(zoomFactor, zoomFactor);
 
             // 绘制网格
             drawGrid(g2);
 
             // 绘制所有连线
-            drawAllEdges(g2);
+            drawAllEdges(g2, false);
 
             // 绘制框选虚线范围矩形
             if (currentMode == Mode.SELECT_BOX && selectionRect != null) {
@@ -1464,22 +1542,21 @@ public class BpmnPanel extends ToolPanel {
 
             // 绘制连接临时虚线与吸附磁感高亮
             if (isConnectingViaHandle && connectSourceNode != null) {
-                g2.setColor(UIManager.getColor("Component.warningBorderColor"));
-                if (g2.getColor() == null) g2.setColor(Color.ORANGE);
+                g2.setColor(Tokens.warning());
                 g2.setStroke(new BasicStroke(1.5f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10.0f, new float[]{5f}, 0.0f));
                 Point p1 = connectSourceNode.getPortPoint(connectSourcePortIndex);
                 g2.drawLine(p1.x, p1.y, currentMousePoint.x, currentMousePoint.y);
 
                 if (tempTargetNode != null && tempTargetPortIndex != -1) {
                     Point mPt = tempTargetNode.getPortPoint(tempTargetPortIndex);
-                    g2.setColor(Color.RED);
+                    g2.setColor(Tokens.danger());
                     g2.setStroke(new BasicStroke(2.0f));
                     g2.drawOval(mPt.x - 5, mPt.y - 5, 10, 10);
                 }
             }
 
             // 绘制所有节点
-            drawAllNodes(g2);
+            drawAllNodes(g2, false);
 
             // 绘制选中节点右侧的快捷连线手柄
             if (currentMode == Mode.SELECT && selectedNode != null) {
@@ -1490,11 +1567,12 @@ public class BpmnPanel extends ToolPanel {
             if (currentMode == Mode.CONNECT || isConnectingViaHandle) {
                 drawAllPorts(g2);
             }
+            g2.dispose();
         }
 
-        void drawAll(Graphics2D g2) {
-            drawAllEdges(g2);
-            drawAllNodes(g2);
+        void drawExport(Graphics2D g2) {
+            drawAllEdges(g2, true);
+            drawAllNodes(g2, true);
         }
 
         private void drawGrid(Graphics2D g2) {
@@ -1515,11 +1593,12 @@ public class BpmnPanel extends ToolPanel {
             }
         }
 
-        private void drawAllNodes(Graphics2D g2) {
+        private void drawAllNodes(Graphics2D g2, boolean exportLight) {
             for (BpmnNode node : nodes) {
-                boolean isSelected = selectedNodes.contains(node);
-                Color borderTheme = isSelected ? UIManager.getColor("Component.focusColor") : UIManager.getColor("Component.borderColor");
-                if (borderTheme == null) borderTheme = isSelected ? Color.BLUE : Color.GRAY;
+                boolean isSelected = !exportLight && selectedNodes.contains(node);
+                Color borderTheme = isSelected ? Tokens.accent() : (exportLight ? Color.DARK_GRAY : Tokens.border());
+                Color labelFg = exportLight ? Color.DARK_GRAY : Tokens.foreground();
+                Color nodeFill = exportLight ? new Color(245, 245, 245) : Tokens.surface();
 
                 g2.setStroke(new BasicStroke(isSelected ? 2.5f : 1.5f));
 
@@ -1530,7 +1609,7 @@ public class BpmnPanel extends ToolPanel {
                     if (isSelected) g2.setColor(borderTheme);
                     g2.drawOval(node.x, node.y, node.w, node.h);
 
-                    drawNodeName(g2, node);
+                    drawNodeName(g2, node, labelFg);
                 } else if (node.type.equals(TYPE_END)) {
                     g2.setColor(new Color(242, 222, 222, 220));
                     g2.fillOval(node.x, node.y, node.w, node.h);
@@ -1539,7 +1618,7 @@ public class BpmnPanel extends ToolPanel {
                     g2.setStroke(new BasicStroke(isSelected ? 3.5f : 3.0f));
                     g2.drawOval(node.x, node.y, node.w, node.h);
 
-                    drawNodeName(g2, node);
+                    drawNodeName(g2, node, labelFg);
                 } else if (node.type.equals(TYPE_GATEWAY) || node.type.equals(TYPE_PARALLEL_GATEWAY) || node.type.equals(TYPE_EVENT_GATEWAY)) {
                     int[] xPoints = {node.x + node.w / 2, node.x + node.w, node.x + node.w / 2, node.x};
                     int[] yPoints = {node.y, node.y + node.h / 2, node.y + node.h, node.y + node.h / 2};
@@ -1562,16 +1641,15 @@ public class BpmnPanel extends ToolPanel {
                         g2.drawOval(node.x + 18, node.y + 18, 14, 14);
                     }
 
-                    drawNodeName(g2, node);
+                    drawNodeName(g2, node, labelFg);
                 } else {
-                    g2.setColor(UIManager.getColor("Panel.background"));
-                    if (g2.getColor() == null) g2.setColor(new Color(245, 245, 245));
+                    g2.setColor(nodeFill);
                     g2.fillRoundRect(node.x, node.y, node.w, node.h, 10, 10);
-                    
+
                     g2.setColor(borderTheme);
                     g2.drawRoundRect(node.x, node.y, node.w, node.h, 10, 10);
 
-                    g2.setColor(UIManager.getColor("Label.foreground"));
+                    g2.setColor(labelFg);
                     if (node.type.equals(TYPE_USER_TASK)) {
                         g2.drawOval(node.x + 10, node.y + 10, 8, 8);
                         g2.drawArc(node.x + 6, node.y + 18, 16, 7, 0, 180);
@@ -1586,7 +1664,7 @@ public class BpmnPanel extends ToolPanel {
                         g2.drawLine(node.x + 22, node.y + 8, node.x + 15, node.y + 13);
                     } else if (node.type.equals(TYPE_SEND_TASK)) {
                         g2.fillRect(node.x + 8, node.y + 8, 14, 10);
-                        g2.setColor(UIManager.getColor("Panel.background"));
+                        g2.setColor(nodeFill);
                         g2.drawLine(node.x + 8, node.y + 8, node.x + 15, node.y + 13);
                         g2.drawLine(node.x + 22, node.y + 8, node.x + 15, node.y + 13);
                     } else if (node.type.equals(TYPE_SCRIPT_TASK)) {
@@ -1599,8 +1677,8 @@ public class BpmnPanel extends ToolPanel {
                         g2.drawLine(node.x + 15, node.y + 8, node.x + 15, node.y + 19);
                     }
 
-                    g2.setFont(UIUtils.plainFont().deriveFont(12f));
-                    g2.setColor(UIManager.getColor("Label.foreground"));
+                    g2.setFont(Tokens.fontBody());
+                    g2.setColor(labelFg);
                     FontMetrics fm = g2.getFontMetrics();
                     int textY = node.y + 35;
                     String[] lines = wrapText(node.name, node.w - 15, fm);
@@ -1613,9 +1691,9 @@ public class BpmnPanel extends ToolPanel {
             }
         }
 
-        private void drawNodeName(Graphics2D g2, BpmnNode node) {
-            g2.setFont(UIUtils.plainFont().deriveFont(12f));
-            g2.setColor(UIManager.getColor("Label.foreground"));
+        private void drawNodeName(Graphics2D g2, BpmnNode node, Color fg) {
+            g2.setFont(Tokens.fontBody());
+            g2.setColor(fg);
             FontMetrics fm = g2.getFontMetrics();
             int textX = node.x + (node.w - fm.stringWidth(node.name)) / 2;
             int textY = node.y + node.h + 16;
@@ -1648,26 +1726,33 @@ public class BpmnPanel extends ToolPanel {
             }
         }
 
-        private void drawAllEdges(Graphics2D g2) {
+        private void drawAllEdges(Graphics2D g2, boolean exportLight) {
             for (BpmnEdge edge : edges) {
-                boolean isSelected = (edge == selectedEdge);
-                g2.setColor(isSelected ? UIManager.getColor("Component.focusColor") : UIManager.getColor("Label.foreground"));
-                if (g2.getColor() == null) g2.setColor(isSelected ? Color.BLUE : Color.BLACK);
+                boolean isSelected = !exportLight && (edge == selectedEdge);
+                g2.setColor(isSelected ? Tokens.accent() : (exportLight ? Color.DARK_GRAY : Tokens.foreground()));
 
                 g2.setStroke(new BasicStroke(isSelected ? 2.5f : 1.5f));
 
                 Point p1 = edge.getIntersectionPointSource();
                 Point p2 = edge.getIntersectionPointTarget();
 
-                g2.drawLine(p1.x, p1.y, p2.x, p2.y);
-                drawArrow(g2, p1, p2);
+                if (orthogonalRouting) {
+                    int midX = (p1.x + p2.x) / 2;
+                    g2.drawLine(p1.x, p1.y, midX, p1.y);
+                    g2.drawLine(midX, p1.y, midX, p2.y);
+                    g2.drawLine(midX, p2.y, p2.x, p2.y);
+                    drawArrow(g2, new Point(midX, p2.y), p2);
+                } else {
+                    g2.drawLine(p1.x, p1.y, p2.x, p2.y);
+                    drawArrow(g2, p1, p2);
+                }
 
                 String text = edge.name;
                 if (edge.condition != null && !edge.condition.isEmpty()) {
                     text = (text.isEmpty() ? "" : text + " ") + "[" + edge.condition + "]";
                 }
                 if (!text.isEmpty()) {
-                    g2.setFont(UIUtils.plainFont().deriveFont(11f));
+                    g2.setFont(Tokens.fontCaption());
                     FontMetrics fm = g2.getFontMetrics();
                     int midX = (p1.x + p2.x) / 2;
                     int midY = (p1.y + p2.y) / 2 - 5;
@@ -1711,6 +1796,192 @@ public class BpmnPanel extends ToolPanel {
                 list.add(currentLine.toString());
             }
             return list.toArray(new String[0]);
+        }
+    }
+
+    private Point toModelPoint(Point viewPt) {
+        return zoomFactor == 1.0 ? viewPt
+                : new Point((int) Math.round(viewPt.x / zoomFactor), (int) Math.round(viewPt.y / zoomFactor));
+    }
+
+    private void setZoom(double nextZoom) {
+        zoomFactor = Math.max(0.4, Math.min(2.5, nextZoom));
+        adjustCanvasSize();
+        canvasPanel.repaint();
+        if (statusStrip != null) {
+            statusStrip.info(Math.round(zoomFactor * 100) + "%");
+        }
+    }
+
+    private void fitToView() {
+        if (nodes.isEmpty() || scrollPane == null) return;
+        int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, maxX = 0, maxY = 0;
+        for (BpmnNode n : nodes) {
+            minX = Math.min(minX, n.x);
+            minY = Math.min(minY, n.y);
+            maxX = Math.max(maxX, n.x + n.w);
+            maxY = Math.max(maxY, n.y + n.h);
+        }
+        Dimension ext = scrollPane.getViewport().getExtentSize();
+        if (ext.width > 40 && ext.height > 40 && maxX > minX && maxY > minY) {
+            double zx = (ext.width - 60.0) / (maxX - minX);
+            double zy = (ext.height - 60.0) / (maxY - minY);
+            setZoom(Math.min(1.2, Math.min(zx, zy)));
+            scrollPane.getViewport().setViewPosition(new Point(
+                    Math.max(0, (int) (minX * zoomFactor) - 24),
+                    Math.max(0, (int) (minY * zoomFactor) - 24)));
+        }
+    }
+
+    private void saveHistory() {
+        undoStack.push(captureSnapshot());
+        while (undoStack.size() > MAX_HISTORY) {
+            undoStack.removeLast();
+        }
+        redoStack.clear();
+        updateHistoryButtons();
+    }
+
+    private void undo() {
+        if (undoStack.isEmpty()) return;
+        redoStack.push(captureSnapshot());
+        restoreSnapshot(undoStack.pop());
+        updateHistoryButtons();
+    }
+
+    private void redo() {
+        if (redoStack.isEmpty()) return;
+        undoStack.push(captureSnapshot());
+        restoreSnapshot(redoStack.pop());
+        updateHistoryButtons();
+    }
+
+    private void updateHistoryButtons() {
+        if (undoBtn != null) undoBtn.setEnabled(!undoStack.isEmpty());
+        if (redoBtn != null) redoBtn.setEnabled(!redoStack.isEmpty());
+    }
+
+    private GraphSnapshot captureSnapshot() {
+        List<BpmnNode> nCopy = new ArrayList<>();
+        Map<BpmnNode, BpmnNode> map = new java.util.IdentityHashMap<>();
+        for (BpmnNode n : nodes) {
+            BpmnNode c = new BpmnNode(n.type, n.id, n.name, n.x, n.y);
+            nCopy.add(c);
+            map.put(n, c);
+        }
+        List<BpmnEdge> eCopy = new ArrayList<>();
+        for (BpmnEdge e : edges) {
+            BpmnNode s = map.get(e.source), t = map.get(e.target);
+            if (s != null && t != null) {
+                BpmnEdge ec = new BpmnEdge(e.id, e.name, s, t, e.sourcePortIndex, e.targetPortIndex);
+                ec.condition = e.condition;
+                eCopy.add(ec);
+            }
+        }
+        return new GraphSnapshot(nCopy, eCopy);
+    }
+
+    private void restoreSnapshot(GraphSnapshot snap) {
+        nodes.clear();
+        edges.clear();
+        nodes.addAll(snap.nodes);
+        edges.addAll(snap.edges);
+        clearSelection();
+        adjustCanvasSize();
+        canvasPanel.repaint();
+    }
+
+    private record GraphSnapshot(List<BpmnNode> nodes, List<BpmnEdge> edges) {
+    }
+
+    private void importBpmXml() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setFileFilter(new FileNameExtensionFilter("BPMN / XML (*.bpmn, *.xml)", "bpmn", "xml"));
+        if (chooser.showOpenDialog(canvasPanel) == JFileChooser.APPROVE_OPTION) {
+            loadBpmnFile(chooser.getSelectedFile().toPath());
+        }
+    }
+
+    private void loadBpmnFile(Path path) {
+        try {
+            DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+            dbf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+            dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            dbf.setNamespaceAware(true);
+            org.w3c.dom.Document doc = dbf.newDocumentBuilder().parse(path.toFile());
+
+            Map<String, Point> bounds = new HashMap<>();
+            org.w3c.dom.NodeList shapes = doc.getElementsByTagNameNS("*", "BPMNShape");
+            for (int i = 0; i < shapes.getLength(); i++) {
+                org.w3c.dom.Element el = (org.w3c.dom.Element) shapes.item(i);
+                String ref = el.getAttribute("bpmnElement");
+                org.w3c.dom.NodeList rectList = el.getElementsByTagNameNS("*", "Bounds");
+                if (!ref.isEmpty() && rectList.getLength() > 0) {
+                    org.w3c.dom.Element b = (org.w3c.dom.Element) rectList.item(0);
+                    bounds.put(ref, new Point(
+                            (int) Double.parseDouble(b.getAttribute("x")),
+                            (int) Double.parseDouble(b.getAttribute("y"))));
+                }
+            }
+
+            List<BpmnNode> parsedNodes = new ArrayList<>();
+            Map<String, BpmnNode> byId = new HashMap<>();
+            String[] tagTypes = {TYPE_START, TYPE_END, TYPE_USER_TASK, TYPE_SERVICE_TASK, TYPE_RECEIVE_TASK,
+                    TYPE_SEND_TASK, TYPE_SCRIPT_TASK, TYPE_BUSINESS_RULE_TASK, TYPE_GATEWAY,
+                    TYPE_PARALLEL_GATEWAY, TYPE_EVENT_GATEWAY, "eventBasedGateway"};
+            int autoX = 80, autoY = 180;
+            for (String tag : tagTypes) {
+                org.w3c.dom.NodeList nl = doc.getElementsByTagNameNS("*", tag);
+                String normType = "eventBasedGateway".equals(tag) ? TYPE_EVENT_GATEWAY : tag;
+                for (int i = 0; i < nl.getLength(); i++) {
+                    org.w3c.dom.Element el = (org.w3c.dom.Element) nl.item(i);
+                    String id = el.getAttribute("id");
+                    if (id.isEmpty()) continue;
+                    String name = el.getAttribute("name");
+                    if (name.isEmpty()) name = id;
+                    Point pt = bounds.getOrDefault(id, new Point(autoX, autoY));
+                    if (!bounds.containsKey(id)) {
+                        autoX += 160;
+                        if (autoX > 900) { autoX = 80; autoY += 120; }
+                    }
+                    BpmnNode node = new BpmnNode(normType, id, name, pt.x, pt.y);
+                    parsedNodes.add(node);
+                    byId.put(id, node);
+                }
+            }
+
+            List<BpmnEdge> parsedEdges = new ArrayList<>();
+            org.w3c.dom.NodeList flows = doc.getElementsByTagNameNS("*", "sequenceFlow");
+            for (int i = 0; i < flows.getLength(); i++) {
+                org.w3c.dom.Element el = (org.w3c.dom.Element) flows.item(i);
+                BpmnNode s = byId.get(el.getAttribute("sourceRef"));
+                BpmnNode t = byId.get(el.getAttribute("targetRef"));
+                if (s != null && t != null) {
+                    BpmnEdge edge = new BpmnEdge(el.getAttribute("id"), el.getAttribute("name"), s, t, 1, 3);
+                    org.w3c.dom.NodeList conds = el.getElementsByTagNameNS("*", "conditionExpression");
+                    if (conds.getLength() > 0) edge.condition = conds.item(0).getTextContent().trim();
+                    parsedEdges.add(edge);
+                }
+            }
+
+            if (parsedNodes.isEmpty()) {
+                if (statusStrip != null) statusStrip.warn("BPMN");
+                return;
+            }
+            saveHistory();
+            nodes.clear();
+            edges.clear();
+            nodes.addAll(parsedNodes);
+            edges.addAll(parsedEdges);
+            clearSelection();
+            adjustCanvasSize();
+            canvasPanel.repaint();
+            if (statusStrip != null) statusStrip.success(path.getFileName().toString());
+        } catch (Exception ex) {
+            Errors.ignored("BpmnPanel.loadBpmnFile", ex);
+            if (statusStrip != null) statusStrip.error(String.valueOf(ex.getMessage()));
         }
     }
 }

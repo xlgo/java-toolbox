@@ -4,13 +4,16 @@ import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.imageio.ImageIO;
 import javax.imageio.ImageReadParam;
@@ -21,32 +24,30 @@ import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.Base64;
-import java.util.concurrent.ExecutorService;
 import java.util.Iterator;
+import java.util.concurrent.ExecutorService;
 
 /**
- * Base64 图片互转面板。
- * <p>所有耗时操作（文件读取、Base64编解码、图片解码）均在后台线程执行。</p>
+ * Base64 图片互转工作台：
+ * 懒初始化守护线程池、支持拖拽图片文件与 Ctrl+V 粘贴截图、实时尺寸元数据展示及 PNG/JPEG 多格式导出。
  */
 public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner {
 
-    /**
-     * Base64 doubles the size of the input and the preview decodes it again, so
-     * a large file costs several times its own footprint. Refusing up front
-     * keeps a multi-hundred-MB image from taking the desktop down with it.
-     */
     private static final long MAX_IMAGE_BYTES = 32L * 1024 * 1024;
-
-    private final ExecutorService imageWorker = DaemonThreads.single("base64-image");
-
     private static final int DISPLAY_LIMIT = 5000;
+
+    private volatile ExecutorService imageWorker;
+    private StatusStrip statusStrip;
 
     // 图片转 Base64
     private JLabel uploadPreview;
+    private JLabel uploadMetaLabel;
     private JTextArea base64Output;
+    private JButton selectImgBtn;
     private byte[] loadedImageBytes;
     private String loadedImageFormat = "png";
     private String fullBase64Output = "";
@@ -54,56 +55,85 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
     // Base64 转图片
     private JTextArea base64Input;
     private JLabel downloadPreview;
+    private JLabel downloadMetaLabel;
     private byte[] decodedImageBytes;
 
     public Base64ImagePanel() {
         super(ToolCatalog.BASE64_IMAGE);
     }
 
+    private ExecutorService getWorker() {
+        ExecutorService current = imageWorker;
+        if (current == null || current.isShutdown()) {
+            synchronized (this) {
+                current = imageWorker;
+                if (current == null || current.isShutdown()) {
+                    current = DaemonThreads.single("base64-image");
+                    imageWorker = current;
+                }
+            }
+        }
+        return current;
+    }
+
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
         // ===== 左半部：图片 -> Base64 =====
-        // 预览标签不设 opaque，直接透出卡片底色；JLabel 只会居中摆放图标而不会缩放它，
-        // 所以小图不会被拉伸变形；scaleImagePreview 已把大图压到 180px 以内，
-        // 再包一层滚动区兜底——窗口被拖到比图还窄时可以滚动查看而不是被裁掉。
-        uploadPreview = new JLabel("未加载图片", SwingConstants.CENTER);
-        uploadPreview.setPreferredSize(new Dimension(200, 200));
+        uploadPreview = new JLabel(I18n.get("codec.kit.image.dropHint"), SwingConstants.CENTER);
+        uploadPreview.setPreferredSize(new Dimension(220, 190));
+        uploadMetaLabel = Fields.caption(" ");
+        uploadMetaLabel.setHorizontalAlignment(SwingConstants.CENTER);
 
         base64Output = Fields.output(8, 20);
         base64Output.setLineWrap(false);
 
-        JButton selectImgBtn = Buttons.primary("选择图片...");
-        JButton copyBase64Btn = Buttons.ghost("复制 Base64");
+        selectImgBtn = Buttons.primary("选择图片...", WorkbenchIcons.folder());
+        JButton clearLeftBtn = Buttons.ghost(I18n.get("devtools.clear"), WorkbenchIcons.clear());
+        JButton copyBase64Btn = Buttons.ghost("复制 Base64", WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBase64Btn, () -> fullBase64Output, statusStrip);
 
-        Card uploadPreviewCard = new Card("预览", "图片 转 Base64").setFlush(true);
-        uploadPreviewCard.setContent(transparentScroll(uploadPreview));
+        JPanel uploadBody = Layouts.box(0, Tokens.SPACE_XS);
+        uploadBody.add(transparentScroll(uploadPreview), BorderLayout.CENTER);
+        uploadBody.add(uploadMetaLabel, BorderLayout.SOUTH);
+
+        Card uploadPreviewCard = Card.flush("图片 转 Base64");
+        uploadPreviewCard.setContent(uploadBody);
+        uploadPreviewCard.addHeaderAction(clearLeftBtn);
         uploadPreviewCard.addHeaderAction(selectImgBtn);
 
         Card base64OutCard = Card.flush("输出 Base64 String");
         base64OutCard.setContent(Fields.scroll(base64Output));
         base64OutCard.addHeaderAction(copyBase64Btn);
 
-        // 预览高度自适应放 NORTH，Base64 文本放 CENTER 吃掉剩余高度
         JPanel leftPanel = Layouts.box(0, Tokens.SPACE_LG);
         leftPanel.add(uploadPreviewCard, BorderLayout.NORTH);
         leftPanel.add(base64OutCard, BorderLayout.CENTER);
 
         // ===== 右半部：Base64 -> 图片 =====
         downloadPreview = new JLabel("输入 Base64 并点击解析后在此预览", SwingConstants.CENTER);
-        downloadPreview.setPreferredSize(new Dimension(200, 200));
+        downloadPreview.setPreferredSize(new Dimension(220, 190));
+        downloadMetaLabel = Fields.caption(" ");
+        downloadMetaLabel.setHorizontalAlignment(SwingConstants.CENTER);
 
         base64Input = Fields.area(8, 20);
         base64Input.setLineWrap(false);
 
-        JButton parseBtn = Buttons.primary("解析并预览");
-        JButton saveBtn = Buttons.secondary("保存图片...");
-        JButton clearRightBtn = Buttons.ghost("清空");
+        JButton parseBtn = Buttons.primary("解析并预览", WorkbenchIcons.play());
+        JButton savePngBtn = Buttons.secondary(I18n.get("codec.kit.image.exportPng"), WorkbenchIcons.download());
+        JButton saveJpgBtn = Buttons.secondary(I18n.get("codec.kit.image.exportJpg"), WorkbenchIcons.download());
+        JButton clearRightBtn = Buttons.ghost("清空", WorkbenchIcons.clear());
 
-        Card downloadPreviewCard = new Card("预览", "Base64 转 图片").setFlush(true);
-        downloadPreviewCard.setContent(transparentScroll(downloadPreview));
-        downloadPreviewCard.addHeaderAction(saveBtn);
+        JPanel downloadBody = Layouts.box(0, Tokens.SPACE_XS);
+        downloadBody.add(transparentScroll(downloadPreview), BorderLayout.CENTER);
+        downloadBody.add(downloadMetaLabel, BorderLayout.SOUTH);
+
+        Card downloadPreviewCard = Card.flush("Base64 转 图片");
+        downloadPreviewCard.setContent(downloadBody);
+        downloadPreviewCard.addHeaderAction(savePngBtn);
+        downloadPreviewCard.addHeaderAction(saveJpgBtn);
 
         Card base64InCard = Card.flush("输入 Base64 String");
         base64InCard.setContent(Fields.scroll(base64Input));
@@ -114,159 +144,192 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
         rightPanel.add(downloadPreviewCard, BorderLayout.NORTH);
         rightPanel.add(base64InCard, BorderLayout.CENTER);
 
-        // 两个方向是彼此独立的转换，用可拖动的分栏而不是等分 GridLayout，
-        // 需要贴长 Base64 时可以把分隔条往左推
-        root.add(Layouts.splitHorizontal(leftPanel, rightPanel, 0.5), BorderLayout.CENTER);
+        // 挂载拖拽图片与 Ctrl+V 粘贴系统截图支持
+        DropZones.installImageDropAndPaste(root, uploadPreviewCard,
+                path -> encodeFileAsync(path.toFile()),
+                this::encodeBufferedImageAsync);
 
-        // ===== 事件：选择图片 =====
+        root.add(Layouts.splitHorizontal(leftPanel, rightPanel, 0.5), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
         selectImgBtn.addActionListener(e -> {
             JFileChooser chooser = new JFileChooser();
-            chooser.setFileFilter(new FileNameExtensionFilter("图片文件 (*.png, *.jpg, *.jpeg, *.gif, *.bmp)",
+            chooser.setFileFilter(new FileNameExtensionFilter("Images (*.png, *.jpg, *.jpeg, *.gif, *.bmp)",
                     "png", "jpg", "jpeg", "gif", "bmp"));
-            if (chooser.showOpenDialog(root) != JFileChooser.APPROVE_OPTION) return;
-
-            File file = chooser.getSelectedFile();
-            if (file.length() > MAX_IMAGE_BYTES) {
-                UIUtils.error(root, String.format(
-                        "图片过大（%.1f MB），超过 %d MB 上限，请先压缩后再转换。",
-                        file.length() / 1024.0 / 1024.0, MAX_IMAGE_BYTES / 1024 / 1024));
-                return;
+            if (chooser.showOpenDialog(root) == JFileChooser.APPROVE_OPTION) {
+                encodeFileAsync(chooser.getSelectedFile());
             }
-            selectImgBtn.setEnabled(false);
-            selectImgBtn.setText("加载中...");
+        });
+
+        clearLeftBtn.addActionListener(e -> {
+            loadedImageBytes = null;
+            fullBase64Output = "";
             uploadPreview.setIcon(null);
-            uploadPreview.setText("正在处理...");
-
-            imageWorker.submit(() -> {
-                try {
-                    String name = file.getName().toLowerCase();
-                    String fmt;
-                    if (name.endsWith(".jpg") || name.endsWith(".jpeg")) fmt = "jpeg";
-                    else if (name.endsWith(".gif")) fmt = "gif";
-                    else if (name.endsWith(".bmp")) fmt = "bmp";
-                    else fmt = "png";
-
-                    byte[] raw = Files.readAllBytes(file.toPath());
-                    ImageIcon icon = scaleImagePreview(raw, 180, 180);
-                    String b64 = Base64.getEncoder().encodeToString(raw);
-                    String full = "data:image/" + fmt + ";base64," + b64;
-
-                    SwingUtilities.invokeLater(() -> {
-                        loadedImageFormat = fmt;
-                        loadedImageBytes = raw;
-                        fullBase64Output = full;
-
-                        if (icon != null) {
-                            uploadPreview.setText("");
-                            uploadPreview.setIcon(icon);
-                        } else {
-                            uploadPreview.setText("加载图片失败");
-                        }
-
-                        if (full.length() > DISPLAY_LIMIT) {
-                            base64Output.setText(full.substring(0, DISPLAY_LIMIT)
-                                    + "\n\n... (已截断，共 " + full.length()
-                                    + " 字符，点击「复制 Base64」获取完整内容)");
-                        } else {
-                            base64Output.setText(full);
-                        }
-                        selectImgBtn.setEnabled(true);
-                        selectImgBtn.setText("选择图片...");
-                    });
-                } catch (Exception ex) {
-                    SwingUtilities.invokeLater(() -> {
-                        uploadPreview.setText("处理失败");
-                        UIUtils.error(root, "图片转换失败: " + ex.getMessage());
-                        selectImgBtn.setEnabled(true);
-                        selectImgBtn.setText("选择图片...");
-                    });
-                }
-            });
+            uploadPreview.setText(I18n.get("codec.kit.image.dropHint"));
+            uploadMetaLabel.setText(" ");
+            base64Output.setText("");
+            statusStrip.clear();
         });
 
-        copyBase64Btn.addActionListener(e -> {
-            if (!fullBase64Output.isEmpty()) {
-                UIUtils.copyToClipboard(fullBase64Output);
-                UIUtils.info(root, "Base64 数据已成功复制到剪贴板。\n共 " + fullBase64Output.length() + " 字符。");
-            }
-        });
-
-        // ===== 事件：解析 Base64 =====
-        parseBtn.addActionListener(e -> {
-            String rawInput = base64Input.getText().trim();
-            if (rawInput.isEmpty()) {
-                UIUtils.error(root, "请输入 Base64 字符串");
-                return;
-            }
-            if (rawInput.contains("base64,")) {
-                rawInput = rawInput.substring(rawInput.indexOf("base64,") + 7);
-            }
-            final String data = rawInput;
-
-            parseBtn.setEnabled(false);
-            parseBtn.setText("解析中...");
-            downloadPreview.setIcon(null);
-            downloadPreview.setText("正在解码...");
-
-            imageWorker.submit(() -> {
-                try {
-                    byte[] raw = Base64.getDecoder().decode(data);
-                    ImageIcon icon = scaleImagePreview(raw, 180, 180);
-
-                    SwingUtilities.invokeLater(() -> {
-                        decodedImageBytes = raw;
-                        if (icon != null) {
-                            downloadPreview.setText("");
-                            downloadPreview.setIcon(icon);
-                        } else {
-                            downloadPreview.setText("无法解析该图片，可能数据不完整");
-                        }
-                        parseBtn.setEnabled(true);
-                        parseBtn.setText("解析并预览");
-                    });
-                } catch (Exception ex) {
-                    SwingUtilities.invokeLater(() -> {
-                        downloadPreview.setText("解析失败");
-                        UIUtils.error(root, "解析 Base64 失败：" + ex.getMessage());
-                        parseBtn.setEnabled(true);
-                        parseBtn.setText("解析并预览");
-                    });
-                }
-            });
-        });
-
-        // ===== 事件：保存 / 清空 =====
-        saveBtn.addActionListener(e -> {
-            if (decodedImageBytes == null) {
-                UIUtils.error(root, "请先输入并成功解析图片");
-                return;
-            }
-            JFileChooser chooser = new JFileChooser();
-            chooser.setSelectedFile(new File("decoded_image.png"));
-            if (chooser.showSaveDialog(root) == JFileChooser.APPROVE_OPTION) {
-                try {
-                    Files.write(chooser.getSelectedFile().toPath(), decodedImageBytes);
-                    UIUtils.info(root, "保存成功！");
-                } catch (Exception ex) {
-                    UIUtils.error(root, "保存失败: " + ex.getMessage());
-                }
-            }
-        });
+        parseBtn.addActionListener(e -> decodeBase64Async(parseBtn));
+        savePngBtn.addActionListener(e -> exportDecodedImage("png"));
+        saveJpgBtn.addActionListener(e -> exportDecodedImage("jpeg"));
 
         clearRightBtn.addActionListener(e -> {
             base64Input.setText("");
             downloadPreview.setIcon(null);
             downloadPreview.setText("输入 Base64 并点击解析后在此预览");
+            downloadMetaLabel.setText(" ");
             decodedImageBytes = null;
+            statusStrip.clear();
         });
 
         return root;
     }
 
-    /**
-     * 预览用的滚动区：视口设为透明，让卡片底色直接透出来，
-     * 否则视口会用 LAF 的控件底色画一块灰底，跟旁边的文本卡片对不上。
-     */
+    private void encodeFileAsync(File file) {
+        if (file.length() > MAX_IMAGE_BYTES) {
+            statusStrip.error(String.format("图片过大 (%.1f MB)，超过上限", file.length() / 1048576.0));
+            return;
+        }
+        selectImgBtn.setEnabled(false);
+        uploadPreview.setIcon(null);
+        uploadPreview.setText("正在处理...");
+        getWorker().submit(() -> {
+            try {
+                String name = file.getName().toLowerCase();
+                String fmt = (name.endsWith(".jpg") || name.endsWith(".jpeg")) ? "jpeg"
+                        : name.endsWith(".gif") ? "gif" : name.endsWith(".bmp") ? "bmp" : "png";
+                byte[] raw = Files.readAllBytes(file.toPath());
+                finishImageEncode(raw, fmt);
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    uploadPreview.setText("处理失败");
+                    statusStrip.error(Errors.describeRoot(ex));
+                    selectImgBtn.setEnabled(true);
+                });
+            }
+        });
+    }
+
+    private void encodeBufferedImageAsync(BufferedImage image) {
+        if (image == null) return;
+        selectImgBtn.setEnabled(false);
+        uploadPreview.setIcon(null);
+        uploadPreview.setText("正在处理...");
+        getWorker().submit(() -> {
+            try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                ImageIO.write(image, "png", out);
+                finishImageEncode(out.toByteArray(), "png");
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    uploadPreview.setText("处理失败");
+                    statusStrip.error(Errors.describeRoot(ex));
+                    selectImgBtn.setEnabled(true);
+                });
+            }
+        });
+    }
+
+    private void finishImageEncode(byte[] raw, String fmt) {
+        PreviewResult preview = scaleImagePreview(raw, 180, 180);
+        String full = "data:image/" + fmt + ";base64," + Base64.getEncoder().encodeToString(raw);
+        SwingUtilities.invokeLater(() -> {
+            loadedImageFormat = fmt;
+            loadedImageBytes = raw;
+            fullBase64Output = full;
+            if (preview != null) {
+                uploadPreview.setText("");
+                uploadPreview.setIcon(preview.icon);
+                uploadMetaLabel.setText(I18n.get("codec.kit.image.meta",
+                        String.valueOf(preview.width), String.valueOf(preview.height), fmt.toUpperCase(), formatBytes(raw.length)));
+            } else {
+                uploadPreview.setText("加载图片失败");
+            }
+            if (full.length() > DISPLAY_LIMIT) {
+                base64Output.setText(full.substring(0, DISPLAY_LIMIT)
+                        + "\n\n... (共 " + full.length() + " 字符)");
+            } else {
+                base64Output.setText(full);
+            }
+            selectImgBtn.setEnabled(true);
+            statusStrip.success(fmt.toUpperCase());
+        });
+    }
+
+    private void decodeBase64Async(JButton parseBtn) {
+        String rawInput = base64Input.getText().trim();
+        if (rawInput.isEmpty()) {
+            statusStrip.warn("请输入 Base64 字符串");
+            return;
+        }
+        if (rawInput.contains("base64,")) {
+            rawInput = rawInput.substring(rawInput.indexOf("base64,") + 7);
+        }
+        final String data = rawInput.replaceAll("\\s+", "");
+        parseBtn.setEnabled(false);
+        downloadPreview.setIcon(null);
+        downloadPreview.setText("正在解码...");
+        getWorker().submit(() -> {
+            try {
+                byte[] raw = Base64.getDecoder().decode(data);
+                PreviewResult preview = scaleImagePreview(raw, 180, 180);
+                SwingUtilities.invokeLater(() -> {
+                    decodedImageBytes = raw;
+                    if (preview != null) {
+                        downloadPreview.setText("");
+                        downloadPreview.setIcon(preview.icon);
+                        downloadMetaLabel.setText(I18n.get("codec.kit.image.meta",
+                                String.valueOf(preview.width), String.valueOf(preview.height),
+                                preview.format.toUpperCase(), formatBytes(raw.length)));
+                        statusStrip.success(preview.format.toUpperCase());
+                    } else {
+                        downloadPreview.setText("无法解析该图片");
+                    }
+                    parseBtn.setEnabled(true);
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    downloadPreview.setText("解析失败");
+                    statusStrip.error(Errors.describeRoot(ex));
+                    parseBtn.setEnabled(true);
+                });
+            }
+        });
+    }
+
+    private void exportDecodedImage(String targetFormat) {
+        if (decodedImageBytes == null) {
+            statusStrip.warn("请先输入并成功解析图片");
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        String ext = "jpeg".equalsIgnoreCase(targetFormat) ? "jpg" : "png";
+        chooser.setSelectedFile(new File("decoded_image." + ext));
+        if (chooser.showSaveDialog(getView()) == JFileChooser.APPROVE_OPTION) {
+            try {
+                BufferedImage img = ImageIO.read(new ByteArrayInputStream(decodedImageBytes));
+                if (img == null) {
+                    Files.write(chooser.getSelectedFile().toPath(), decodedImageBytes);
+                } else {
+                    if ("jpeg".equalsIgnoreCase(targetFormat) && img.getColorModel().hasAlpha()) {
+                        BufferedImage opaque = new BufferedImage(img.getWidth(), img.getHeight(), BufferedImage.TYPE_INT_RGB);
+                        Graphics2D g2 = opaque.createGraphics();
+                        g2.setColor(Color.WHITE);
+                        g2.fillRect(0, 0, opaque.getWidth(), opaque.getHeight());
+                        g2.drawImage(img, 0, 0, null);
+                        g2.dispose();
+                        img = opaque;
+                    }
+                    ImageIO.write(img, targetFormat, chooser.getSelectedFile());
+                }
+                statusStrip.success(chooser.getSelectedFile().getName());
+            } catch (Exception ex) {
+                statusStrip.error(Errors.describeRoot(ex));
+            }
+        }
+    }
+
     private static JScrollPane transparentScroll(Component view) {
         JScrollPane scroll = Fields.scroll(view);
         scroll.setOpaque(false);
@@ -274,7 +337,7 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
         return scroll;
     }
 
-    private ImageIcon scaleImagePreview(byte[] bytes, int maxW, int maxH) {
+    private PreviewResult scaleImagePreview(byte[] bytes, int maxW, int maxH) {
         ImageInputStream iis = null;
         ImageReader reader = null;
         try {
@@ -283,8 +346,8 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
             if (!readers.hasNext()) return null;
 
             reader = readers.next();
+            String fmt = reader.getFormatName();
             reader.setInput(iis, false, false);
-
             int width = reader.getWidth(0);
             int height = reader.getHeight(0);
 
@@ -292,37 +355,45 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
             while (width / subsample > maxW * 2 || height / subsample > maxH * 2) {
                 subsample *= 2;
             }
-
             ImageReadParam param = reader.getDefaultReadParam();
-            if (subsample > 1) {
-                param.setSourceSubsampling(subsample, subsample, 0, 0);
-            }
+            if (subsample > 1) param.setSourceSubsampling(subsample, subsample, 0, 0);
 
             BufferedImage img = reader.read(0, param);
             if (img == null) return null;
-
             int iw = img.getWidth();
             int ih = img.getHeight();
             double ratio = Math.min((double) maxW / iw, (double) maxH / ih);
+            ImageIcon icon;
             if (ratio < 1.0) {
-                int w = (int) (iw * ratio);
-                int h = (int) (ih * ratio);
-                Image scaled = img.getScaledInstance(w, h, Image.SCALE_SMOOTH);
+                Image scaled = img.getScaledInstance((int) (iw * ratio), (int) (ih * ratio), Image.SCALE_SMOOTH);
                 img.flush();
-                return new ImageIcon(scaled);
+                icon = new ImageIcon(scaled);
+            } else {
+                icon = new ImageIcon(img);
             }
-            return new ImageIcon(img);
-
+            return new PreviewResult(icon, width, height, fmt == null ? "png" : fmt);
         } catch (Exception e) {
             return null;
         } finally {
             if (reader != null) reader.dispose();
-            if (iis != null) try { iis.close(); } catch (Exception ignored) { Errors.ignored("关闭图片输入流失败", ignored); }
+            if (iis != null) try { iis.close(); } catch (Exception ignored) { Errors.ignored("关闭图片流失败", ignored); }
         }
+    }
+
+    private static String formatBytes(int len) {
+        return len < 1024 ? len + " B" : String.format("%.1f KB", len / 1024.0);
     }
 
     @Override
     public void closeResources() {
+        loadedImageBytes = null;
+        decodedImageBytes = null;
+        fullBase64Output = "";
+        if (uploadPreview != null) uploadPreview.setIcon(null);
+        if (downloadPreview != null) downloadPreview.setIcon(null);
         DaemonThreads.shutdownQuietly(imageWorker);
+    }
+
+    private record PreviewResult(ImageIcon icon, int width, int height, String format) {
     }
 }

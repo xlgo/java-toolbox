@@ -1,19 +1,23 @@
 package com.aqishi.toolbox.feature.generation.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.KitBorders;
+import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
 import java.awt.*;
 
 /**
- * 统一的数据生成器面板。
- * 将原有的密码生成、UUID生成、以及测试假数据生成合并为多标签视图。
+ * 统一数据生成器面板：聚合随机密码、批量 UUID 与模拟测试数据集工具。
  */
-public class DataGeneratorPanel extends ToolPanel {
+public class DataGeneratorPanel extends ToolPanel implements ManagedResourceOwner {
+
+    private PasswordPanel passwordPanel;
+    private UuidPanel uuidPanel;
+    private RandomNumberPanel mockPanel;
 
     public DataGeneratorPanel() {
         super(ToolCatalog.DATA_GENERATOR);
@@ -21,21 +25,26 @@ public class DataGeneratorPanel extends ToolPanel {
 
     @Override
     protected JComponent build() {
-        JPanel root = Layouts.page();
-        
-        // 消除默认 Page 的大 Padding，让 Tab 自己填满，内部自带 Padding
-        root.setBorder(KitBorders.padding(4));
+        passwordPanel = new PasswordPanel();
+        uuidPanel = new UuidPanel();
+        mockPanel = new RandomNumberPanel();
 
         JTabbedPane tabs = new JTabbedPane();
         tabs.setFont(Tokens.fontBody());
         tabs.setBorder(null);
+        tabs.addTab(I18n.get("gen.kit.data.tabPassword"), passwordPanel.build());
+        tabs.addTab(I18n.get("gen.kit.data.tabUuid"), uuidPanel.build());
+        tabs.addTab(I18n.get("gen.kit.data.tabMock"), mockPanel.build());
 
-        // 将之前独立面板的 build() 作为 Tab 加入
-        tabs.addTab("密码生成", new PasswordPanel().build());
-        tabs.addTab("UUID 生成", new UuidPanel().build());
-        tabs.addTab("假数据生成", new RandomNumberPanel().build());
-
+        JPanel root = Layouts.box();
         root.add(tabs, BorderLayout.CENTER);
         return root;
+    }
+
+    @Override
+    public void closeResources() {
+        if (passwordPanel != null) passwordPanel.closeResources();
+        if (uuidPanel != null) uuidPanel.closeResources();
+        if (mockPanel != null) mockPanel.closeResources();
     }
 }

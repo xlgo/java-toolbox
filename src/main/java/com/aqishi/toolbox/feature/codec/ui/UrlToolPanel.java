@@ -2,27 +2,41 @@ package com.aqishi.toolbox.feature.codec.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.ActionBar;
+import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
+import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.FormGrid;
+import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
+import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
-import javax.swing.border.EmptyBorder;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
-import java.awt.datatransfer.StringSelection;
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * URL 编解码与 Query 参数解析工具
+ * URL 编解码与 Query 参数解析工作台：
+ * 使用标准 {@link Card} 与 {@link FormGrid} 组装、支持带启用复选框的 Query 参数表实时同步、保留 '+' 号路径解析与中文 URL 容错。
  */
 public class UrlToolPanel extends ToolPanel {
 
     private JTextField rawUrlField;
     private JComboBox<String> charsetCombo;
+    private StatusStrip statusStrip;
 
     // URL 结构分解字段
     private JTextField schemeField;
@@ -34,6 +48,7 @@ public class UrlToolPanel extends ToolPanel {
     // Query 表格模型
     private DefaultTableModel queryTableModel;
     private JTable queryTable;
+    private boolean syncingUrl;
 
     // 自由文本编解码
     private JTextArea inputArea;
@@ -45,207 +60,201 @@ public class UrlToolPanel extends ToolPanel {
 
     @Override
     protected JComponent build() {
-        JPanel mainPanel = new JPanel(new BorderLayout(0, 12));
-        mainPanel.setBorder(new EmptyBorder(16, 16, 16, 16));
+        JPanel mainPanel = Layouts.page();
+        statusStrip = new StatusStrip();
 
-        // --- 顶栏：完整的 URL 解析与拼接栏 ---
-        Card topCard = Card.plain();
-        topCard.setLayout(new BorderLayout(12, 12));
-        topCard.setBorder(new EmptyBorder(12, 16, 12, 16));
+        rawUrlField = Fields.mono("https://api.example.com/v1/search?q=Java+%E5%B7%A5%E5%85%B7%E7%AE%B1&category=dev&sort=desc#results");
+        rawUrlField.addActionListener(e -> parseUrl());
+        charsetCombo = Fields.combo(new String[]{"UTF-8", "GBK", "ISO-8859-1"}, 100);
 
-        JPanel urlForm = new JPanel(new BorderLayout(8, 0));
-        urlForm.add(new JLabel("完整 URL / 链接: "), BorderLayout.WEST);
-
-        rawUrlField = new JTextField("https://api.example.com/v1/search?q=Java+%E5%B7%A5%E5%85%B7%E7%AE%B1&category=dev&sort=desc#results");
-        rawUrlField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        urlForm.add(rawUrlField, BorderLayout.CENTER);
-
-        JPanel actionBtnBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 4));
-        charsetCombo = new JComboBox<>(new String[]{"UTF-8", "GBK", "ISO-8859-1"});
-
-        JButton parseBtn = new JButton("解析 URL 结构与参数");
+        JButton parseBtn = Buttons.primary("解析 URL 结构与参数", WorkbenchIcons.play());
+        JButton buildUrlBtn = Buttons.secondary("从表格参数重新合成 URL");
+        JButton copyUrlBtn = Buttons.ghost("复制 URL", WorkbenchIcons.copy());
         parseBtn.addActionListener(e -> parseUrl());
-
-        JButton buildUrlBtn = new JButton("从表格参数重新合成 URL");
         buildUrlBtn.addActionListener(e -> buildUrlFromComponents());
+        Buttons.bindCopy(copyUrlBtn, rawUrlField::getText, statusStrip);
 
-        JButton copyUrlBtn = new JButton("复制 URL");
-        copyUrlBtn.addActionListener(e -> copyToClipboard(rawUrlField.getText()));
+        ActionBar bar = new ActionBar();
+        bar.left(Fields.label("字符集:"));
+        bar.left(charsetCombo);
+        bar.right(copyUrlBtn);
+        bar.right(buildUrlBtn);
+        bar.right(parseBtn);
 
-        actionBtnBar.add(new JLabel("字符集:"));
-        actionBtnBar.add(charsetCombo);
-        actionBtnBar.add(parseBtn);
-        actionBtnBar.add(buildUrlBtn);
-        actionBtnBar.add(copyUrlBtn);
+        JPanel topBody = Layouts.box(0, Tokens.SPACE_SM);
+        topBody.add(rawUrlField, BorderLayout.NORTH);
+        topBody.add(bar, BorderLayout.SOUTH);
 
-        topCard.add(urlForm, BorderLayout.CENTER);
-        topCard.add(actionBtnBar, BorderLayout.SOUTH);
+        Card topCard = Card.titled("完整 URL / 链接");
+        topCard.setContent(topBody);
 
-        // --- 中间 Tab 页 ---
         JTabbedPane tabbedPane = new JTabbedPane();
-
+        tabbedPane.setBorder(null);
         tabbedPane.addTab("Query 参数列表", buildQueryParamsPanel());
         tabbedPane.addTab("URL 组成结构分解", buildUrlStructurePanel());
         tabbedPane.addTab("自由文本 URL Encode / Decode", buildFreeEncoderPanel());
 
         mainPanel.add(topCard, BorderLayout.NORTH);
         mainPanel.add(tabbedPane, BorderLayout.CENTER);
+        mainPanel.add(statusStrip, BorderLayout.SOUTH);
 
-        // 初始自动解析一次
         parseUrl();
-
         return mainPanel;
     }
 
     private JPanel buildQueryParamsPanel() {
-        JPanel panel = new JPanel(new BorderLayout(0, 8));
-        panel.setBorder(new EmptyBorder(12, 12, 12, 12));
+        String[] headers = {I18n.get("codec.kit.url.colEnable"),
+                I18n.get("codec.kit.url.colKey"),
+                I18n.get("codec.kit.url.colValue")};
+        queryTableModel = new DefaultTableModel(headers, 0) {
+            @Override
+            public Class<?> getColumnClass(int columnIndex) {
+                return columnIndex == 0 ? Boolean.class : String.class;
+            }
+        };
+        queryTableModel.addTableModelListener(e -> {
+            if (!syncingUrl) {
+                buildUrlFromComponents();
+            }
+        });
 
-        String[] headers = {"Key (参数名)", "Value (已解码参数值)"};
-        queryTableModel = new DefaultTableModel(headers, 0);
         queryTable = new JTable(queryTableModel);
-        queryTable.setRowHeight(26);
-        queryTable.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
+        Tables.style(queryTable);
+        queryTable.setFont(Tokens.fontMono());
+        queryTable.getColumnModel().getColumn(0).setMaxWidth(60);
 
-        JScrollPane scrollPane = new JScrollPane(queryTable);
-
-        JPanel btnPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        JButton addRowBtn = new JButton("添加参数");
-        addRowBtn.addActionListener(e -> queryTableModel.addRow(new Object[]{"new_key", "value"}));
-
-        JButton delRowBtn = new JButton("删除选中行");
+        JButton addRowBtn = Buttons.snug(I18n.get("codec.kit.url.addParam"));
+        addRowBtn.addActionListener(e -> queryTableModel.addRow(new Object[]{Boolean.TRUE, "new_key", "value"}));
+        JButton delRowBtn = Buttons.snug(I18n.get("codec.kit.url.removeParam"));
         delRowBtn.addActionListener(e -> {
+            if (queryTable.isEditing() && queryTable.getCellEditor() != null) {
+                queryTable.getCellEditor().stopCellEditing();
+            }
             int selected = queryTable.getSelectedRow();
             if (selected >= 0) {
                 queryTableModel.removeRow(selected);
             }
         });
-
-        JButton clearBtn = new JButton("清空参数");
+        JButton clearBtn = Buttons.ghost("清空参数", WorkbenchIcons.clear());
         clearBtn.addActionListener(e -> queryTableModel.setRowCount(0));
 
-        btnPanel.add(addRowBtn);
-        btnPanel.add(delRowBtn);
-        btnPanel.add(clearBtn);
+        Card card = Card.flush("Query 参数");
+        card.addHeaderAction(addRowBtn);
+        card.addHeaderAction(delRowBtn);
+        card.addHeaderAction(clearBtn);
+        card.setContent(Fields.scroll(queryTable));
 
-        panel.add(scrollPane, BorderLayout.CENTER);
-        panel.add(btnPanel, BorderLayout.SOUTH);
+        JPanel panel = Layouts.box(0, Tokens.SPACE_SM);
+        panel.add(card, BorderLayout.CENTER);
         return panel;
     }
 
     private JPanel buildUrlStructurePanel() {
-        Card card = Card.plain();
-        card.setLayout(new GridBagLayout());
-        card.setBorder(new EmptyBorder(16, 16, 16, 16));
+        schemeField = Fields.mono("");
+        hostField = Fields.mono("");
+        portField = Fields.mono("");
+        pathField = Fields.mono("");
+        fragmentField = Fields.mono("");
 
-        GridBagConstraints gbc = new GridBagConstraints();
-        gbc.insets = new Insets(8, 8, 8, 8);
-        gbc.fill = GridBagConstraints.HORIZONTAL;
+        FormGrid form = new FormGrid();
+        form.row("协议 (Scheme/Protocol):", schemeField);
+        form.row("主机名 (Host):", hostField);
+        form.row("端口号 (Port):", portField);
+        form.row("路径 (Path):", pathField);
+        form.row("片段/锚点 (Fragment/Anchor):", fragmentField);
+        form.glue();
 
-        schemeField = createMonospacedField();
-        hostField = createMonospacedField();
-        portField = createMonospacedField();
-        pathField = createMonospacedField();
-        fragmentField = createMonospacedField();
+        Card card = Card.titled("URL 组成结构分解");
+        card.setContent(form);
 
-        int row = 0;
-        addFormRow(card, gbc, row++, "协议 (Scheme/Protocol):", schemeField);
-        addFormRow(card, gbc, row++, "主机名 (Host):", hostField);
-        addFormRow(card, gbc, row++, "端口号 (Port):", portField);
-        addFormRow(card, gbc, row++, "路径 (Path):", pathField);
-        addFormRow(card, gbc, row++, "片段/锚点 (Fragment/Anchor):", fragmentField);
-
-        JPanel wrapper = new JPanel(new BorderLayout());
-        wrapper.setBorder(new EmptyBorder(8, 8, 8, 8));
+        JPanel wrapper = Layouts.box();
         wrapper.add(card, BorderLayout.NORTH);
         return wrapper;
     }
 
     private JPanel buildFreeEncoderPanel() {
-        JPanel panel = new JPanel(new GridLayout(1, 2, 12, 0));
-        panel.setBorder(new EmptyBorder(12, 12, 12, 12));
+        inputArea = Fields.area(6, 30);
+        outputArea = Fields.output(6, 30);
 
-        // 左侧输入框
-        JPanel inputPanel = new JPanel(new BorderLayout(0, 8));
-        inputPanel.add(new JLabel("原始 / 输入文本:"), BorderLayout.NORTH);
-        inputArea = new JTextArea();
-        inputArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        inputPanel.add(new JScrollPane(inputArea), BorderLayout.CENTER);
-
-        JPanel inputBtns = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
-        JButton encodeBtn = new JButton("URL 编码 (Encode) ->");
+        JButton encodeBtn = Buttons.primary("URL 编码 (Encode) ->", WorkbenchIcons.play());
+        JButton decodeBtn = Buttons.secondary("URL 解码 (Decode) ->");
         encodeBtn.addActionListener(e -> encodeInputText());
-
-        JButton decodeBtn = new JButton("URL 解码 (Decode) ->");
         decodeBtn.addActionListener(e -> decodeInputText());
-        inputBtns.add(encodeBtn);
-        inputBtns.add(decodeBtn);
-        inputPanel.add(inputBtns, BorderLayout.SOUTH);
 
-        // 右侧输出框
-        JPanel outputPanel = new JPanel(new BorderLayout(0, 8));
-        outputPanel.add(new JLabel("转换结果:"), BorderLayout.NORTH);
-        outputArea = new JTextArea();
-        outputArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        outputPanel.add(new JScrollPane(outputArea), BorderLayout.CENTER);
+        Card inCard = Card.flush("原始 / 输入文本");
+        inCard.addHeaderAction(encodeBtn);
+        inCard.addHeaderAction(decodeBtn);
+        inCard.setContent(CodeEditor.wrap(inputArea, true).enableFileDrop(512_000, statusStrip::error));
 
-        JPanel outputBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        JButton copyOutputBtn = new JButton("复制结果");
-        copyOutputBtn.addActionListener(e -> copyToClipboard(outputArea.getText()));
-        outputBtns.add(copyOutputBtn);
-        outputPanel.add(outputBtns, BorderLayout.SOUTH);
+        JButton copyOutputBtn = Buttons.snug("复制结果", WorkbenchIcons.copy());
+        Buttons.bindCopy(copyOutputBtn, outputArea::getText, statusStrip);
+        Card outCard = Card.flush("转换结果");
+        outCard.addHeaderAction(copyOutputBtn);
+        outCard.setContent(CodeEditor.wrap(outputArea, true));
 
-        panel.add(inputPanel);
-        panel.add(outputPanel);
+        JPanel panel = Layouts.box();
+        panel.add(Layouts.splitHorizontal(inCard, outCard, 0.5, 0.5), BorderLayout.CENTER);
         return panel;
-    }
-
-    private JTextField createMonospacedField() {
-        JTextField tf = new JTextField();
-        tf.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-        return tf;
-    }
-
-    private void addFormRow(JPanel panel, GridBagConstraints gbc, int row, String label, JTextField field) {
-        gbc.gridx = 0; gbc.gridy = row; gbc.weightx = 0;
-        panel.add(new JLabel(label), gbc);
-
-        gbc.gridx = 1; gbc.weightx = 1.0;
-        panel.add(field, gbc);
     }
 
     private void parseUrl() {
         String raw = rawUrlField.getText().trim();
         if (raw.isEmpty()) return;
 
+        syncingUrl = true;
         try {
-            URI uri = new URI(raw);
-            schemeField.setText(uri.getScheme() != null ? uri.getScheme() : "");
-            hostField.setText(uri.getHost() != null ? uri.getHost() : "");
-            portField.setText(uri.getPort() != -1 ? String.valueOf(uri.getPort()) : "");
-            pathField.setText(uri.getPath() != null ? uri.getPath() : "");
-            fragmentField.setText(uri.getFragment() != null ? uri.getFragment() : "");
+            // 兼容包含未编码空格或中文的 URL
+            int hashIdx = raw.indexOf('#');
+            String beforeHash = hashIdx >= 0 ? raw.substring(0, hashIdx) : raw;
+            String rawFragment = hashIdx >= 0 ? raw.substring(hashIdx + 1) : "";
+            int qIdx = beforeHash.indexOf('?');
+            String basePart = qIdx >= 0 ? beforeHash.substring(0, qIdx) : beforeHash;
+            String rawQuery = qIdx >= 0 ? beforeHash.substring(qIdx + 1) : "";
 
-            // 清空并重新填入 Query 参数
+            String safeBase = basePart.replace(" ", "%20");
+            URI uri = tryParseUri(safeBase);
+            if (uri != null && (uri.getScheme() != null || uri.getHost() != null)) {
+                schemeField.setText(nonNull(uri.getScheme()));
+                hostField.setText(nonNull(uri.getHost()));
+                portField.setText(uri.getPort() != -1 ? String.valueOf(uri.getPort()) : "");
+                pathField.setText(percentDecodeOnly(uri.getRawPath(), selectedCharset()));
+            } else {
+                schemeField.setText("");
+                hostField.setText("");
+                portField.setText("");
+                pathField.setText(percentDecodeOnly(basePart, selectedCharset()));
+            }
+            fragmentField.setText(percentDecodeOnly(rawFragment, selectedCharset()));
+
             queryTableModel.setRowCount(0);
-            String rawQuery = uri.getRawQuery();
-            String enc = (String) charsetCombo.getSelectedItem();
-            if (rawQuery != null && !rawQuery.isEmpty()) {
-                String[] pairs = rawQuery.split("&");
-                for (String pair : pairs) {
-                    int idx = pair.indexOf("=");
-                    if (idx > 0) {
-                        String key = URLDecoder.decode(pair.substring(0, idx), enc);
-                        String val = URLDecoder.decode(pair.substring(idx + 1), enc);
-                        queryTableModel.addRow(new Object[]{key, val});
-                    } else if (!pair.isEmpty()) {
+            if (!rawQuery.isEmpty()) {
+                String enc = selectedCharset().name();
+                for (String pair : rawQuery.split("&")) {
+                    if (pair.isEmpty()) continue;
+                    int eq = pair.indexOf('=');
+                    if (eq >= 0) {
+                        String key = URLDecoder.decode(pair.substring(0, eq), enc);
+                        String val = URLDecoder.decode(pair.substring(eq + 1), enc);
+                        queryTableModel.addRow(new Object[]{Boolean.TRUE, key, val});
+                    } else {
                         String key = URLDecoder.decode(pair, enc);
-                        queryTableModel.addRow(new Object[]{key, ""});
+                        queryTableModel.addRow(new Object[]{Boolean.TRUE, key, ""});
                     }
                 }
             }
+            statusStrip.clear();
         } catch (Exception e) {
-            UIUtils.error(getView(), "URL 解析失败: " + e.getMessage());
+            statusStrip.error(Errors.describeRoot(e));
+        } finally {
+            syncingUrl = false;
+        }
+    }
+
+    private static URI tryParseUri(String safeBase) {
+        try {
+            return new URI(safeBase);
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -255,56 +264,78 @@ public class UrlToolPanel extends ToolPanel {
         String port = portField.getText().trim();
         String path = pathField.getText().trim();
         String fragment = fragmentField.getText().trim();
-        String enc = (String) charsetCombo.getSelectedItem();
+        String enc = selectedCharset().name();
 
         StringBuilder sb = new StringBuilder();
-        if (!scheme.isEmpty()) {
-            sb.append(scheme).append("://");
-        }
-        if (!host.isEmpty()) {
-            sb.append(host);
-        }
-        if (!port.isEmpty()) {
-            sb.append(":").append(port);
-        }
+        if (!scheme.isEmpty()) sb.append(scheme).append("://");
+        if (!host.isEmpty()) sb.append(host);
+        if (!port.isEmpty()) sb.append(':').append(port);
         if (!path.isEmpty()) {
-            if (!path.startsWith("/") && sb.length() > 0) sb.append("/");
+            if (!path.startsWith("/") && sb.length() > 0) sb.append('/');
             sb.append(path);
         }
 
-        // 构造 Query
-        if (queryTableModel.getRowCount() > 0) {
-            sb.append("?");
-            List<String> params = new ArrayList<>();
-            try {
-                for (int i = 0; i < queryTableModel.getRowCount(); i++) {
-                    String k = String.valueOf(queryTableModel.getValueAt(i, 0));
-                    String v = String.valueOf(queryTableModel.getValueAt(i, 1));
-                    String encK = URLEncoder.encode(k, enc);
-                    String encV = URLEncoder.encode(v, enc);
-                    params.add(encK + "=" + encV);
-                }
-                sb.append(String.join("&", params));
-            } catch (Exception e) {
-                UIUtils.error(getView(), "编码参数失败: " + e.getMessage());
+        List<String> params = new ArrayList<>();
+        try {
+            for (int i = 0; i < queryTableModel.getRowCount(); i++) {
+                boolean enabled = !Boolean.FALSE.equals(queryTableModel.getValueAt(i, 0));
+                if (!enabled) continue;
+                String k = nonNull(queryTableModel.getValueAt(i, 1));
+                String v = nonNull(queryTableModel.getValueAt(i, 2));
+                params.add(URLEncoder.encode(k, enc) + "=" + URLEncoder.encode(v, enc));
             }
+            if (!params.isEmpty()) {
+                sb.append('?').append(String.join("&", params));
+            }
+            if (!fragment.isEmpty()) {
+                sb.append('#').append(fragment);
+            }
+            rawUrlField.setText(sb.toString());
+            statusStrip.clear();
+        } catch (Exception e) {
+            statusStrip.error(Errors.describeRoot(e));
         }
+    }
 
-        if (!fragment.isEmpty()) {
-            sb.append("#").append(fragment);
+    /** 仅解码百分号 %XX 序列，绝不把 '+' 错误替换为空格 */
+    private static String percentDecodeOnly(String s, Charset charset) {
+        if (s == null || s.isEmpty() || s.indexOf('%') < 0) {
+            return s == null ? "" : s;
         }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(s.length());
+        byte[] utf = s.getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < utf.length; i++) {
+            if (utf[i] == '%' && i + 2 < utf.length) {
+                int hi = Character.digit((char) utf[i + 1], 16);
+                int lo = Character.digit((char) utf[i + 2], 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            out.write(utf[i]);
+        }
+        return out.toString(charset);
+    }
 
-        rawUrlField.setText(sb.toString());
+    private Charset selectedCharset() {
+        String name = (String) charsetCombo.getSelectedItem();
+        return Charset.forName(name == null ? "UTF-8" : name);
+    }
+
+    private static String nonNull(Object value) {
+        return value == null ? "" : value.toString();
     }
 
     private void encodeInputText() {
         String input = inputArea.getText();
         if (input.isEmpty()) return;
         try {
-            String enc = (String) charsetCombo.getSelectedItem();
-            outputArea.setText(URLEncoder.encode(input, enc));
+            outputArea.setText(URLEncoder.encode(input, selectedCharset()));
+            statusStrip.success("Encode");
         } catch (Exception e) {
-            outputArea.setText("编码出错: " + e.getMessage());
+            statusStrip.error(Errors.describeRoot(e));
         }
     }
 
@@ -312,16 +343,10 @@ public class UrlToolPanel extends ToolPanel {
         String input = inputArea.getText();
         if (input.isEmpty()) return;
         try {
-            String enc = (String) charsetCombo.getSelectedItem();
-            outputArea.setText(URLDecoder.decode(input, enc));
+            outputArea.setText(URLDecoder.decode(input, selectedCharset()));
+            statusStrip.success("Decode");
         } catch (Exception e) {
-            outputArea.setText("解码出错: " + e.getMessage());
+            statusStrip.error(Errors.describeRoot(e));
         }
-    }
-
-    private void copyToClipboard(String text) {
-        if (text == null || text.isEmpty()) return;
-        UIUtils.copyToClipboard(text);
-        UIUtils.info(getView(), "已复制到剪贴板");
     }
 }

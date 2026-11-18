@@ -9,11 +9,9 @@ import com.aqishi.toolbox.feature.system.domain.ClasspathParser;
 import com.aqishi.toolbox.feature.system.domain.KnownConflictDetector;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.*;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
@@ -25,6 +23,7 @@ import javax.swing.table.DefaultTableCellRenderer;
 import java.awt.*;
 import java.awt.datatransfer.StringSelection;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -34,59 +33,35 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Classpath 拓扑与类冲突诊断面板：模拟 ClassLoader 加载顺序，深度比对公开方法与字段 ABI 签名。
+ *
+ * <p>全部 Swing 组件推迟至 {@link #build()} 懒初始化；卡片折叠后不占用核心结果空间；
+ * 支持文件/目录拖放导入与 Markdown 诊断报告保存导出。</p>
  */
 public final class ClasspathDiagnosticPanel extends ToolPanel implements ManagedResourceOwner {
 
     private final ClasspathDiagnosticService service;
 
-    // 输入与顺序模型
-    private final JTextArea inputArea = Fields.area(4, 30);
-    private final DefaultListModel<Path> sourcesListModel = new DefaultListModel<>();
-    private final JList<Path> sourcesList = new JList<>(sourcesListModel);
+    private JTextArea inputArea;
+    private DefaultListModel<Path> sourcesListModel;
+    private JList<Path> sourcesList;
 
-    // 核心操作按钮
-    private final JButton parseBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.parse"));
-    private final JButton addJarBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.addJar"));
-    private final JButton addDirBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.addDir"));
-    private final JButton clearBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.clear"));
-    private final JButton moveUpBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.moveUp"));
-    private final JButton moveDownBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.moveDown"));
+    private JButton parseBtn, addJarBtn, addDirBtn, clearBtn, moveUpBtn, moveDownBtn;
+    private JButton diagnoseBtn, cancelBtn, exportBtn, copyReportBtn;
+    private JProgressBar progressBar;
+    private StatusStrip statusStrip;
 
-    private final JButton diagnoseBtn = Buttons.primary(I18n.get("tool.classpath.diagnostic.btn.diagnose"));
-    private final JButton cancelBtn = Buttons.danger(I18n.get("tool.classpath.diagnostic.btn.cancel"));
-    private final JButton exportBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.export"));
+    private JLabel breakingBadge, warningBadge, safeBadge, knownBadge;
+    private JTextField filterField;
+    private JComboBox<String> riskFilterCombo;
 
-    private final JProgressBar progressBar = new JProgressBar(0, 100);
-    private final JLabel statusLabel = Fields.caption(I18n.get("tool.classpath.diagnostic.status.ready"));
+    private JarUi.RowsModel<ClassConflict> conflictTableModel;
+    private JTable conflictTable;
 
-    // 统计指示牌标签
-    private final JLabel breakingBadge = new JLabel("0");
-    private final JLabel warningBadge = new JLabel("0");
-    private final JLabel safeBadge = new JLabel("0");
-    private final JLabel knownBadge = new JLabel("0");
-
-    // 过滤控制
-    private final JTextField filterField = Fields.text("", I18n.get("tool.classpath.diagnostic.filter.placeholder"));
-    private final JComboBox<String> riskFilterCombo = new JComboBox<>(new String[]{
-            I18n.get("tool.classpath.diagnostic.filter.all"),
-            I18n.get("tool.classpath.diagnostic.filter.breaking"),
-            I18n.get("tool.classpath.diagnostic.filter.warning"),
-            I18n.get("tool.classpath.diagnostic.filter.safe")
-    });
-
-    // 结果模型
-    private final JarUi.RowsModel<ClassConflict> conflictTableModel = new JarUi.RowsModel<>();
-    private final JTable conflictTable = new JTable(conflictTableModel);
-
-    // 详情区域
-    private final JTabbedPane detailTabs = new JTabbedPane();
-    private final DefaultListModel<String> missingMethodsModel = new DefaultListModel<>();
-    private final JList<String> missingMethodsList = new JList<>(missingMethodsModel);
-    private final JButton copyMethodBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.copyMethod"));
-
-    private final JTextArea incompatibleArea = JarUi.detailArea();
-    private final JTextArea knownClashesArea = JarUi.detailArea();
-    private final JTextArea abiOverviewArea = JarUi.detailArea();
+    private JTabbedPane detailTabs;
+    private DefaultListModel<String> missingMethodsModel;
+    private JList<String> missingMethodsList;
+    private JButton copyMethodBtn;
+    private JTextArea incompatibleArea, knownClashesArea, abiOverviewArea;
 
     private JPanel root;
     private SwingWorker<ClasspathDiagnosticReport, Void> currentWorker;
@@ -106,24 +81,74 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
 
     @Override
     protected JComponent build() {
+        initControls();
         initModels();
         initListeners();
 
         root = Layouts.page();
         root.add(buildInputCard(), BorderLayout.NORTH);
         root.add(buildResultCard(), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         cancelBtn.setEnabled(false);
         exportBtn.setEnabled(false);
+        copyReportBtn.setEnabled(false);
         progressBar.setVisible(false);
 
         return root;
     }
 
+    private void initControls() {
+        inputArea = Fields.area(4, 30);
+        sourcesListModel = new DefaultListModel<>();
+        sourcesList = new JList<>(sourcesListModel);
+
+        parseBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.parse"));
+        addJarBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.addJar"), WorkbenchIcons.folder());
+        addDirBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.addDir"), WorkbenchIcons.folder());
+        clearBtn = Buttons.ghost(I18n.get("tool.classpath.diagnostic.btn.clear"), WorkbenchIcons.clear());
+        moveUpBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.moveUp"));
+        moveDownBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.moveDown"));
+
+        diagnoseBtn = Buttons.primary(I18n.get("tool.classpath.diagnostic.btn.diagnose"), WorkbenchIcons.play());
+        cancelBtn = Buttons.danger(I18n.get("tool.classpath.diagnostic.btn.cancel"), WorkbenchIcons.stop());
+        exportBtn = Buttons.secondary(I18n.get("system.kit.classpath.saveReport"), WorkbenchIcons.download());
+        copyReportBtn = Buttons.snug(I18n.get("tool.classpath.diagnostic.btn.export"), WorkbenchIcons.copy());
+
+        progressBar = new JProgressBar(0, 100);
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("tool.classpath.diagnostic.status.ready"));
+
+        breakingBadge = new JLabel("0");
+        warningBadge = new JLabel("0");
+        safeBadge = new JLabel("0");
+        knownBadge = new JLabel("0");
+
+        filterField = Fields.text("", I18n.get("tool.classpath.diagnostic.filter.placeholder"));
+        riskFilterCombo = Fields.combo(new String[]{
+                I18n.get("tool.classpath.diagnostic.filter.all"),
+                I18n.get("tool.classpath.diagnostic.filter.breaking"),
+                I18n.get("tool.classpath.diagnostic.filter.warning"),
+                I18n.get("tool.classpath.diagnostic.filter.safe")
+        }, 170);
+
+        conflictTableModel = new JarUi.RowsModel<>();
+        conflictTable = new JTable(conflictTableModel);
+
+        detailTabs = new JTabbedPane();
+        missingMethodsModel = new DefaultListModel<>();
+        missingMethodsList = new JList<>(missingMethodsModel);
+        copyMethodBtn = Buttons.secondary(I18n.get("tool.classpath.diagnostic.btn.copyMethod"), WorkbenchIcons.copy());
+
+        incompatibleArea = JarUi.detailArea();
+        knownClashesArea = JarUi.detailArea();
+        abiOverviewArea = JarUi.detailArea();
+    }
+
     private void initModels() {
         conflictTableModel
                 .column(I18n.get("tool.classpath.diagnostic.col.risk"), String.class,
-                        c -> formatRisk(c.worstRiskLevel()))
+                        c -> c.worstRiskLevel().name())
                 .column(I18n.get("tool.classpath.diagnostic.col.className"), String.class,
                         ClassConflict::className)
                 .column(I18n.get("tool.classpath.diagnostic.col.winner"), String.class,
@@ -133,25 +158,28 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
                 .column(I18n.get("tool.classpath.diagnostic.col.missingMethods"), Integer.class,
                         ClassConflict::totalMissingMethods);
 
+        Tables.style(conflictTable);
         conflictTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         conflictTable.getTableHeader().setReorderingAllowed(false);
-        conflictTable.setAutoResizeMode(JTable.AUTO_RESIZE_LAST_COLUMN);
 
-        DefaultTableCellRenderer centerRenderer = new DefaultTableCellRenderer();
-        centerRenderer.setHorizontalAlignment(SwingConstants.CENTER);
-        if (conflictTable.getColumnModel().getColumnCount() > 0) {
-            conflictTable.getColumnModel().getColumn(0).setPreferredWidth(110);
-            conflictTable.getColumnModel().getColumn(0).setMaxWidth(130);
-            conflictTable.getColumnModel().getColumn(0).setCellRenderer(centerRenderer);
-        }
-    }
-
-    private String formatRisk(ClassConflict.RiskLevel level) {
-        return switch (level) {
-            case BREAKING -> "[!] BREAKING";
-            case WARNING -> "[?] WARNING";
-            case SAFE -> "[v] SAFE";
+        DefaultTableCellRenderer riskRenderer = new DefaultTableCellRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(JTable t, Object val, boolean sel, boolean focus, int r, int c) {
+                super.getTableCellRendererComponent(t, val, sel, focus, r, c);
+                setHorizontalAlignment(SwingConstants.CENTER);
+                if (!sel && val != null) {
+                    String s = val.toString();
+                    setForeground("BREAKING".equals(s) ? Tokens.danger()
+                            : "WARNING".equals(s) ? Tokens.warning() : Tokens.success());
+                }
+                return this;
+            }
         };
+        if (conflictTable.getColumnModel().getColumnCount() > 0) {
+            conflictTable.getColumnModel().getColumn(0).setPreferredWidth(100);
+            conflictTable.getColumnModel().getColumn(0).setMaxWidth(120);
+            conflictTable.getColumnModel().getColumn(0).setCellRenderer(riskRenderer);
+        }
     }
 
     private String formatMaskedSources(ClassConflict conflict) {
@@ -172,7 +200,8 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
 
         diagnoseBtn.addActionListener(e -> startDiagnosis());
         cancelBtn.addActionListener(e -> cancelDiagnosis());
-        exportBtn.addActionListener(e -> exportReport());
+        exportBtn.addActionListener(e -> saveReportFile());
+        Buttons.bindCopy(copyReportBtn, () -> currentReport == null ? "" : currentReport.toMarkdown(), statusStrip);
         copyMethodBtn.addActionListener(e -> copySelectedMethod());
 
         sourcesList.setCellRenderer(new DefaultListCellRenderer() {
@@ -208,107 +237,104 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
     }
 
     private Card buildInputCard() {
-        JPanel form = new JPanel();
-        form.setOpaque(false);
-        form.setLayout(new BoxLayout(form, BoxLayout.Y_AXIS));
-
         inputArea.setToolTipText(I18n.get("tool.classpath.diagnostic.card.input.subtitle"));
-        JScrollPane inputScroll = new JScrollPane(inputArea);
-        inputScroll.setPreferredSize(new Dimension(600, 75));
+        JScrollPane inputScroll = Fields.scrollBoxed(inputArea);
+        inputScroll.setPreferredSize(new Dimension(600, 72));
 
-        JPanel sourceActionRow = Layouts.wrapRow(Tokens.SPACE_XS, Tokens.SPACE_XS,
-                parseBtn, addJarBtn, addDirBtn, moveUpBtn, moveDownBtn, clearBtn);
+        JPanel sourceActionRow = Layouts.wrapRow(parseBtn, addJarBtn, addDirBtn, moveUpBtn, moveDownBtn, clearBtn);
 
-        JScrollPane listScroll = new JScrollPane(sourcesList);
-        listScroll.setPreferredSize(new Dimension(600, 95));
+        JScrollPane listScroll = Fields.scrollBoxed(sourcesList);
+        listScroll.setPreferredSize(new Dimension(600, 92));
+        DropZones.installFileDrop(sourcesList, paths -> {
+            for (Path p : paths) {
+                if (!sourcesListModel.contains(p)) {
+                    sourcesListModel.addElement(p);
+                }
+            }
+        });
 
-        JPanel execRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
-                diagnoseBtn, cancelBtn, exportBtn, progressBar, statusLabel);
-
-        form.add(inputScroll);
-        form.add(Box.createVerticalStrut(Tokens.SPACE_XS));
-        form.add(sourceActionRow);
-        form.add(Box.createVerticalStrut(Tokens.SPACE_XS));
-        form.add(listScroll);
-        form.add(Box.createVerticalStrut(Tokens.SPACE_XS));
-        form.add(execRow);
-
-        Card card = Card.titled(
+        JPanel form = Layouts.stack(Tokens.SPACE_XS, inputScroll, sourceActionRow, listScroll, progressBar);
+        Card card = Card.collapsible(
                 I18n.get("tool.classpath.diagnostic.card.input"),
                 I18n.get("tool.classpath.diagnostic.card.input.subtitle")
         );
+        card.addHeaderAction(copyReportBtn);
+        card.addHeaderAction(exportBtn);
+        card.addHeaderAction(cancelBtn);
+        card.addHeaderAction(diagnoseBtn);
         card.setContent(form);
         return card;
     }
 
     private Card buildResultCard() {
-        JPanel content = new JPanel();
-        content.setOpaque(false);
-        content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
-
-        // 顶部指标仪表盘
         JPanel metricsPanel = new JPanel(new GridLayout(1, 4, Tokens.SPACE_SM, 0));
         metricsPanel.setOpaque(false);
-        metricsPanel.add(buildMetricBadge(I18n.get("tool.classpath.diagnostic.metric.breaking"), breakingBadge, new Color(0xd9, 0x30, 0x25)));
-        metricsPanel.add(buildMetricBadge(I18n.get("tool.classpath.diagnostic.metric.warning"), warningBadge, new Color(0xf2, 0x99, 0x00)));
-        metricsPanel.add(buildMetricBadge(I18n.get("tool.classpath.diagnostic.metric.safe"), safeBadge, new Color(0x18, 0x80, 0x38)));
-        metricsPanel.add(buildMetricBadge(I18n.get("tool.classpath.diagnostic.metric.known"), knownBadge, new Color(0x1a, 0x73, 0xe8)));
+        metricsPanel.add(buildMetricCard(I18n.get("tool.classpath.diagnostic.metric.breaking"), breakingBadge, 0));
+        metricsPanel.add(buildMetricCard(I18n.get("tool.classpath.diagnostic.metric.warning"), warningBadge, 1));
+        metricsPanel.add(buildMetricCard(I18n.get("tool.classpath.diagnostic.metric.safe"), safeBadge, 2));
+        metricsPanel.add(buildMetricCard(I18n.get("tool.classpath.diagnostic.metric.known"), knownBadge, 3));
 
-        // 过滤栏
-        filterField.setPreferredSize(new Dimension(320, 30));
-        riskFilterCombo.setPreferredSize(new Dimension(170, 30));
-        JPanel filterRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS, filterField, riskFilterCombo);
-
-        // 主分割视图：左表，右详情
-        JScrollPane tableScroll = new JScrollPane(conflictTable);
-        tableScroll.setMinimumSize(new Dimension(420, 260));
-
+        JPanel filterRow = Layouts.wrapRow(filterField, riskFilterCombo);
         buildDetailTabs();
 
-        JSplitPane splitPane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, tableScroll, detailTabs);
-        splitPane.setResizeWeight(0.55);
-        splitPane.setDividerLocation(520);
-        splitPane.setPreferredSize(new Dimension(800, 360));
+        JComponent splitPane = Layouts.splitHorizontal(Fields.scrollBoxed(conflictTable), detailTabs, 0.55);
 
-        content.add(metricsPanel);
-        content.add(Box.createVerticalStrut(Tokens.SPACE_SM));
-        content.add(filterRow);
-        content.add(Box.createVerticalStrut(Tokens.SPACE_SM));
-        content.add(splitPane);
+        JPanel top = Layouts.stack(Tokens.SPACE_SM, metricsPanel, filterRow);
+        JPanel content = Layouts.box(0, Tokens.SPACE_SM);
+        content.add(top, BorderLayout.NORTH);
+        content.add(splitPane, BorderLayout.CENTER);
 
         Card card = Card.titled(I18n.get("tool.classpath.diagnostic.tab.conflicts"));
         card.setContent(content);
         return card;
     }
 
-    private JPanel buildMetricBadge(String title, JLabel valueLabel, Color accent) {
-        JPanel p = new JPanel(new BorderLayout(Tokens.SPACE_XS, Tokens.SPACE_XS));
+    private JPanel buildMetricCard(String title, JLabel valueLabel, int toneIdx) {
+        JPanel p = new JPanel(new BorderLayout(Tokens.SPACE_XS, Tokens.SPACE_XS)) {
+            @Override
+            public void updateUI() {
+                super.updateUI();
+                setBorder(BorderFactory.createCompoundBorder(
+                        KitBorders.lineSubtle(1, 1, 1, 1),
+                        new EmptyBorder(8, 12, 8, 12)));
+                valueLabel.setForeground(metricToneColor(toneIdx));
+            }
+        };
+        p.setOpaque(false);
         p.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(new Color(0xe0, 0xe0, 0xe0), 1),
+                KitBorders.lineSubtle(1, 1, 1, 1),
                 new EmptyBorder(8, 12, 8, 12)
         ));
         JLabel titleLabel = Fields.caption(title);
         valueLabel.setFont(valueLabel.getFont().deriveFont(Font.BOLD, 18f));
-        valueLabel.setForeground(accent);
+        valueLabel.setForeground(metricToneColor(toneIdx));
 
         p.add(titleLabel, BorderLayout.NORTH);
         p.add(valueLabel, BorderLayout.CENTER);
         return p;
     }
 
+    private static Color metricToneColor(int toneIdx) {
+        return switch (toneIdx) {
+            case 0 -> Tokens.danger();
+            case 1 -> Tokens.warning();
+            case 2 -> Tokens.success();
+            default -> Tokens.accent();
+        };
+    }
+
     private void buildDetailTabs() {
-        // Tab 1: 缺失方法
-        JPanel missingPanel = new JPanel(new BorderLayout(Tokens.SPACE_XS, Tokens.SPACE_XS));
-        missingPanel.setOpaque(false);
-        JScrollPane missingScroll = new JScrollPane(missingMethodsList);
-        JPanel missingToolRow = Layouts.wrapRow(Tokens.SPACE_XS, Tokens.SPACE_XS, copyMethodBtn);
+        JPanel missingPanel = Layouts.box(0, Tokens.SPACE_XS);
+        JScrollPane missingScroll = Fields.scrollBoxed(missingMethodsList);
+        ActionBar bar = new ActionBar();
+        bar.right(copyMethodBtn);
         missingPanel.add(missingScroll, BorderLayout.CENTER);
-        missingPanel.add(missingToolRow, BorderLayout.SOUTH);
+        missingPanel.add(bar, BorderLayout.SOUTH);
 
         detailTabs.addTab(I18n.get("tool.classpath.diagnostic.tab.missingMethods"), missingPanel);
-        detailTabs.addTab(I18n.get("tool.classpath.diagnostic.tab.incompatible"), new JScrollPane(incompatibleArea));
-        detailTabs.addTab(I18n.get("tool.classpath.diagnostic.tab.overview"), new JScrollPane(abiOverviewArea));
-        detailTabs.addTab(I18n.get("tool.classpath.diagnostic.tab.known"), new JScrollPane(knownClashesArea));
+        detailTabs.addTab(I18n.get("tool.classpath.diagnostic.tab.incompatible"), CodeEditor.wrap(incompatibleArea, false));
+        detailTabs.addTab(I18n.get("tool.classpath.diagnostic.tab.overview"), CodeEditor.wrap(abiOverviewArea, false));
+        detailTabs.addTab(I18n.get("tool.classpath.diagnostic.tab.known"), CodeEditor.wrap(knownClashesArea, false));
     }
 
     private void parseInputArea() {
@@ -319,7 +345,7 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
                 sourcesListModel.addElement(p);
             }
         }
-        statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.ready"));
+        statusStrip.neutral(I18n.get("tool.classpath.diagnostic.status.ready"));
     }
 
     private void pickJarFiles() {
@@ -360,20 +386,20 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
         sourcesListModel.clear();
         conflictTableModel.setRows(Collections.emptyList());
         allConflicts = Collections.emptyList();
+        currentReport = null;
         clearConflictDetails();
         breakingBadge.setText("0");
         warningBadge.setText("0");
         safeBadge.setText("0");
         knownBadge.setText("0");
         exportBtn.setEnabled(false);
-        statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.ready"));
+        copyReportBtn.setEnabled(false);
+        statusStrip.neutral(I18n.get("tool.classpath.diagnostic.status.ready"));
     }
 
     private void moveSelectedSource(int direction) {
         int index = sourcesList.getSelectedIndex();
-        if (index < 0) {
-            return;
-        }
+        if (index < 0) return;
         int target = index + direction;
         if (target >= 0 && target < sourcesListModel.getSize()) {
             Path item = sourcesListModel.remove(index);
@@ -388,7 +414,7 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
             parseInputArea();
         }
         if (sourcesListModel.isEmpty()) {
-            statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.empty"));
+            statusStrip.warn(I18n.get("tool.classpath.diagnostic.status.empty"));
             return;
         }
 
@@ -411,7 +437,7 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
                         progressBar.setIndeterminate(false);
                         progressBar.setMaximum(total);
                         progressBar.setValue(done);
-                        statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.scanning", done, total, cur));
+                        statusStrip.info(I18n.get("tool.classpath.diagnostic.status.scanning", done, total, cur));
                     });
                 }, cancelFlag::get);
             }
@@ -423,7 +449,7 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
                 progressBar.setVisible(false);
 
                 if (cancelFlag.get()) {
-                    statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.cancelled"));
+                    statusStrip.warn(I18n.get("tool.classpath.diagnostic.status.cancelled"));
                     return;
                 }
 
@@ -431,7 +457,7 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
                     ClasspathDiagnosticReport report = get();
                     applyReport(report);
                 } catch (Exception ex) {
-                    statusLabel.setText(ex.getMessage());
+                    statusStrip.error(Errors.describeRoot(ex));
                 }
             }
         };
@@ -445,7 +471,7 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
             currentWorker.cancel(true);
         }
         cancelBtn.setEnabled(false);
-        statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.cancelled"));
+        statusStrip.warn(I18n.get("tool.classpath.diagnostic.status.cancelled"));
     }
 
     private void applyReport(ClasspathDiagnosticReport report) {
@@ -458,7 +484,8 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
         knownBadge.setText(String.valueOf(report.knownCount()));
 
         exportBtn.setEnabled(true);
-        statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.done",
+        copyReportBtn.setEnabled(true);
+        statusStrip.success(I18n.get("tool.classpath.diagnostic.status.done",
                 report.sources().size(), report.totalClassesScanned(), report.conflicts().size(), report.elapsedMillis()));
 
         renderKnownClashes(report.knownMatches());
@@ -493,15 +520,9 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
             if (!keyword.isEmpty() && !conflict.className().toLowerCase(Locale.ROOT).contains(keyword)) {
                 continue;
             }
-            if (riskIndex == 1 && conflict.worstRiskLevel() != ClassConflict.RiskLevel.BREAKING) {
-                continue;
-            }
-            if (riskIndex == 2 && conflict.worstRiskLevel() != ClassConflict.RiskLevel.WARNING) {
-                continue;
-            }
-            if (riskIndex == 3 && conflict.worstRiskLevel() != ClassConflict.RiskLevel.SAFE) {
-                continue;
-            }
+            if (riskIndex == 1 && conflict.worstRiskLevel() != ClassConflict.RiskLevel.BREAKING) continue;
+            if (riskIndex == 2 && conflict.worstRiskLevel() != ClassConflict.RiskLevel.WARNING) continue;
+            if (riskIndex == 3 && conflict.worstRiskLevel() != ClassConflict.RiskLevel.SAFE) continue;
             filtered.add(conflict);
         }
 
@@ -585,16 +606,22 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
         if (selected != null && !selected.isBlank()) {
             Toolkit.getDefaultToolkit().getSystemClipboard()
                     .setContents(new StringSelection(selected), null);
-            statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.copied"));
+            statusStrip.success(I18n.get("tool.classpath.diagnostic.status.copied"));
         }
     }
 
-    private void exportReport() {
-        if (currentReport != null) {
-            String md = currentReport.toMarkdown();
-            Toolkit.getDefaultToolkit().getSystemClipboard()
-                    .setContents(new StringSelection(md), null);
-            statusLabel.setText(I18n.get("tool.classpath.diagnostic.status.copied"));
+    private void saveReportFile() {
+        if (currentReport == null) return;
+        JFileChooser chooser = new JFileChooser(lastDirectory);
+        chooser.setSelectedFile(new File("classpath-diagnostic.md"));
+        if (chooser.showSaveDialog(root) != JFileChooser.APPROVE_OPTION) return;
+        Path out = chooser.getSelectedFile().toPath();
+        lastDirectory = out.getParent() == null ? lastDirectory : out.getParent().toFile();
+        try {
+            new com.aqishi.toolbox.vault.AtomicFiles().write(out, currentReport.toMarkdown().getBytes(StandardCharsets.UTF_8));
+            statusStrip.success(I18n.get("devtools.saved"));
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
         }
     }
 

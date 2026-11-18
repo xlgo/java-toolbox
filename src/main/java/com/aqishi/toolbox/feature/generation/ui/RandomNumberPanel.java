@@ -1,32 +1,49 @@
 package com.aqishi.toolbox.feature.generation.ui;
 
-import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.Json;
 
 import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
 import java.awt.*;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.*;
 import java.util.List;
 
 /**
- * 随机数据生成器：生成测试用的姓名、手机号、邮箱、地址、身份证号、银行卡号。
+ * 模拟测试数据集生成器：异步生成结构化中文测试记录，支持表格预览与 JSON / CSV / SQL / TSV 导出。
  */
-public class RandomNumberPanel {
+public class RandomNumberPanel implements ManagedResourceOwner {
 
     private JSpinner countSpinner;
     private JCheckBox nameCb, phoneCb, emailCb, addrCb, idCardCb, bankCb;
-    private JRadioButton lineMode, tableMode;
-    private JTextArea out;
+    private JComboBox<String> exportFormatCombo;
+    private JTable previewTable;
+    private DefaultTableModel tableModel;
+    private JTextArea exportOut;
+    private StatusStrip statusStrip;
+    private JButton genBtn;
+    private volatile SwingWorker<?, ?> worker;
+    private long generationTicket;
+
+    private List<String> lastColumns = List.of();
+    private List<List<String>> lastRows = List.of();
 
     private static final SecureRandom RANDOM = new SecureRandom();
-    private static final String SEP = "\t";
 
     // ==================== 百家姓 TOP 120 ====================
     private static final String[] SURNAMES = {
@@ -51,7 +68,6 @@ public class RandomNumberPanel {
         "雪","云","梅","莲","杰","涛","峰","林","鹏","浩","龙","威","娟","玲","军"
     };
 
-    // ==================== 手机号前缀 ====================
     private static final String[] PHONE_PREFIXES = {
         "130","131","132","133","134","135","136","137","138","139",
         "145","147","149",
@@ -62,14 +78,12 @@ public class RandomNumberPanel {
         "190","191","193","195","196","197","198","199"
     };
 
-    // ==================== 邮箱域名 ====================
     private static final String[] EMAIL_DOMAINS = {
         "qq.com","163.com","gmail.com","outlook.com","sina.com",
         "foxmail.com","126.com","yeah.net","hotmail.com","aliyun.com",
         "sina.cn","sohu.com","21cn.com","139.com"
     };
 
-    // ==================== 地址数据（省/市/区/路） ====================
     private static final String[][] CITIES = {
         {"北京市","北京市","东城区","西城区","朝阳区","海淀区","丰台区","石景山区","通州区","大兴区"},
         {"上海市","上海市","浦东新区","黄浦区","徐汇区","静安区","长宁区","普陀区","杨浦区","闵行区"},
@@ -91,7 +105,6 @@ public class RandomNumberPanel {
     private static final String[] STREET_TYPES = {"路","大道","街","巷","弄"};
     private static final String[] BUILDING_TYPES = {"号","号院","小区","大厦","座"};
 
-    // ==================== 身份证地区代码（前6位） ====================
     private static final String[] ID_AREA_CODES = {
         "110101","110102","110105","110106","110107","110108","110109","110111",
         "310101","310104","310105","310106","310107","310109","310110","310112",
@@ -105,7 +118,6 @@ public class RandomNumberPanel {
         "120101","120102","120103","120104","120105","120106","120107","120108"
     };
 
-    // ==================== 银行卡 BIN 码 ====================
     private static final String[][] BANK_BINS = {
         {"622202","工商银行"},{"622200","工商银行"},{"955880","工商银行"},
         {"622848","农业银行"},{"95599","农业银行"},{"622820","农业银行"},
@@ -120,295 +132,281 @@ public class RandomNumberPanel {
         {"622919","民生银行"},{"622620","民生银行"},{"415599","民生银行"}
     };
 
-    // ==================== 构造方法 ====================
-    public RandomNumberPanel() {
-    }
+    private static final String[] ROAD_NAMES = {
+        "中山","人民","解放","建设","和平","长安","朝阳","胜利",
+        "新华","南京","北京","上海","广州","深圳","科技","创新",
+        "发展","创业","滨江","学府","文化","花园","明珠","东门",
+        "西湖","天一","春熙","中关村","陆家嘴","金融"
+    };
 
-    // ==================== 界面构建 ====================
     public JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
-        // ===== 数据类型：六个复选框放进可换行的流式行 =====
-        // 类型条目比其它行长得多，独占一行；窄窗口下折到第二行而不是被右边界裁掉。
-        nameCb   = Fields.check("姓名", true);
-        phoneCb  = Fields.check("手机号", true);
-        emailCb  = Fields.check("邮箱", true);
-        addrCb   = Fields.check("地址", true);
-        idCardCb = Fields.check("身份证号", true);
-        bankCb   = Fields.check("银行卡号", true);
-        JPanel typeRow = new WrapRow(Tokens.SPACE_MD, Tokens.SPACE_XS);
-        JCheckBox[] cbs = {nameCb, phoneCb, emailCb, addrCb, idCardCb, bankCb};
-        for (JCheckBox cb : cbs) {
-            typeRow.add(cb);
-        }
+        nameCb = Fields.check(I18n.get("gen.kit.mock.colName"), true);
+        phoneCb = Fields.check(I18n.get("gen.kit.mock.colPhone"), true);
+        emailCb = Fields.check(I18n.get("gen.kit.mock.colEmail"), true);
+        addrCb = Fields.check(I18n.get("gen.kit.mock.colAddress"), true);
+        idCardCb = Fields.check(I18n.get("gen.kit.mock.colIdCard"), true);
+        bankCb = Fields.check("银行卡号", true);
 
-        // ===== 生成数量：spinner 自带固定宽度，用左对齐容器包住免得被表单拉满整行 =====
-        countSpinner = Fields.spinner(10, 1, 5000, 1);
-        // 保留原本「不带千位分隔符」的显示格式
+        countSpinner = Fields.spinner(20, 1, 5000, 5);
         countSpinner.setEditor(new JSpinner.NumberEditor(countSpinner, "#"));
-        JPanel countRow = new WrapRow(Tokens.SPACE_MD, Tokens.SPACE_XS);
-        countRow.add(countSpinner);
+        exportFormatCombo = Fields.combo(new String[]{"JSON", "CSV", "SQL INSERT", "TSV"}, 140);
 
-        // ===== 输出格式：两个互斥单选，同样独占一行 =====
-        lineMode  = Fields.radio("逐行", false);
-        tableMode = Fields.radio("表格（Tab分隔）", true);
-        ButtonGroup fmtGroup = new ButtonGroup();
-        fmtGroup.add(lineMode);
-        fmtGroup.add(tableMode);
-        JPanel fmtRow = new WrapRow(Tokens.SPACE_MD, Tokens.SPACE_XS);
-        fmtRow.add(lineMode);
-        fmtRow.add(tableMode);
-
-        // 三行共用同一个标签列，标签右对齐后与输入列严格对齐
         FormGrid form = new FormGrid();
-        form.row("数据类型", typeRow);
-        form.row("生成数量", countRow);
-        form.row("输出格式", fmtRow);
+        form.fullRow(Layouts.wrapRow(nameCb, phoneCb, emailCb, addrCb, idCardCb, bankCb));
+        form.row(I18n.get("gen.kit.uuid.count"), Layouts.wrapRow(countSpinner));
+        form.row(I18n.get("gen.kit.mock.exportFormat"), Layouts.wrapRow(exportFormatCombo));
 
-        // 主操作放卡片标题右侧，避免按钮行占掉一整行高度
-        Card config = Card.titled("随机数据配置");
+        genBtn = Buttons.primary(I18n.get("gen.kit.mock.generate"), WorkbenchIcons.refresh());
+        JButton copyBtn = Buttons.secondary(I18n.get("gen.kit.mock.copyExport"), WorkbenchIcons.copy());
+        JButton saveBtn = Buttons.secondary(I18n.get("gen.kit.mock.saveExport"), WorkbenchIcons.download());
+
+        Card config = Card.titled(I18n.get("gen.kit.data.tabMock"));
         config.setContent(form);
-        JButton genBtn  = Buttons.primary("生成数据");
-        JButton copyBtn = Buttons.secondary("复制全部");
-        config.addHeaderAction(genBtn);
+        config.addHeaderAction(saveBtn);
         config.addHeaderAction(copyBtn);
+        config.addHeaderAction(genBtn);
 
-        // ===== 结果区：铺满剩余空间，长表格才有地方展开 =====
-        out = Fields.output(18, 50);
-        Card result = Card.flush("生成的随机数据");
-        result.setContent(Fields.scroll(out));
+        tableModel = new DefaultTableModel();
+        previewTable = new JTable(tableModel);
+        Tables.style(previewTable);
+        previewTable.setAutoResizeMode(JTable.AUTO_RESIZE_ALL_COLUMNS);
+
+        exportOut = Fields.output(10, 48);
+        exportOut.setLineWrap(false);
+        Buttons.bindCopy(copyBtn, exportOut::getText, statusStrip);
+
+        Card tableCard = Card.flush(I18n.get("gen.kit.data.tabMock"));
+        tableCard.setContent(Fields.scroll(previewTable));
+
+        Card exportCard = Card.flush("JSON / CSV / SQL");
+        exportCard.setContent(CodeEditor.wrap(exportOut, true));
+
+        JSplitPane split = Layouts.splitVertical(tableCard, exportCard, 0.55, 0.55);
 
         root.add(config, BorderLayout.NORTH);
-        root.add(result, BorderLayout.CENTER);
+        root.add(split, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        // ===== 事件 =====
-        genBtn.addActionListener(e -> generate());
-        copyBtn.addActionListener(e -> {
-            String text = out.getText();
-            if (!text.isEmpty()) {
-                UIUtils.copyToClipboard(text);
-                UIUtils.info(root, "已复制到剪贴板");
-            }
-        });
+        genBtn.addActionListener(e -> generateAsync());
+        exportFormatCombo.addActionListener(e -> refreshExportText());
+        saveBtn.addActionListener(e -> saveExportToFile(root));
 
-        generate();
+        generateAsync();
         return root;
     }
 
-    /**
-     * 会换行、且把换行算进首选高度的横向控件行。
-     *
-     * <p>原生 {@link FlowLayout} 虽然会折行，但首选高度永远按一行算；放进
-     * {@code FormGrid}（按首选高度分配行高）之后，折下去的那一行会被直接裁掉。
-     * 这里按实际可用宽度重算高度，并在宽度变化时主动 revalidate。</p>
-     */
-    private static final class WrapRow extends JPanel {
+    private void generateAsync() {
+        List<String> fields = new ArrayList<>();
+        if (nameCb.isSelected()) fields.add("name");
+        if (phoneCb.isSelected()) fields.add("phone");
+        if (emailCb.isSelected()) fields.add("email");
+        if (addrCb.isSelected()) fields.add("addr");
+        if (idCardCb.isSelected()) fields.add("idcard");
+        if (bankCb.isSelected()) fields.add("bank");
 
-        WrapRow(int hgap, int vgap) {
-            super(new FlowLayout(FlowLayout.LEFT, hgap, vgap));
-            setOpaque(false);
-            addComponentListener(new java.awt.event.ComponentAdapter() {
-                @Override
-                public void componentResized(java.awt.event.ComponentEvent event) {
-                    // 首次布局时宽度还是 0，拿不到真实可用宽度；拿到之后再算一次行高
-                    revalidate();
-                }
-            });
-        }
-
-        @Override
-        public Dimension getPreferredSize() {
-            FlowLayout layout = (FlowLayout) getLayout();
-            Insets insets = getInsets();
-            int usable = getWidth() - insets.left - insets.right - layout.getHgap() * 2;
-            if (usable <= 0) {
-                return super.getPreferredSize();
-            }
-
-            int rowWidth = 0;
-            int rowHeight = 0;
-            int width = 0;
-            int height = 0;
-            for (int i = 0; i < getComponentCount(); i++) {
-                Component child = getComponent(i);
-                if (!child.isVisible()) {
-                    continue;
-                }
-                Dimension size = child.getPreferredSize();
-                if (rowWidth > 0 && rowWidth + layout.getHgap() + size.width > usable) {
-                    width = Math.max(width, rowWidth);
-                    height += (height > 0 ? layout.getVgap() : 0) + rowHeight;
-                    rowWidth = 0;
-                    rowHeight = 0;
-                }
-                rowWidth += (rowWidth > 0 ? layout.getHgap() : 0) + size.width;
-                rowHeight = Math.max(rowHeight, size.height);
-            }
-            width = Math.max(width, rowWidth);
-            height += (height > 0 ? layout.getVgap() : 0) + rowHeight;
-
-            return new Dimension(
-                    width + insets.left + insets.right + layout.getHgap() * 2,
-                    height + insets.top + insets.bottom + layout.getVgap() * 2);
-        }
-
-        /**
-         * 最窄只要求放得下最宽的一个条目，其余靠换行消化。
-         *
-         * <p>否则窄窗口下 {@code GridBagLayout} 会改用最小尺寸排版，把整整一行控件的宽度
-         * 当成不可压缩的硬需求，进而挤掉同一行行尾的控件。</p>
-         */
-        @Override
-        public Dimension getMinimumSize() {
-            FlowLayout layout = (FlowLayout) getLayout();
-            Insets insets = getInsets();
-            int widest = 0;
-            for (int i = 0; i < getComponentCount(); i++) {
-                Component child = getComponent(i);
-                if (child.isVisible()) {
-                    widest = Math.max(widest, child.getPreferredSize().width);
-                }
-            }
-            return new Dimension(
-                    widest + insets.left + insets.right + layout.getHgap() * 2,
-                    getPreferredSize().height);
-        }
-    }
-
-    // ==================== 核心生成逻辑 ====================
-    private void generate() {
-        int count = (Integer) countSpinner.getValue();
-
-        // 校验至少勾选一个
-        if (!nameCb.isSelected() && !phoneCb.isSelected() && !emailCb.isSelected()
-                && !addrCb.isSelected() && !idCardCb.isSelected() && !bankCb.isSelected()) {
-            UIUtils.error(out, "请至少勾选一种数据类型！");
+        if (fields.isEmpty()) {
+            statusStrip.warn(I18n.get("wechat.send.invalid"));
             return;
         }
 
-        // 收集哪些类型被选中
-        List<String> activeFields = new ArrayList<>();
-        if (nameCb.isSelected())   activeFields.add("name");
-        if (phoneCb.isSelected())  activeFields.add("phone");
-        if (emailCb.isSelected())  activeFields.add("email");
-        if (addrCb.isSelected())   activeFields.add("addr");
-        if (idCardCb.isSelected()) activeFields.add("idcard");
-        if (bankCb.isSelected())   activeFields.add("bank");
+        int count = ((Number) countSpinner.getValue()).intValue();
+        long ticket = ++generationTicket;
+        if (worker != null && !worker.isDone()) worker.cancel(true);
+        genBtn.setEnabled(false);
 
+        SwingWorker<List<List<String>>, Void> task = new SwingWorker<>() {
+            @Override
+            protected List<List<String>> doInBackground() {
+                List<List<String>> rows = new ArrayList<>(count);
+                for (int r = 0; r < count && !isCancelled(); r++) {
+                    List<String> row = new ArrayList<>(fields.size());
+                    for (String f : fields) row.add(generateField(f));
+                    rows.add(row);
+                }
+                return rows;
+            }
+
+            @Override
+            protected void done() {
+                genBtn.setEnabled(true);
+                if (isCancelled() || ticket != generationTicket) return;
+                try {
+                    lastColumns = fields;
+                    lastRows = get();
+                    updateTableModel();
+                    refreshExportText();
+                    statusStrip.success(I18n.get("tool.idtoolkit.gen.status.done", String.valueOf(lastRows.size())));
+                } catch (Exception ex) {
+                    statusStrip.error(Errors.describeRoot(ex));
+                }
+            }
+        };
+        worker = task;
+        task.execute();
+    }
+
+    private void updateTableModel() {
+        String[] headers = new String[lastColumns.size()];
+        for (int i = 0; i < lastColumns.size(); i++) {
+            headers[i] = fieldLabel(lastColumns.get(i));
+        }
+        Object[][] data = new Object[lastRows.size()][lastColumns.size()];
+        for (int r = 0; r < lastRows.size(); r++) {
+            List<String> row = lastRows.get(r);
+            for (int c = 0; c < lastColumns.size(); c++) {
+                data[r][c] = row.get(c);
+            }
+        }
+        tableModel.setDataVector(data, headers);
+    }
+
+    private void refreshExportText() {
+        if (lastRows.isEmpty() || lastColumns.isEmpty()) {
+            exportOut.setText("");
+            return;
+        }
+        String fmt = String.valueOf(exportFormatCombo.getSelectedItem());
+        String text = switch (fmt) {
+            case "JSON" -> formatAsJson(lastColumns, lastRows);
+            case "CSV" -> formatDelimited(lastColumns, lastRows, ',');
+            case "SQL INSERT" -> formatAsSql(lastColumns, lastRows);
+            default -> formatDelimited(lastColumns, lastRows, '\t');
+        };
+        exportOut.setText(text);
+        exportOut.setCaretPosition(0);
+    }
+
+    private static String formatAsJson(List<String> cols, List<List<String>> rows) {
+        List<Map<String, String>> list = new ArrayList<>(rows.size());
+        for (List<String> row : rows) {
+            Map<String, String> item = new LinkedHashMap<>();
+            for (int i = 0; i < cols.size(); i++) item.put(cols.get(i), row.get(i));
+            list.add(item);
+        }
+        try {
+            return Json.mapper().writerWithDefaultPrettyPrinter().writeValueAsString(list);
+        } catch (Exception ex) {
+            return Errors.describeRoot(ex);
+        }
+    }
+
+    private static String formatDelimited(List<String> cols, List<List<String>> rows, char delim) {
         StringBuilder sb = new StringBuilder();
-
-        if (tableMode.isSelected()) {
-            // ===== 表格模式 =====
-            // 表头
-            for (int i = 0; i < activeFields.size(); i++) {
-                if (i > 0) sb.append(SEP);
-                sb.append(fieldLabel(activeFields.get(i)));
+        for (int i = 0; i < cols.size(); i++) {
+            if (i > 0) sb.append(delim);
+            sb.append(escapeCsv(cols.get(i), delim));
+        }
+        sb.append('\n');
+        for (List<String> row : rows) {
+            for (int i = 0; i < row.size(); i++) {
+                if (i > 0) sb.append(delim);
+                sb.append(escapeCsv(row.get(i), delim));
             }
             sb.append('\n');
-
-            // 数据行
-            for (int r = 0; r < count; r++) {
-                for (int i = 0; i < activeFields.size(); i++) {
-                    if (i > 0) sb.append(SEP);
-                    sb.append(generateField(activeFields.get(i)));
-                }
-                sb.append('\n');
-            }
-        } else {
-            // ===== 逐行模式 =====
-            for (int r = 0; r < count; r++) {
-                sb.append("--- 第 ").append(r + 1).append(" 条 ---\n");
-                for (String f : activeFields) {
-                    sb.append(fieldLabel(f)).append("：").append(generateField(f)).append('\n');
-                }
-                sb.append('\n');
-            }
-        }
-
-        out.setText(sb.toString());
-    }
-
-    // ==================== 字段标签 ====================
-    private String fieldLabel(String field) {
-        switch (field) {
-            case "name":   return "姓名";
-            case "phone":  return "手机号";
-            case "email":  return "邮箱";
-            case "addr":   return "地址";
-            case "idcard": return "身份证号";
-            case "bank":   return "银行卡号";
-            default:       return field;
-        }
-    }
-
-    // ==================== 单个字段生成 ====================
-    private String generateField(String field) {
-        switch (field) {
-            case "name":   return genName();
-            case "phone":  return genPhone();
-            case "email":  return genEmail();
-            case "addr":   return genAddress();
-            case "idcard": return genIdCard();
-            case "bank":   return genBankCard();
-            default:       return field + "（未知字段，无法生成）";
-        }
-    }
-
-    // ==================== 生成姓名 ====================
-    private String genName() {
-        String sur = SURNAMES[RANDOM.nextInt(SURNAMES.length)];
-        // 3/4 概率双字名，1/4 概率单字名
-        if (RANDOM.nextInt(4) < 3) {
-            return sur + GIVEN_NAMES_2[RANDOM.nextInt(GIVEN_NAMES_2.length)];
-        } else {
-            return sur + GIVEN_NAMES_1[RANDOM.nextInt(GIVEN_NAMES_1.length)];
-        }
-    }
-
-    // ==================== 生成手机号 ====================
-    private String genPhone() {
-        String prefix = PHONE_PREFIXES[RANDOM.nextInt(PHONE_PREFIXES.length)];
-        StringBuilder sb = new StringBuilder(prefix);
-        for (int i = 0; i < 8; i++) {
-            sb.append(RANDOM.nextInt(10));
         }
         return sb.toString();
     }
 
-    // ==================== 生成邮箱 ====================
+    private static String escapeCsv(String v, char delim) {
+        if (delim == ',' && (v.contains(",") || v.contains("\"") || v.contains("\n"))) {
+            return "\"" + v.replace("\"", "\"\"") + "\"";
+        }
+        return v;
+    }
+
+    private static String formatAsSql(List<String> cols, List<List<String>> rows) {
+        StringBuilder sb = new StringBuilder();
+        String colList = String.join(", ", cols);
+        for (List<String> row : rows) {
+            sb.append("INSERT INTO mock_users (").append(colList).append(") VALUES (");
+            for (int i = 0; i < row.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append('\'').append(row.get(i).replace("'", "''")).append('\'');
+            }
+            sb.append(");\n");
+        }
+        return sb.toString();
+    }
+
+    private void saveExportToFile(Component parent) {
+        String text = exportOut.getText();
+        if (text.isEmpty()) return;
+        String fmt = String.valueOf(exportFormatCombo.getSelectedItem());
+        String ext = "JSON".equals(fmt) ? "json" : ("CSV".equals(fmt) ? "csv" : ("SQL INSERT".equals(fmt) ? "sql" : "tsv"));
+        JFileChooser fc = new JFileChooser();
+        fc.setSelectedFile(new File("mock_data." + ext));
+        if (fc.showSaveDialog(parent) == JFileChooser.APPROVE_OPTION && fc.getSelectedFile() != null) {
+            try {
+                Files.writeString(fc.getSelectedFile().toPath(), text, StandardCharsets.UTF_8);
+                statusStrip.success(fc.getSelectedFile().getName());
+            } catch (Exception ex) {
+                statusStrip.error(Errors.describeRoot(ex));
+            }
+        }
+    }
+
+    private String fieldLabel(String field) {
+        return switch (field) {
+            case "name" -> I18n.get("gen.kit.mock.colName");
+            case "phone" -> I18n.get("gen.kit.mock.colPhone");
+            case "email" -> I18n.get("gen.kit.mock.colEmail");
+            case "addr" -> I18n.get("gen.kit.mock.colAddress");
+            case "idcard" -> I18n.get("gen.kit.mock.colIdCard");
+            case "bank" -> "银行卡号";
+            default -> field;
+        };
+    }
+
+    private String generateField(String field) {
+        return switch (field) {
+            case "name" -> genName();
+            case "phone" -> genPhone();
+            case "email" -> genEmail();
+            case "addr" -> genAddress();
+            case "idcard" -> genIdCard();
+            case "bank" -> genBankCard();
+            default -> "";
+        };
+    }
+
+    private String genName() {
+        String sur = SURNAMES[RANDOM.nextInt(SURNAMES.length)];
+        return RANDOM.nextInt(4) < 3
+                ? sur + GIVEN_NAMES_2[RANDOM.nextInt(GIVEN_NAMES_2.length)]
+                : sur + GIVEN_NAMES_1[RANDOM.nextInt(GIVEN_NAMES_1.length)];
+    }
+
+    private String genPhone() {
+        String prefix = PHONE_PREFIXES[RANDOM.nextInt(PHONE_PREFIXES.length)];
+        StringBuilder sb = new StringBuilder(prefix);
+        for (int i = 0; i < 8; i++) sb.append(RANDOM.nextInt(10));
+        return sb.toString();
+    }
+
     private String genEmail() {
         String domain = EMAIL_DOMAINS[RANDOM.nextInt(EMAIL_DOMAINS.length)];
         StringBuilder local = new StringBuilder();
         int len = 5 + RANDOM.nextInt(10);
-        // 先拼字母数字部分
         for (int i = 0; i < len; i++) {
-            if (RANDOM.nextBoolean()) {
-                local.append((char)('a' + RANDOM.nextInt(26)));
-            } else {
-                local.append(RANDOM.nextInt(10));
-            }
+            local.append(RANDOM.nextBoolean() ? (char) ('a' + RANDOM.nextInt(26)) : RANDOM.nextInt(10));
         }
-        // 30% 概率在中间加一个点（更真实，最多一个点）
         if (RANDOM.nextInt(10) < 3) {
             int pos = 2 + RANDOM.nextInt(local.length() - 2);
             local.insert(pos, '.');
         }
-        return local.toString() + "@" + domain;
+        return local + "@" + domain;
     }
 
-    // ==================== 生成地址 ====================
     private String genAddress() {
         int ci = RANDOM.nextInt(CITIES.length);
         String city = CITIES[ci][0];
         String province = CITIES[ci][1];
         String district = CITIES[ci][2 + RANDOM.nextInt(CITIES[ci].length - 2)];
-
-        // 30% 概率只生成到区/县
-        if (RANDOM.nextInt(10) < 3) {
-            return province + city + district;
-        }
-
-        String street = genStreetName();
+        if (RANDOM.nextInt(10) < 3) return province + city + district;
+        String street = ROAD_NAMES[RANDOM.nextInt(ROAD_NAMES.length)];
         String detail = RANDOM.nextInt(5000) + STREET_TYPES[RANDOM.nextInt(STREET_TYPES.length)];
         if (RANDOM.nextBoolean()) {
             detail += BUILDING_TYPES[RANDOM.nextInt(BUILDING_TYPES.length)];
@@ -416,76 +414,42 @@ public class RandomNumberPanel {
                 detail += RANDOM.nextInt(30) + "单元" + (RANDOM.nextInt(30) + 1) + "室";
             }
         }
-
         return province + city + district + street + detail;
     }
 
-    private String genStreetName() {
-        String[] roadNames = {
-            "中山","人民","解放","建设","和平","长安","朝阳","胜利",
-            "新华","南京","北京","上海","广州","深圳","科技","创新",
-            "发展","创业","滨江","学府","文化","花园","明珠","东门",
-            "西湖","天一","春熙","中关村","陆家嘴","金融"
-        };
-        return roadNames[RANDOM.nextInt(roadNames.length)];
-    }
-
-    // ==================== 生成身份证号 ====================
     private String genIdCard() {
         String area = ID_AREA_CODES[RANDOM.nextInt(ID_AREA_CODES.length)];
-
-        // 出生日期：1970-2003 年
         int year = 1970 + RANDOM.nextInt(34);
         int month = 1 + RANDOM.nextInt(12);
-        int maxDay;
-        switch (month) {
-            case 2: maxDay = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28; break;
-            case 4: case 6: case 9: case 11: maxDay = 30; break;
-            default: maxDay = 31;
-        }
-        int day = 1 + RANDOM.nextInt(maxDay);
-        String birth = String.format("%04d%02d%02d", year, month, day);
-
-        // 顺序码（3位）
-        String seq = String.format("%03d", RANDOM.nextInt(1000));
-
-        // 前17位
-        String body = area + birth + seq;
-        char check = calcIdCardCheck(body);
-        return body + check;
+        int maxDay = switch (month) {
+            case 2 -> (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28;
+            case 4, 6, 9, 11 -> 30;
+            default -> 31;
+        };
+        String body = area + String.format("%04d%02d%02d", year, month, 1 + RANDOM.nextInt(maxDay))
+                + String.format("%03d", RANDOM.nextInt(1000));
+        return body + calcIdCardCheck(body);
     }
 
     /** ISO 7064:1983, MOD 11-2 身份证校验码 */
     private char calcIdCardCheck(String body17) {
-        int[] w = {7,9,10,5,8,4,2,1,6,3,7,9,10,5,8,4,2};
-        char[] checkCode = {'1','0','X','9','8','7','6','5','4','3','2'};
+        int[] w = {7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2};
+        char[] checkCode = {'1', '0', 'X', '9', '8', '7', '6', '5', '4', '3', '2'};
         int sum = 0;
-        for (int i = 0; i < 17; i++) {
-            sum += (body17.charAt(i) - '0') * w[i];
-        }
+        for (int i = 0; i < 17; i++) sum += (body17.charAt(i) - '0') * w[i];
         return checkCode[sum % 11];
     }
 
-    // ==================== 生成银行卡号 ====================
     private String genBankCard() {
         String[] binInfo = BANK_BINS[RANDOM.nextInt(BANK_BINS.length)];
         String bin = binInfo[0];
-        // 借记卡一般 16-19 位，前面已6位BIN
-        int totalLen = 16 + RANDOM.nextInt(4); // 16-19位
-        int remainLen = totalLen - bin.length() - 1; // 减1给校验位
-
+        int remainLen = (16 + RANDOM.nextInt(4)) - bin.length() - 1;
         StringBuilder sb = new StringBuilder(bin);
-        for (int i = 0; i < remainLen; i++) {
-            sb.append(RANDOM.nextInt(10));
-        }
-
-        // Luhn 校验位
-        char luhn = calcLuhn(sb.toString());
-        sb.append(luhn);
+        for (int i = 0; i < remainLen; i++) sb.append(RANDOM.nextInt(10));
+        sb.append(calcLuhn(sb.toString()));
         return sb.toString();
     }
 
-    /** Luhn 算法计算银行卡校验位 */
     private char calcLuhn(String withoutCheck) {
         int sum = 0;
         boolean alternate = true;
@@ -493,12 +457,20 @@ public class RandomNumberPanel {
             int n = withoutCheck.charAt(i) - '0';
             if (alternate) {
                 n *= 2;
-                if (n > 9) n = n - 9;
+                if (n > 9) n -= 9;
             }
             sum += n;
             alternate = !alternate;
         }
-        int check = (10 - (sum % 10)) % 10;
-        return (char) ('0' + check);
+        return (char) ('0' + (10 - (sum % 10)) % 10);
+    }
+
+    @Override
+    public void closeResources() {
+        generationTicket++;
+        SwingWorker<?, ?> running = worker;
+        if (running != null && !running.isDone()) {
+            running.cancel(true);
+        }
     }
 }

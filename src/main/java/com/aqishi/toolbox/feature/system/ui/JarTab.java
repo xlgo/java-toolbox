@@ -3,11 +3,15 @@ package com.aqishi.toolbox.feature.system.ui;
 import com.aqishi.toolbox.feature.system.domain.ClassFileInfo;
 import com.aqishi.toolbox.feature.system.domain.JarInspector;
 import com.aqishi.toolbox.feature.system.domain.JarReport;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
@@ -17,7 +21,11 @@ import javax.swing.event.DocumentListener;
 import javax.swing.table.TableRowSorter;
 import java.awt.*;
 import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +34,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * “JAR”页签：分析 JAR/WAR/EAR 的 MANIFEST、坐标、版本分布、包、嵌套库、SPI 与条目清单。
@@ -44,6 +54,14 @@ final class JarTab {
     private final JTextArea overviewArea = JarUi.detailArea();
     private final JTextArea libraryDetail = JarUi.detailArea();
     private final ClassInfoView entryView = new ClassInfoView();
+    private final JTextArea entryTextArea = Fields.output(16, 40);
+    private final CardLayout entryRightCards = new CardLayout();
+    private final JPanel entryRightPanel = new JPanel(entryRightCards);
+    private final List<Path> tempExtracted = new ArrayList<>();
+    private JButton entryDrillBtn;
+    private JarReport.EntryInfo selectedEntry;
+    private JButton libDrillBtn;
+    private JarReport.NestedLibrary selectedLibrary;
 
     private final JarUi.RowsModel<Map.Entry<String, String>> manifestModel = new JarUi.RowsModel<>();
     private final JarUi.RowsModel<Map.Entry<Integer, Integer>> histogramModel = new JarUi.RowsModel<>();
@@ -70,6 +88,21 @@ final class JarTab {
     JarTab(JarInspector inspector) {
         this.inspector = inspector;
         buildModels();
+        entryTextArea.setLineWrap(false);
+        entryDrillBtn = Buttons.secondary(I18n.get("system.kit.jar.drillDown"));
+        entryDrillBtn.setVisible(false);
+        entryDrillBtn.addActionListener(e -> {
+            if (selectedEntry != null) drillDownNestedJar(selectedEntry.name());
+        });
+        ActionBar textBar = new ActionBar();
+        textBar.right(entryDrillBtn);
+        JPanel textPreviewPanel = Layouts.box(0, Tokens.SPACE_XS);
+        textPreviewPanel.add(textBar, BorderLayout.NORTH);
+        textPreviewPanel.add(CodeEditor.wrap(entryTextArea, true), BorderLayout.CENTER);
+        entryRightPanel.setOpaque(false);
+        entryRightPanel.add(entryView.component(), "class");
+        entryRightPanel.add(textPreviewPanel, "text");
+
         tabs.addTab(I18n.get("tool.jarinspector.tab.overview"), Layouts.splitHorizontal(
                 Fields.scrollBoxed(overviewArea), Fields.scrollBoxed(JarUi.table(manifestModel)), 0.55, 0.55));
         tabs.addTab(I18n.get("tool.jarinspector.tab.versions"), Layouts.splitHorizontal(
@@ -79,7 +112,7 @@ final class JarTab {
         tabs.addTab(I18n.get("tool.jarinspector.tab.libraries"), librariesPanel());
         tabs.addTab(I18n.get("tool.jarinspector.tab.services"), Fields.scrollBoxed(JarUi.table(serviceModel)));
         tabs.addTab(I18n.get("tool.jarinspector.tab.entries"), Layouts.splitHorizontal(
-                filtered(entryFilter, buildEntryTable()), entryView.component(), 0.45, 0.45));
+                filtered(entryFilter, buildEntryTable()), entryRightPanel, 0.45, 0.45));
 
         JPanel body = Layouts.box(0, Tokens.SPACE_SM);
         body.add(summaryRow, BorderLayout.NORTH);
@@ -178,12 +211,24 @@ final class JarTab {
     private JComponent librariesPanel() {
         JTable table = JarUi.table(libraryModel);
         table.getColumnModel().getColumn(0).setPreferredWidth(260);
+        libDrillBtn = Buttons.secondary(I18n.get("system.kit.jar.drillDown"));
+        libDrillBtn.setEnabled(false);
+        libDrillBtn.addActionListener(e -> {
+            if (selectedLibrary != null) drillDownNestedJar(selectedLibrary.path());
+        });
         JarUi.onSelect(table, libraryModel, library -> {
+            selectedLibrary = library;
+            libDrillBtn.setEnabled(library != null && archive != null);
             libraryDetail.setText(library.report() == null ? JarText.coordinatesText(library.bestCoordinates())
                     : JarText.overview(library.report()));
             libraryDetail.setCaretPosition(0);
         });
-        return Layouts.splitVertical(Fields.scrollBoxed(table), Fields.scrollBoxed(libraryDetail), 0.6, 0.6);
+        JPanel top = Layouts.box(0, Tokens.SPACE_XS);
+        ActionBar bar = new ActionBar();
+        bar.right(libDrillBtn);
+        top.add(bar, BorderLayout.NORTH);
+        top.add(Fields.scrollBoxed(table), BorderLayout.CENTER);
+        return Layouts.splitVertical(top, Fields.scrollBoxed(libraryDetail), 0.6, 0.6);
     }
 
     private static JComponent filtered(JTextField filter, JTable table) {
@@ -349,13 +394,66 @@ final class JarTab {
         return box;
     }
 
-    /** 选中 .class 条目时从 zip 里读出并解析，结果过期（又选了别的）即丢弃。 */
+    /** 选中条目时区分 .class、文本配置与嵌套 JAR 并行异步预览。 */
     private void showEntry(JarReport.EntryInfo entry) {
+        selectedEntry = entry;
+        entryDrillBtn.setVisible(false);
         Path source = archive;
-        if (source == null || entry.directory() || !entry.name().endsWith(".class")) {
+        if (source == null || entry == null || entry.directory()) {
+            entryRightCards.show(entryRightPanel, "class");
             entryView.showMessage(I18n.get("tool.jarinspector.class.selectEntry"), false);
             return;
         }
+        String name = entry.name();
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".jar") || lower.endsWith(".war")) {
+            entryRightCards.show(entryRightPanel, "text");
+            entryDrillBtn.setVisible(true);
+            entryTextArea.setText(name + " (" + JarUi.formatSize(entry.size()) + ")");
+            entryTextArea.setCaretPosition(0);
+            return;
+        }
+        if (isTextResource(lower)) {
+            long ticket = entryGeneration.incrementAndGet();
+            SwingWorker<?, ?> previous = entryWorker.getAndSet(null);
+            if (previous != null) previous.cancel(true);
+            SwingWorker<String, Void> task = new SwingWorker<>() {
+                @Override
+                protected String doInBackground() throws Exception {
+                    try (ZipFile zf = new ZipFile(source.toFile())) {
+                        ZipEntry ze = zf.getEntry(name);
+                        if (ze == null) return "";
+                        try (InputStream in = zf.getInputStream(ze)) {
+                            byte[] raw = in.readNBytes(256 * 1024);
+                            return new String(raw, StandardCharsets.UTF_8);
+                        }
+                    }
+                }
+
+                @Override
+                protected void done() {
+                    if (isCancelled() || ticket != entryGeneration.get()) return;
+                    try {
+                        entryTextArea.setText(get());
+                        entryTextArea.setCaretPosition(0);
+                        entryRightCards.show(entryRightPanel, "text");
+                    } catch (Exception ex) {
+                        entryRightCards.show(entryRightPanel, "class");
+                        entryView.showMessage(Errors.describeRoot(ex), true);
+                    }
+                }
+            };
+            entryWorker.set(task);
+            task.execute();
+            return;
+        }
+        if (!lower.endsWith(".class")) {
+            entryRightCards.show(entryRightPanel, "class");
+            entryView.showMessage(I18n.get("tool.jarinspector.class.selectEntry"), false);
+            return;
+        }
+
+        entryRightCards.show(entryRightPanel, "class");
         long ticket = entryGeneration.incrementAndGet();
         SwingWorker<?, ?> previous = entryWorker.getAndSet(null);
         if (previous != null) {
@@ -385,6 +483,47 @@ final class JarTab {
         task.execute();
     }
 
+    private static boolean isTextResource(String lower) {
+        return lower.endsWith(".mf") || lower.endsWith(".xml") || lower.endsWith(".yml")
+                || lower.endsWith(".yaml") || lower.endsWith(".properties") || lower.endsWith(".json")
+                || lower.endsWith(".txt") || lower.endsWith(".conf") || lower.endsWith(".md")
+                || lower.endsWith(".sql") || lower.contains("meta-inf/services/");
+    }
+
+    private void drillDownNestedJar(String entryPath) {
+        Path source = archive;
+        if (source == null || entryPath == null || entryPath.isBlank()) return;
+        setStatus(I18n.get("tool.jarinspector.status.inspecting", entryPath), Tokens.mutedForeground());
+        new SwingWorker<Path, Void>() {
+            @Override
+            protected Path doInBackground() throws Exception {
+                Path tmp = Files.createTempFile("toolbox-nested-", ".jar");
+                tmp.toFile().deleteOnExit();
+                try (ZipFile zf = new ZipFile(source.toFile())) {
+                    ZipEntry ze = zf.getEntry(entryPath);
+                    if (ze == null) throw new IllegalStateException(entryPath);
+                    try (InputStream in = zf.getInputStream(ze)) {
+                        Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+                return tmp;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    Path tmp = get();
+                    synchronized (tempExtracted) {
+                        tempExtracted.add(tmp);
+                    }
+                    open(tmp.toFile());
+                } catch (Exception ex) {
+                    setStatus(Errors.describeRoot(ex), Tokens.danger());
+                }
+            }
+        }.execute();
+    }
+
     private void setStatus(String text, Color color) {
         statusLabel.setText(text);
         statusLabel.setForeground(color);
@@ -408,6 +547,16 @@ final class JarTab {
         SwingWorker<?, ?> previous = entryWorker.getAndSet(null);
         if (previous != null) {
             previous.cancel(true);
+        }
+        synchronized (tempExtracted) {
+            for (Path p : tempExtracted) {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Exception ignored) {
+                    Errors.ignored("Failed to delete extracted nested JAR", ignored);
+                }
+            }
+            tempExtracted.clear();
         }
     }
 }

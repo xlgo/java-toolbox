@@ -1,33 +1,41 @@
 package com.aqishi.toolbox.feature.system.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.Badges;
+import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.FormGrid;
+import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
-import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import java.awt.*;
-import java.awt.datatransfer.StringSelection;
 
 /**
  * Linux 权限计算器 (Chmod Calculator)
- * 提供 r/w/x 权限勾选与数字 (755)、符号 (rwxr-xr-x) 及 chmod 命令的双向实时推导。
+ *
+ * <p>提供 r/w/x 与特殊位矩阵勾选、八进制数字、符号权限或完整 {@code ls -l} 权限段的双向实时解析，
+ * 并内置危险权限徽章告警、{@code -R} 递归命令生成及无阻塞一键复制。</p>
  */
-public class ChmodPanel extends ToolPanel {
+public class ChmodPanel extends ToolPanel implements ManagedResourceOwner {
 
-    // 复选框矩阵: [0: Owner, 1: Group, 2: Others] x [0: Read(4), 1: Write(2), 2: Execute(1)]
-    private final JCheckBox[][] permBoxes = new JCheckBox[3][3];
-    // 特殊权限: [0: SetUID(4), 1: SetGID(2), 2: Sticky(1)]
-    private final JCheckBox[] specialBoxes = new JCheckBox[3];
-
+    private JCheckBox[][] permBoxes;
+    private JCheckBox[] specialBoxes;
     private JTextField octalField;
     private JTextField symbolicField;
     private JTextField chmodCmdField;
     private JTextField filenameField;
-
+    private JCheckBox recursiveCheck;
+    private Badges.BadgeLabel riskBadge;
+    private StatusStrip statusStrip;
     private boolean isUpdatingFromCode = false;
 
     public ChmodPanel() {
@@ -36,190 +44,129 @@ public class ChmodPanel extends ToolPanel {
 
     @Override
     protected JComponent build() {
-        JPanel mainPanel = new JPanel(new BorderLayout(0, 16));
-        mainPanel.setBorder(new EmptyBorder(16, 16, 16, 16));
+        permBoxes = new JCheckBox[3][3];
+        specialBoxes = new JCheckBox[3];
+        statusStrip = new StatusStrip();
 
-        // --- 顶栏：常用预设与快捷推导 ---
-        Card topCard = Card.plain();
-        topCard.setLayout(new BorderLayout(12, 12));
-        topCard.setBorder(new EmptyBorder(12, 16, 12, 16));
-
-        JPanel topGrid = new JPanel(new GridLayout(2, 2, 12, 8));
-
-        topGrid.add(new JLabel("八进制数值 (Octal):"));
-        octalField = new JTextField("0755");
-        octalField.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
-        topGrid.add(octalField);
-
-        topGrid.add(new JLabel("符号格式 (Symbolic):"));
-        symbolicField = new JTextField("rwxr-xr-x");
-        symbolicField.setFont(new Font(Font.MONOSPACED, Font.BOLD, 14));
-        topGrid.add(symbolicField);
-
-        JPanel presetPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
-        presetPanel.add(new JLabel("常用预设: "));
-
-        addPresetButton(presetPanel, "755 (目录/脚本)", "755");
-        addPresetButton(presetPanel, "644 (标准文件)", "644");
-        addPresetButton(presetPanel, "700 (私有受限)", "700");
-        addPresetButton(presetPanel, "600 (仅所有者读写)", "600");
-        addPresetButton(presetPanel, "777 (全员只读写执行)", "777");
-
-        topCard.add(topGrid, BorderLayout.CENTER);
-        topCard.add(presetPanel, BorderLayout.SOUTH);
-
-        // --- 中央：可视化勾选矩阵 ---
-        Card matrixCard = Card.plain();
-        matrixCard.setLayout(new BorderLayout(12, 12));
-        matrixCard.setBorder(new EmptyBorder(16, 16, 16, 16));
-
-        JLabel matrixTitle = new JLabel("权限勾选矩阵 (Permission Matrix)");
-        matrixTitle.setFont(matrixTitle.getFont().deriveFont(Font.BOLD, 14f));
-        matrixCard.add(matrixTitle, BorderLayout.NORTH);
-
-        JPanel matrixGrid = new JPanel(new GridLayout(5, 4, 16, 10));
-
-        // 表头
-        matrixGrid.add(new JLabel("")); // 空白左上角
-        JLabel l1 = new JLabel("所有者 (Owner / User)", SwingConstants.CENTER);
-        JLabel l2 = new JLabel("同组 (Group)", SwingConstants.CENTER);
-        JLabel l3 = new JLabel("其他人 (Others)", SwingConstants.CENTER);
-        l1.setFont(l1.getFont().deriveFont(Font.BOLD));
-        l2.setFont(l2.getFont().deriveFont(Font.BOLD));
-        l3.setFont(l3.getFont().deriveFont(Font.BOLD));
-        matrixGrid.add(l1);
-        matrixGrid.add(l2);
-        matrixGrid.add(l3);
-
-        // Read (4)
-        matrixGrid.add(new JLabel("读取 Read (r - 4):"));
-        for (int i = 0; i < 3; i++) {
-            permBoxes[i][0] = new JCheckBox("Read (4)");
-            permBoxes[i][0].setHorizontalAlignment(SwingConstants.CENTER);
-            permBoxes[i][0].addActionListener(e -> onCheckboxChanged());
-            matrixGrid.add(permBoxes[i][0]);
-        }
-
-        // Write (2)
-        matrixGrid.add(new JLabel("写入 Write (w - 2):"));
-        for (int i = 0; i < 3; i++) {
-            permBoxes[i][1] = new JCheckBox("Write (2)");
-            permBoxes[i][1].setHorizontalAlignment(SwingConstants.CENTER);
-            permBoxes[i][1].addActionListener(e -> onCheckboxChanged());
-            matrixGrid.add(permBoxes[i][1]);
-        }
-
-        // Execute (1)
-        matrixGrid.add(new JLabel("执行 Execute (x - 1):"));
-        for (int i = 0; i < 3; i++) {
-            permBoxes[i][2] = new JCheckBox("Execute (1)");
-            permBoxes[i][2].setHorizontalAlignment(SwingConstants.CENTER);
-            permBoxes[i][2].addActionListener(e -> onCheckboxChanged());
-            matrixGrid.add(permBoxes[i][2]);
-        }
-
-        // Special Bits (4000, 2000, 1000)
-        matrixGrid.add(new JLabel("特殊标志 (Special):"));
-        specialBoxes[0] = new JCheckBox("SetUID (4000)");
-        specialBoxes[1] = new JCheckBox("SetGID (2000)");
-        specialBoxes[2] = new JCheckBox("Sticky (1000)");
-        for (int i = 0; i < 3; i++) {
-            specialBoxes[i].setHorizontalAlignment(SwingConstants.CENTER);
-            specialBoxes[i].addActionListener(e -> onCheckboxChanged());
-            matrixGrid.add(specialBoxes[i]);
-        }
-
-        matrixCard.add(matrixGrid, BorderLayout.CENTER);
-
-        // --- 底栏：命令生成与一键复制 ---
-        Card bottomCard = Card.plain();
-        bottomCard.setLayout(new BorderLayout(12, 12));
-        bottomCard.setBorder(new EmptyBorder(16, 16, 16, 16));
-
-        JPanel cmdForm = new JPanel(new GridBagLayout());
-        GridBagConstraints gbc = new GridBagConstraints();
-        gbc.insets = new Insets(4, 4, 4, 4);
-        gbc.fill = GridBagConstraints.HORIZONTAL;
-
-        gbc.gridx = 0; gbc.gridy = 0; gbc.weightx = 0;
-        cmdForm.add(new JLabel("目标文件名/路径:"), gbc);
-
-        gbc.gridx = 1; gbc.weightx = 1.0;
-        filenameField = new JTextField("filename");
-        cmdForm.add(filenameField, gbc);
-
-        gbc.gridx = 0; gbc.gridy = 1; gbc.weightx = 0;
-        cmdForm.add(new JLabel("Chmod 执行命令:"), gbc);
-
-        gbc.gridx = 1; gbc.weightx = 1.0;
-        chmodCmdField = new JTextField();
+        octalField = Fields.mono("0755");
+        symbolicField = Fields.mono("rwxr-xr-x");
+        filenameField = Fields.text("filename");
+        chmodCmdField = Fields.mono("");
         chmodCmdField.setEditable(false);
-        chmodCmdField.setFont(new Font(Font.MONOSPACED, Font.BOLD, 13));
-        cmdForm.add(chmodCmdField, gbc);
+        recursiveCheck = Fields.check(I18n.get("system.kit.chmod.recursive"), false);
+        riskBadge = Badges.neutral(I18n.get("system.kit.chmod.safe"));
 
-        JPanel btnBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        JButton copyCmdBtn = new JButton("复制 chmod 命令");
-        copyCmdBtn.addActionListener(e -> copyToClipboard(chmodCmdField.getText()));
+        // --- 顶部：八进制/符号换算 + 常用预设 ---
+        FormGrid topForm = new FormGrid();
+        topForm.row(I18n.get("system.kit.chmod.octal"), octalField);
+        topForm.row(I18n.get("system.kit.chmod.symbolic"), symbolicField);
+        JPanel presetRow = Layouts.wrapRow(
+                Fields.label(I18n.get("system.kit.chmod.presets")),
+                presetButton(I18n.get("system.kit.chmod.preset755"), "755"),
+                presetButton(I18n.get("system.kit.chmod.preset644"), "644"),
+                presetButton(I18n.get("system.kit.chmod.preset700"), "700"),
+                presetButton(I18n.get("system.kit.chmod.preset600"), "600"),
+                presetButton(I18n.get("system.kit.chmod.preset777"), "777")
+        );
+        topForm.fullRow(presetRow);
 
-        JButton copyOctalBtn = new JButton("复制八进制 (755)");
-        copyOctalBtn.addActionListener(e -> copyToClipboard(octalField.getText()));
+        Card topCard = Card.titled(I18n.get("system.kit.chmod.title"));
+        topCard.addHeaderStatus(riskBadge);
+        topCard.setContent(topForm);
 
-        JButton copySymbolicBtn = new JButton("复制符号 (rwxr-xr-x)");
-        copySymbolicBtn.addActionListener(e -> copyToClipboard(symbolicField.getText()));
+        // --- 中央：可视化权限矩阵 ---
+        JPanel matrixGrid = new JPanel(new GridLayout(5, 4, Tokens.SPACE_MD, Tokens.SPACE_SM));
+        matrixGrid.setOpaque(false);
+        matrixGrid.add(new JLabel(""));
+        matrixGrid.add(boldCenter(I18n.get("system.kit.chmod.owner")));
+        matrixGrid.add(boldCenter(I18n.get("system.kit.chmod.group")));
+        matrixGrid.add(boldCenter(I18n.get("system.kit.chmod.others")));
 
-        btnBar.add(copyOctalBtn);
-        btnBar.add(copySymbolicBtn);
-        btnBar.add(copyCmdBtn);
+        String[] rowLabels = {
+                I18n.get("system.kit.chmod.read"),
+                I18n.get("system.kit.chmod.write"),
+                I18n.get("system.kit.chmod.exec")
+        };
+        String[] shortTags = {"Read (4)", "Write (2)", "Exec (1)"};
+        for (int bit = 0; bit < 3; bit++) {
+            matrixGrid.add(Fields.label(rowLabels[bit]));
+            for (int role = 0; role < 3; role++) {
+                JCheckBox box = Fields.check(shortTags[bit], false);
+                box.setHorizontalAlignment(SwingConstants.CENTER);
+                box.addActionListener(e -> onCheckboxChanged());
+                permBoxes[role][bit] = box;
+                matrixGrid.add(box);
+            }
+        }
 
-        bottomCard.add(cmdForm, BorderLayout.CENTER);
-        bottomCard.add(btnBar, BorderLayout.SOUTH);
+        matrixGrid.add(Fields.label(I18n.get("system.kit.chmod.special")));
+        String[] specialTags = {"SetUID (4000)", "SetGID (2000)", "Sticky (1000)"};
+        for (int i = 0; i < 3; i++) {
+            JCheckBox box = Fields.check(specialTags[i], false);
+            box.setHorizontalAlignment(SwingConstants.CENTER);
+            box.addActionListener(e -> onCheckboxChanged());
+            specialBoxes[i] = box;
+            matrixGrid.add(box);
+        }
 
-        // 组装主布局
-        JPanel centerPanel = new JPanel(new BorderLayout(0, 16));
-        centerPanel.add(topCard, BorderLayout.NORTH);
-        centerPanel.add(matrixCard, BorderLayout.CENTER);
+        Card matrixCard = Card.titled(I18n.get("system.kit.chmod.matrix"));
+        matrixCard.setContent(matrixGrid);
 
-        mainPanel.add(centerPanel, BorderLayout.CENTER);
-        mainPanel.add(bottomCard, BorderLayout.SOUTH);
+        // --- 下方：命令生成 + 无阻塞复制按钮 ---
+        FormGrid cmdForm = new FormGrid();
+        JPanel targetRow = Layouts.box(Tokens.SPACE_SM, 0);
+        targetRow.add(filenameField, BorderLayout.CENTER);
+        targetRow.add(recursiveCheck, BorderLayout.EAST);
+        cmdForm.row(I18n.get("system.kit.chmod.target"), targetRow);
+        cmdForm.row(I18n.get("system.kit.chmod.cmd"), chmodCmdField);
 
-        // 监听事件
+        JButton copyOctalBtn = Buttons.secondary(I18n.get("system.kit.chmod.copyOctal"), WorkbenchIcons.copy());
+        JButton copySymBtn = Buttons.secondary(I18n.get("system.kit.chmod.copySymbolic"), WorkbenchIcons.copy());
+        JButton copyCmdBtn = Buttons.primary(I18n.get("system.kit.chmod.copyCmd"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyOctalBtn, () -> octalField.getText().trim(), statusStrip);
+        Buttons.bindCopy(copySymBtn, () -> symbolicField.getText().trim(), statusStrip);
+        Buttons.bindCopy(copyCmdBtn, () -> chmodCmdField.getText().trim(), statusStrip);
+
+        Card bottomCard = Card.titled(I18n.get("system.kit.chmod.cmd"));
+        bottomCard.addHeaderAction(copyOctalBtn);
+        bottomCard.addHeaderAction(copySymBtn);
+        bottomCard.addHeaderAction(copyCmdBtn);
+        bottomCard.setContent(cmdForm);
+
+        JPanel stack = Layouts.stack(Tokens.SPACE_MD, topCard, matrixCard, bottomCard);
+        JPanel root = Layouts.page();
+        root.add(Fields.scrollVertical(stack), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
         setupListeners();
-        // 初始设为 755
         applyOctalString("755");
-
-        return mainPanel;
+        return root;
     }
 
-    private void addPresetButton(JPanel container, String label, String value) {
-        JButton btn = new JButton(label);
+    private static JLabel boldCenter(String text) {
+        JLabel label = new JLabel(text, SwingConstants.CENTER);
+        label.setFont(Tokens.fontBody().deriveFont(Font.BOLD));
+        return label;
+    }
+
+    private JButton presetButton(String label, String value) {
+        JButton btn = Buttons.snug(label);
         btn.addActionListener(e -> applyOctalString(value));
-        container.add(btn);
+        return btn;
     }
 
     private void setupListeners() {
-        filenameField.getDocument().addDocumentListener(new SimpleDocumentListener() {
-            @Override
-            public void update() {
-                updateChmodCmd();
-            }
-        });
+        SimpleDocumentListener cmdListener = this::updateChmodCmd;
+        filenameField.getDocument().addDocumentListener(cmdListener);
+        recursiveCheck.addActionListener(e -> updateChmodCmd());
 
-        octalField.getDocument().addDocumentListener(new SimpleDocumentListener() {
-            @Override
-            public void update() {
-                if (isUpdatingFromCode) return;
-                String text = octalField.getText().trim();
-                applyOctalString(text);
-            }
+        octalField.getDocument().addDocumentListener((SimpleDocumentListener) () -> {
+            if (isUpdatingFromCode) return;
+            applyOctalString(octalField.getText().trim());
         });
-
-        symbolicField.getDocument().addDocumentListener(new SimpleDocumentListener() {
-            @Override
-            public void update() {
-                if (isUpdatingFromCode) return;
-                String text = symbolicField.getText().trim();
-                applySymbolicString(text);
-            }
+        symbolicField.getDocument().addDocumentListener((SimpleDocumentListener) () -> {
+            if (isUpdatingFromCode) return;
+            applySymbolicString(symbolicField.getText().trim());
         });
     }
 
@@ -227,13 +174,11 @@ public class ChmodPanel extends ToolPanel {
         if (isUpdatingFromCode) return;
         isUpdatingFromCode = true;
         try {
-            // 计算 Special
             int special = 0;
             if (specialBoxes[0].isSelected()) special += 4;
             if (specialBoxes[1].isSelected()) special += 2;
             if (specialBoxes[2].isSelected()) special += 1;
 
-            // 计算 roles
             int[] roles = new int[3];
             for (int i = 0; i < 3; i++) {
                 if (permBoxes[i][0].isSelected()) roles[i] += 4;
@@ -243,11 +188,9 @@ public class ChmodPanel extends ToolPanel {
 
             String octalStr = (special > 0 ? String.valueOf(special) : "") + roles[0] + roles[1] + roles[2];
             octalField.setText(octalStr);
-
-            String symStr = buildSymbolicString(special, roles[0], roles[1], roles[2]);
-            symbolicField.setText(symStr);
-
-            updateChmodCmd();
+            symbolicField.setText(buildSymbolicString(special, roles[0], roles[1], roles[2]));
+            updateRiskAndCommand(special, roles[0], roles[1], roles[2]);
+            statusStrip.clear();
         } finally {
             isUpdatingFromCode = false;
         }
@@ -256,33 +199,29 @@ public class ChmodPanel extends ToolPanel {
     private void applyOctalString(String str) {
         if (str == null) return;
         String clean = str.trim();
-        // 不能无条件去掉一个前导 0：000、044、070 这类三位权限会被截成两位而被拒绝。
-        // "0755" 本身就是合法的四位写法（特殊位为 0），无需特殊处理。
-        if (!clean.matches("^[0-7]{3,4}$")) return;
-
+        if (clean.isEmpty()) {
+            statusStrip.clear();
+            return;
+        }
+        if (!clean.matches("^[0-7]{3,4}$")) {
+            statusStrip.warn(I18n.get("system.kit.chmod.invalidOctal"));
+            return;
+        }
         isUpdatingFromCode = true;
         try {
-            int special = 0;
-            int u, g, o;
-            if (clean.length() == 4) {
-                special = clean.charAt(0) - '0';
-                u = clean.charAt(1) - '0';
-                g = clean.charAt(2) - '0';
-                o = clean.charAt(3) - '0';
-            } else {
-                u = clean.charAt(0) - '0';
-                g = clean.charAt(1) - '0';
-                o = clean.charAt(2) - '0';
-            }
+            int special = clean.length() == 4 ? clean.charAt(0) - '0' : 0;
+            int offset = clean.length() == 4 ? 1 : 0;
+            int u = clean.charAt(offset) - '0';
+            int g = clean.charAt(offset + 1) - '0';
+            int o = clean.charAt(offset + 2) - '0';
 
-            // 更新 Checkboxes
             updateBoxesFromValues(special, u, g, o);
-
             symbolicField.setText(buildSymbolicString(special, u, g, o));
-            if (!octalField.getText().trim().equals(str)) {
-                octalField.setText(str);
+            if (!octalField.getText().trim().equals(clean)) {
+                octalField.setText(clean);
             }
-            updateChmodCmd();
+            updateRiskAndCommand(special, u, g, o);
+            statusStrip.clear();
         } finally {
             isUpdatingFromCode = false;
         }
@@ -290,40 +229,47 @@ public class ChmodPanel extends ToolPanel {
 
     private void applySymbolicString(String str) {
         if (str == null) return;
-        String clean = str.trim();
-        if (clean.startsWith("-") || clean.startsWith("d")) {
-            clean = clean.substring(1);
+        String raw = str.trim();
+        if (raw.isEmpty()) {
+            statusStrip.clear();
+            return;
         }
-        if (clean.length() != 9) return;
+        // 支持直接粘贴 ls -l 完整行（如 "-rwxr-xr-x 1 root root ..."）
+        String token = raw.split("\\s+")[0];
+        if (token.length() == 10 && "-dlcbps".indexOf(token.charAt(0)) >= 0) {
+            token = token.substring(1);
+        }
+        if (token.length() != 9 || !token.matches("^[r\\-][w\\-][xsS\\-][r\\-][w\\-][xsS\\-][r\\-][w\\-][xtT\\-]$")) {
+            statusStrip.warn(I18n.get("system.kit.chmod.invalidSymbolic"));
+            return;
+        }
 
         isUpdatingFromCode = true;
         try {
-            int u = parseTriplet(clean.substring(0, 3));
-            int g = parseTriplet(clean.substring(3, 6));
-            int o = parseTriplet(clean.substring(6, 9));
+            int u = parseTriplet(token.substring(0, 3));
+            int g = parseTriplet(token.substring(3, 6));
+            int o = parseTriplet(token.substring(6, 9));
 
             int special = 0;
-            if (clean.charAt(2) == 's' || clean.charAt(2) == 'S') special += 4;
-            if (clean.charAt(5) == 's' || clean.charAt(5) == 'S') special += 2;
-            if (clean.charAt(8) == 't' || clean.charAt(8) == 'T') special += 1;
+            if (token.charAt(2) == 's' || token.charAt(2) == 'S') special += 4;
+            if (token.charAt(5) == 's' || token.charAt(5) == 'S') special += 2;
+            if (token.charAt(8) == 't' || token.charAt(8) == 'T') special += 1;
 
             updateBoxesFromValues(special, u, g, o);
-
             String octStr = (special > 0 ? String.valueOf(special) : "") + u + g + o;
             octalField.setText(octStr);
-            updateChmodCmd();
+            updateRiskAndCommand(special, u, g, o);
+            statusStrip.clear();
         } finally {
             isUpdatingFromCode = false;
         }
     }
 
-    private int parseTriplet(String triplet) {
+    private static int parseTriplet(String triplet) {
         int val = 0;
-        char r = triplet.charAt(0);
-        char w = triplet.charAt(1);
+        if (triplet.charAt(0) == 'r') val += 4;
+        if (triplet.charAt(1) == 'w') val += 2;
         char x = triplet.charAt(2);
-        if (r == 'r') val += 4;
-        if (w == 'w') val += 2;
         if (x == 'x' || x == 's' || x == 't') val += 1;
         return val;
     }
@@ -341,50 +287,46 @@ public class ChmodPanel extends ToolPanel {
         }
     }
 
-    private String buildSymbolicString(int special, int u, int g, int o) {
-        StringBuilder sb = new StringBuilder();
-
-        // Owner
-        sb.append((u & 4) != 0 ? 'r' : '-');
-        sb.append((u & 2) != 0 ? 'w' : '-');
-        if ((special & 4) != 0) {
-            sb.append((u & 1) != 0 ? 's' : 'S');
-        } else {
-            sb.append((u & 1) != 0 ? 'x' : '-');
-        }
-
-        // Group
-        sb.append((g & 4) != 0 ? 'r' : '-');
-        sb.append((g & 2) != 0 ? 'w' : '-');
-        if ((special & 2) != 0) {
-            sb.append((g & 1) != 0 ? 's' : 'S');
-        } else {
-            sb.append((g & 1) != 0 ? 'x' : '-');
-        }
-
-        // Others
-        sb.append((o & 4) != 0 ? 'r' : '-');
-        sb.append((o & 2) != 0 ? 'w' : '-');
-        if ((special & 1) != 0) {
-            sb.append((o & 1) != 0 ? 't' : 'T');
-        } else {
-            sb.append((o & 1) != 0 ? 'x' : '-');
-        }
-
+    private static String buildSymbolicString(int special, int u, int g, int o) {
+        StringBuilder sb = new StringBuilder(9);
+        appendTriplet(sb, u, (special & 4) != 0, 's', 'S');
+        appendTriplet(sb, g, (special & 2) != 0, 's', 'S');
+        appendTriplet(sb, o, (special & 1) != 0, 't', 'T');
         return sb.toString();
+    }
+
+    private static void appendTriplet(StringBuilder sb, int mode, boolean specialBit, char lower, char upper) {
+        sb.append((mode & 4) != 0 ? 'r' : '-');
+        sb.append((mode & 2) != 0 ? 'w' : '-');
+        if (specialBit) {
+            sb.append((mode & 1) != 0 ? lower : upper);
+        } else {
+            sb.append((mode & 1) != 0 ? 'x' : '-');
+        }
+    }
+
+    private void updateRiskAndCommand(int special, int u, int g, int o) {
+        if (u == 7 && g == 7 && o == 7) {
+            riskBadge.setBadge(I18n.get("system.kit.chmod.riskAll"), Badges.Tone.DANGER);
+        } else if (special > 0) {
+            riskBadge.setBadge(I18n.get("system.kit.chmod.riskSpecial"), Badges.Tone.WARNING);
+        } else {
+            riskBadge.setBadge(I18n.get("system.kit.chmod.safe"), Badges.Tone.SUCCESS);
+        }
+        updateChmodCmd();
     }
 
     private void updateChmodCmd() {
         String oct = octalField.getText().trim();
         String file = filenameField.getText().trim();
         if (file.isEmpty()) file = "filename";
-        chmodCmdField.setText("chmod " + oct + " " + file);
+        String rec = recursiveCheck.isSelected() ? "-R " : "";
+        chmodCmdField.setText("chmod " + rec + oct + " " + file);
     }
 
-    private void copyToClipboard(String text) {
-        if (text == null || text.isEmpty()) return;
-        UIUtils.copyToClipboard(text);
-        UIUtils.info(getView(), "已成功复制到剪贴板:\n" + text);
+    @Override
+    public void closeResources() {
+        // 无常驻后台线程或调度器
     }
 
     @FunctionalInterface

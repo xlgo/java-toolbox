@@ -10,8 +10,11 @@ import com.aqishi.toolbox.feature.system.domain.GcLogParser;
 import com.aqishi.toolbox.feature.system.domain.GcReport;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.Tokens;
@@ -19,12 +22,14 @@ import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
+import javax.imageio.ImageIO;
 import javax.swing.*;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
+import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
@@ -57,9 +62,18 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
     private JPanel summaryRow;
     private JTabbedPane tabs;
     private final GcChart.Viewport viewport = new GcChart.Viewport();
+    private static final String SAMPLE_GC_LOG =
+            "[2026-11-18T10:00:00.100+0800][info][gc] Using G1\n"
+                    + "[2026-11-18T10:00:05.210+0800][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 128M->32M(512M) 12.4ms\n"
+                    + "[2026-11-18T10:00:12.450+0800][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 160M->48M(512M) 15.8ms\n"
+                    + "[2026-11-18T10:00:25.800+0800][info][gc] GC(2) Pause Young (Concurrent Start) (G1 Humongous Allocation) 340M->120M(512M) 38.2ms\n"
+                    + "[2026-11-18T10:00:25.840+0800][info][gc] GC(3) Concurrent Cycle 185.0ms\n"
+                    + "[2026-11-18T10:00:40.120+0800][info][gc] GC(4) Pause Full (G1 Compaction Pause) 490M->180M(512M) 240.5ms\n";
+
     private GcHeapChart heapChart;
     private GcPauseChart pauseChart;
-    private final GcTables tables = new GcTables();
+    private GcTables tables;
+    private Card inputCard;
     private int adviceTab;
     private int safepointTab;
     private int unparsedTab;
@@ -128,21 +142,37 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
             }
         });
 
-        Card card = Card.titled(I18n.get("tool.gclog.card.input"), I18n.get("tool.gclog.card.input.subtitle"));
-        card.setContent(Fields.scrollBoxed(inputArea));
-        JButton openBtn = Buttons.secondary(I18n.get("tool.gclog.btn.open"));
-        JButton clearBtn = Buttons.ghost(I18n.get("tool.gclog.btn.clear"));
-        JButton analyzeBtn = Buttons.primary(I18n.get("tool.gclog.btn.analyze"));
-        card.addHeaderAction(openBtn);
-        card.addHeaderAction(clearBtn);
-        card.addHeaderAction(analyzeBtn);
+        inputCard = Card.collapsible(I18n.get("tool.gclog.card.input"), I18n.get("tool.gclog.card.input.subtitle"));
+        inputCard.setContent(CodeEditor.wrap(inputArea, true));
+        DropZones.installSingleFileDrop(inputArea, this::openPath);
+        JButton openBtn = Buttons.secondary(I18n.get("tool.gclog.btn.open"), WorkbenchIcons.folder());
+        JButton sampleBtn = Buttons.snug(I18n.get("system.kit.gc.sample"));
+        JButton clearBtn = Buttons.ghost(I18n.get("tool.gclog.btn.clear"), WorkbenchIcons.clear());
+        JButton analyzeBtn = Buttons.primary(I18n.get("tool.gclog.btn.analyze"), WorkbenchIcons.play());
+        inputCard.addHeaderAction(openBtn);
+        inputCard.addHeaderAction(sampleBtn);
+        inputCard.addHeaderAction(clearBtn);
+        inputCard.addHeaderAction(analyzeBtn);
         statusLabel = Fields.caption(I18n.get("tool.gclog.status.ready"));
-        card.setFooter(statusLabel);
+        inputCard.setFooter(statusLabel);
 
-        openBtn.addActionListener(event -> openFile(card));
+        openBtn.addActionListener(event -> openFile(inputCard));
+        sampleBtn.addActionListener(event -> {
+            loadedFile = null;
+            parsedSource = null;
+            setInput(SAMPLE_GC_LOG);
+            runAnalysis();
+        });
         clearBtn.addActionListener(event -> clearAll());
         analyzeBtn.addActionListener(event -> runAnalysis());
-        return card;
+        return inputCard;
+    }
+
+    private GcTables tables() {
+        if (tables == null) {
+            tables = new GcTables();
+        }
+        return tables;
     }
 
     private void inputEdited() {
@@ -169,10 +199,18 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
         }
         File file = chooser.getSelectedFile();
         lastDirectory = file.getParentFile();
-        Path path = file.toPath();
+        openPath(file.toPath());
+    }
+
+    private void openPath(Path path) {
+        if (path == null || !Files.isRegularFile(path)) {
+            return;
+        }
+        lastDirectory = path.getParent() == null ? lastDirectory : path.getParent().toFile();
+        String fileName = path.getFileName().toString();
         long ticket = loadGeneration.incrementAndGet();
         cancel(loadWorker);
-        setStatus(I18n.get("tool.gclog.status.loading", file.getName()), Tokens.mutedForeground());
+        setStatus(I18n.get("tool.gclog.status.loading", fileName), Tokens.mutedForeground());
 
         SwingWorker<GcLogInput.Preview, Void> worker = new SwingWorker<>() {
             private long size;
@@ -197,7 +235,7 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
                     setInput(preview.text());
                     loadedFile = path;
                     parsedSource = null;
-                    setStatus(I18n.get("tool.gclog.status.loaded", file.getName(),
+                    setStatus(I18n.get("tool.gclog.status.loaded", fileName,
                             preview.charset().displayName(Locale.ROOT), formatSize(size)), Tokens.mutedForeground());
                     runAnalysis();
                 } catch (ExecutionException error) {
@@ -350,7 +388,11 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
         });
         JLabel targetLabel = Fields.label(I18n.get("tool.gclog.label.target"));
         targetLabel.setToolTipText(I18n.get("tool.gclog.label.target.tip"));
+        JButton exportPngBtn = Buttons.snug(I18n.get("system.kit.gc.exportPng"), WorkbenchIcons.download());
+        exportPngBtn.addActionListener(e -> exportChartsPng());
+
         JPanel controls = Layouts.wrapRow(targetLabel, targetSpinner,
+                exportPngBtn,
                 Fields.caption(I18n.get("tool.gclog.chart.hint")));
 
         heapChart = new GcHeapChart(viewport);
@@ -361,17 +403,18 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
         charts.add(heapChart);
         charts.add(pauseChart);
 
+        GcTables t = tables();
         tabs = new JTabbedPane();
         tabs.addTab(I18n.get("tool.gclog.tab.charts"), charts);
-        tabs.addTab(I18n.get("tool.gclog.tab.pauses"), tables.pausesTab());
-        tabs.addTab(I18n.get("tool.gclog.tab.causes"), tables.causesTab());
-        tabs.addTab(I18n.get("tool.gclog.tab.phases"), tables.phasesTab());
+        tabs.addTab(I18n.get("tool.gclog.tab.pauses"), t.pausesTab());
+        tabs.addTab(I18n.get("tool.gclog.tab.causes"), t.causesTab());
+        tabs.addTab(I18n.get("tool.gclog.tab.phases"), t.phasesTab());
         safepointTab = tabs.getTabCount();
-        tabs.addTab(I18n.get("tool.gclog.tab.safepoints"), tables.safepointsTab());
+        tabs.addTab(I18n.get("tool.gclog.tab.safepoints"), t.safepointsTab());
         adviceTab = tabs.getTabCount();
-        tabs.addTab(I18n.get("tool.gclog.tab.advice"), tables.adviceTab());
+        tabs.addTab(I18n.get("tool.gclog.tab.advice"), t.adviceTab());
         unparsedTab = tabs.getTabCount();
-        tabs.addTab(I18n.get("tool.gclog.tab.unparsed"), tables.unparsedTab());
+        tabs.addTab(I18n.get("tool.gclog.tab.unparsed"), t.unparsedTab());
 
         JPanel body = Layouts.box(0, Tokens.SPACE_SM);
         body.add(Layouts.stack(Tokens.SPACE_XS, summaryRow, controls), BorderLayout.NORTH);
@@ -399,7 +442,7 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
         GcSummary.render(summaryRow, newReport);
         heapChart.setReport(newReport, GcHeapChart.heapEvents(newReport));
         pauseChart.setReport(newReport, GcPauseChart.pauseEvents(newReport));
-        tables.fill(newReport);
+        tables().fill(newReport);
 
         int adviceCount = newReport == null ? 0 : newReport.advice().size();
         boolean critical = newReport != null && newReport.advice().stream()
@@ -416,12 +459,42 @@ public class GcLogPanel extends ToolPanel implements ManagedResourceOwner {
         }
     }
 
+    private void exportChartsPng() {
+        if (heapChart == null || pauseChart == null) return;
+        int w = Math.max(800, heapChart.getWidth());
+        int h1 = Math.max(240, heapChart.getHeight());
+        int h2 = Math.max(240, pauseChart.getHeight());
+        BufferedImage img = new BufferedImage(w, h1 + h2 + 8, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g2 = img.createGraphics();
+        g2.setColor(Tokens.cardBackground());
+        g2.fillRect(0, 0, img.getWidth(), img.getHeight());
+        heapChart.setSize(w, h1);
+        heapChart.paint(g2);
+        g2.translate(0, h1 + 8);
+        pauseChart.setSize(w, h2);
+        pauseChart.paint(g2);
+        g2.dispose();
+
+        JFileChooser chooser = new JFileChooser(lastDirectory);
+        chooser.setSelectedFile(new File("gc-charts.png"));
+        if (chooser.showSaveDialog(getView()) != JFileChooser.APPROVE_OPTION) return;
+        File out = chooser.getSelectedFile();
+        try {
+            ImageIO.write(img, "png", out);
+            setStatus(I18n.get("devtools.saved"), Tokens.success());
+        } catch (IOException ex) {
+            setStatus(Errors.describeRoot(ex), Tokens.danger());
+        }
+    }
+
     @Override
     public void closeResources() {
         analysisGeneration.incrementAndGet();
         loadGeneration.incrementAndGet();
         cancel(analysisWorker);
         cancel(loadWorker);
+        if (heapChart != null) heapChart.close();
+        if (pauseChart != null) pauseChart.close();
     }
 
     private static final class FileTooLargeException extends IOException {

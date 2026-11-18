@@ -15,10 +15,13 @@ import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
@@ -96,12 +99,15 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
     private JCheckBox legacyDateCheck;
     private JCheckBox bigIntegerCheck;
     private JCheckBox xmlCheck;
+    private JCheckBox validationCheck;
+    private JCheckBox schemaCheck;
 
     private JComboBox<String> fileCombo;
     private JTextArea codeArea;
     private JTextArea warningArea;
     private JScrollPane warningScroll;
     private JLabel statusLabel;
+    private StatusStrip statusStrip;
     private JButton copyBtn;
     private JButton copyAllBtn;
     private JButton saveBtn;
@@ -130,10 +136,12 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
         debounce.setRepeats(false);
 
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
         JSplitPane left = Layouts.splitVertical(buildInputCard(), buildOptionsCard(), 0.6, 0.55);
         // 两侧都给一个保底宽度，窄窗口下分隔条不会把某一侧压成一条缝
         left.setMinimumSize(new Dimension(300, 0));
         root.add(Layouts.splitHorizontal(left, buildOutputCard(), 0.45, 0.45), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         syncOptionStates();
         ddlArea.setText(SAMPLE_DDL);
@@ -153,6 +161,15 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
         ddlArea.setLineWrap(false);
         ddlArea.putClientProperty("JTextField.placeholderText", I18n.get("tool.ddlentity.placeholder.ddl"));
         ddlArea.getDocument().addDocumentListener(new DocumentChange());
+        DropZones.installSingleFileDrop(ddlArea, filePath -> {
+            try {
+                ddlArea.setText(Files.readString(filePath, StandardCharsets.UTF_8));
+                ddlArea.setCaretPosition(0);
+                statusStrip.info(filePath.getFileName().toString());
+            } catch (IOException ex) {
+                statusStrip.error(Errors.describeRoot(ex));
+            }
+        });
 
         JButton sampleBtn = Buttons.snug(I18n.get("tool.ddlentity.btn.sample"));
         JButton clearBtn = Buttons.snug(I18n.get("tool.ddlentity.btn.clear"));
@@ -163,7 +180,7 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
         clearBtn.addActionListener(event -> ddlArea.setText(""));
 
         Card card = Card.flush(I18n.get("tool.ddlentity.card.ddl"));
-        card.setContent(Fields.scroll(ddlArea));
+        card.setContent(CodeEditor.wrap(ddlArea, true));
         card.addHeaderAction(clearBtn);
         card.addHeaderAction(sampleBtn);
         return card;
@@ -198,6 +215,8 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
         legacyDateCheck = Fields.check(I18n.get("tool.ddlentity.check.legacyDate"), false);
         bigIntegerCheck = Fields.check(I18n.get("tool.ddlentity.check.bigInteger"), false);
         xmlCheck = Fields.check(I18n.get("tool.ddlentity.check.mybatisXml"), false);
+        validationCheck = Fields.check(I18n.get("gen.kit.ddl.validation"), false);
+        schemaCheck = Fields.check(I18n.get("gen.kit.ddl.schema"), false);
 
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.ddlentity.label.package"), packageField);
@@ -207,7 +226,7 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
         form.row(I18n.get("tool.ddlentity.label.styleOptions"),
                 Layouts.wrapRow(builderCheck, noArgsCheck, allArgsCheck, toStringCheck));
         form.row(I18n.get("tool.ddlentity.label.annotations"), annotationCombo);
-        form.row("", Layouts.wrapRow(alwaysColumnCheck));
+        form.row("", Layouts.wrapRow(alwaysColumnCheck, validationCheck, schemaCheck));
         form.row(I18n.get("tool.ddlentity.label.extras"),
                 Layouts.wrapRow(serializableCheck, javadocCheck, legacyDateCheck, bigIntegerCheck, xmlCheck));
         form.caption(I18n.get("tool.ddlentity.caption.options"));
@@ -225,7 +244,8 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
             scheduleRegenerate();
         });
         for (JCheckBox box : List.of(builderCheck, noArgsCheck, allArgsCheck, toStringCheck, alwaysColumnCheck,
-                serializableCheck, javadocCheck, legacyDateCheck, bigIntegerCheck, xmlCheck)) {
+                serializableCheck, javadocCheck, legacyDateCheck, bigIntegerCheck, xmlCheck,
+                validationCheck, schemaCheck)) {
             box.addActionListener(event -> scheduleRegenerate());
         }
 
@@ -247,17 +267,8 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
         copyBtn = Buttons.snug(I18n.get("tool.ddlentity.btn.copy"));
         copyAllBtn = Buttons.snug(I18n.get("tool.ddlentity.btn.copyAll"));
         saveBtn = Buttons.primary(I18n.get("tool.ddlentity.btn.save"));
-        copyBtn.addActionListener(event -> {
-            String text = codeArea.getText();
-            if (text != null && !text.isEmpty()) {
-                UIUtils.copyToClipboard(text);
-            }
-        });
-        copyAllBtn.addActionListener(event -> {
-            if (!files.isEmpty()) {
-                UIUtils.copyToClipboard(joinAll(files));
-            }
-        });
+        Buttons.bindCopy(copyBtn, () -> codeArea.getText(), statusStrip);
+        Buttons.bindCopy(copyAllBtn, () -> files.isEmpty() ? "" : joinAll(files), statusStrip);
         saveBtn.addActionListener(event -> saveToDirectory());
 
         statusLabel = Fields.caption(I18n.get("tool.ddlentity.status.ready"));
@@ -276,7 +287,7 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
         toolbar.setBorder(KitBorders.padding(Tokens.SPACE_SM, Tokens.CARD_PADDING, Tokens.SPACE_SM, Tokens.CARD_PADDING));
         JPanel body = Layouts.box();
         body.add(toolbar, BorderLayout.NORTH);
-        body.add(Fields.scroll(codeArea), BorderLayout.CENTER);
+        body.add(CodeEditor.wrap(codeArea, true), BorderLayout.CENTER);
 
         Card card = Card.flush(I18n.get("tool.ddlentity.card.output"));
         card.setContent(body);
@@ -369,6 +380,8 @@ public class DdlEntityPanel extends ToolPanel implements ManagedResourceOwner {
                 .legacyDate(legacyDateCheck.isSelected())
                 .unsignedBigintAsBigInteger(bigIntegerCheck.isSelected())
                 .mybatisXml(xmlCheck.isSelected())
+                .jakartaValidation(validationCheck.isSelected())
+                .openApiSchema(schemaCheck.isSelected())
                 .build();
     }
 

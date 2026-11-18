@@ -1,16 +1,24 @@
 package com.aqishi.toolbox.feature.cloud.ui;
 
+import com.aqishi.toolbox.catalog.LazyToolPanel;
 import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
+import com.aqishi.toolbox.ui.MainFrame;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.ConfigManager;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.Json;
 import com.aqishi.toolbox.util.ShellQuote;
 import com.aqishi.toolbox.util.UIUtils;
@@ -20,6 +28,7 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import java.awt.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -27,15 +36,20 @@ import java.util.Map;
 /**
  * Kubernetes 部署文件生成面板。左右分栏设计，支持实时生成与配置。
  */
-public class K8sPanel extends ToolPanel {
+public class K8sPanel extends ToolPanel implements ManagedResourceOwner {
 
     // ==================== 模板 ====================
     private static final Map<String, String[]> BUILTIN = new LinkedHashMap<>();
     private static final Map<String, String[]> CUSTOM = new LinkedHashMap<>();
     private static final String TEMPLATE_PREFIX = "k8s.template.";
     private static final String CUSTOM_TEMPLATE_NAMES_KEY = TEMPLATE_PREFIX + "custom.names";
+    private static boolean templatesLoaded = false;
 
-    static {
+    private static synchronized void ensureTemplatesLoaded() {
+        if (templatesLoaded) {
+            return;
+        }
+        templatesLoaded = true;
         boolean changed = false;
         changed |= registerBuiltinTemplate("nginx", "Web服务 (Nginx)", a("web-app","nginx:latest","2","80","80","ClusterIP","100m","500m","128Mi","256Mi","","",""));
         changed |= registerBuiltinTemplate("java-spring-boot", "Java / Spring Boot", a("java-app","openjdk:17-jdk-slim","2","8080","8080","ClusterIP","500m","1000m","512Mi","1Gi","JAVA_OPTS=-Xmx512m\nSPRING_PROFILES_ACTIVE=prod","liveness: /actuator/health\nreadiness: /actuator/health",""));
@@ -154,6 +168,8 @@ public class K8sPanel extends ToolPanel {
     // ====== Deployment ======
     private JTextField depImgField, depReplicas, depPort, depCpuR, depCpuL, depMemR, depMemL;
     private JComboBox<String> depPullCombo;
+    private JCheckBox bindCmCheck;
+    private JTextField pvcClaimField, pvcMountField;
     private JTextArea depEnvArea, depLabelArea;
 
     // ====== Probes (健康检查) ======
@@ -187,6 +203,8 @@ public class K8sPanel extends ToolPanel {
 
     // ====== 输出 ======
     private JTextArea outputArea;
+    private StatusStrip statusStrip;
+    private boolean hasValidYaml;
 
     public K8sPanel() {
         super(ToolCatalog.K8S_DEPLOYMENT);
@@ -194,7 +212,9 @@ public class K8sPanel extends ToolPanel {
 
     @Override
     protected JComponent build() {
+        ensureTemplatesLoaded();
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
         // ==================== 顶部：基础与模板配置 ====================
         templateCombo = Fields.combo(new String[0]);
@@ -228,23 +248,26 @@ public class K8sPanel extends ToolPanel {
         outputArea = new JTextArea();
         outputArea.setEditable(false);
         outputArea.setFont(Tokens.fontMono());
-        outputArea.setLineWrap(true);
-        outputArea.setWrapStyleWord(true);
-        outputArea.setBorder(KitBorders.padding(Tokens.SPACE_SM));
+        outputArea.setLineWrap(false);
+        outputArea.setWrapStyleWord(false);
 
-        JButton copyBtn = Buttons.primary("复制 YAML");
         JButton resetBtn = Buttons.secondary("重置");
+        JButton copyBtn = Buttons.secondary(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        JButton saveYamlBtn = Buttons.secondary(I18n.get("cloud.kit.saveYaml"), WorkbenchIcons.download());
+        JButton applyClusterBtn = Buttons.primary(I18n.get("cloud.kit.applyToCluster"));
 
-        // 复制/重置是预览区的动作，放卡片标题右侧，YAML 正文因此能占满整块高度
+        // 预览卡标题右侧集中摆放复制、保存与发送动作
         Card previewCard = Card.flush("实时生成的 Kubernetes YAML 预览");
-        previewCard.setContent(Fields.scroll(outputArea));
+        previewCard.setContent(CodeEditor.wrap(outputArea, true));
         previewCard.addHeaderAction(resetBtn);
         previewCard.addHeaderAction(copyBtn);
+        previewCard.addHeaderAction(saveYamlBtn);
+        previewCard.addHeaderAction(applyClusterBtn);
 
-        // ==================== 整体布局：顶部配置 + 左右分栏 ====================
-        // 左栏是表单，需要的宽度比列表多，所以权重取 0.45 而不是浏览型面板的 0.3
+        // ==================== 整体布局：顶部配置 + 左右分栏 + 底部状态条 ====================
         root.add(topCard, BorderLayout.NORTH);
         root.add(Layouts.splitHorizontal(tabs, previewCard, 0.45), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         // ==================== 事件监听与初次生成 ====================
         // 绑定资源启用复选框的级联状态控制
@@ -273,16 +296,16 @@ public class K8sPanel extends ToolPanel {
         saveTmplBtn.addActionListener(e -> saveTemplate());
         delTmplBtn.addActionListener(e -> deleteTemplate());
 
-        // 复制/重置按钮事件
-        copyBtn.addActionListener(e -> {
-            String text = outputArea.getText().trim();
-            if (!text.isEmpty() && !text.startsWith("# 校验错误")) {
-                UIUtils.copyToClipboard(text);
-                UIUtils.info(root, "YAML 内容已成功复制到剪贴板！");
-            } else {
-                UIUtils.error(root, "当前没有有效的 YAML 内容可复制。");
+        // 复制/保存/发送到集群/重置按钮事件
+        Buttons.bindCopy(copyBtn, () -> {
+            if (!hasValidYaml) {
+                statusStrip.warn(I18n.get("devtools.inputRequired"));
+                return "";
             }
-        });
+            return outputArea.getText().trim();
+        }, statusStrip);
+        saveYamlBtn.addActionListener(e -> saveGeneratedYaml(root));
+        applyClusterBtn.addActionListener(e -> sendToK8sManager());
         resetBtn.addActionListener(e -> {
             ignoreEvents = true;
             templateCombo.setSelectedIndex(0);
@@ -306,6 +329,9 @@ public class K8sPanel extends ToolPanel {
             depCpuL.setText("500m");
             depMemR.setText("128Mi");
             depMemL.setText("256Mi");
+            bindCmCheck.setSelected(false);
+            pvcClaimField.setText("");
+            pvcMountField.setText("");
             depLabelArea.setText("");
             depEnvArea.setText("");
             livenessEnabledCheck.setSelected(false);
@@ -464,6 +490,12 @@ public class K8sPanel extends ToolPanel {
         form.row("CPU 限制值：", depCpuL = Fields.text("500m"));
         form.row("内存请求值：", depMemR = Fields.text("128Mi"));
         form.row("内存限制值：", depMemL = Fields.text("256Mi"));
+        bindCmCheck = Fields.check(I18n.get("cloud.kit.bindConfigMap"), false);
+        pvcClaimField = Fields.text("");
+        pvcMountField = Fields.text("");
+        form.row("", bindCmCheck);
+        form.row(I18n.get("cloud.kit.pvcClaim"), pvcClaimField);
+        form.row(I18n.get("cloud.kit.pvcMount"), pvcMountField);
 
         depLabelArea = new JTextArea(2, 20);
         depLabelArea.setFont(Tokens.fontMono());
@@ -983,6 +1015,9 @@ public class K8sPanel extends ToolPanel {
 
         // ActionListeners
         depPullCombo.addActionListener(e -> triggerGenerate());
+        bindCmCheck.addActionListener(e -> triggerGenerate());
+        pvcClaimField.getDocument().addDocumentListener(dl);
+        pvcMountField.getDocument().addDocumentListener(dl);
         livenessEnabledCheck.addActionListener(e -> triggerGenerate());
         livenessTypeCombo.addActionListener(e -> triggerGenerate());
         readinessEnabledCheck.addActionListener(e -> triggerGenerate());
@@ -1071,6 +1106,7 @@ public class K8sPanel extends ToolPanel {
 
         // 如果存在校验错误，以优雅注释形式显示在预览区，而不弹框中断操作
         if (!errors.isEmpty()) {
+            hasValidYaml = false;
             StringBuilder errorText = new StringBuilder();
             errorText.append("# ==========================================\n");
             errorText.append("# ⚠️ 校验错误 (请修正配置以生成正确的 YAML)：\n");
@@ -1126,8 +1162,10 @@ public class K8sPanel extends ToolPanel {
         }
 
         if (!hasContent) {
+            hasValidYaml = false;
             outputArea.setText("# 没有启用任何资源或配置项为空");
         } else {
+            hasValidYaml = true;
             outputArea.setText(y.toString());
         }
     }
@@ -1206,6 +1244,27 @@ public class K8sPanel extends ToolPanel {
                             .append("\n          value: ").append(yamlQuote(ln.substring(eq + 1).trim())).append("\n");
                 }
             }
+        }
+
+        // 引用本模板生成的 ConfigMap
+        if (bindCmCheck != null && bindCmCheck.isSelected() && enableCmCheck.isSelected()
+                && !cmArea.getText().trim().isEmpty()) {
+            y.append("        envFrom:\n");
+            y.append("        - configMapRef:\n");
+            y.append("            name: ").append(name).append("-config\n");
+        }
+
+        // PVC 挂载配置
+        String pvcClaim = pvcClaimField == null ? "" : val(pvcClaimField);
+        String pvcMount = pvcMountField == null ? "" : val(pvcMountField);
+        if (!pvcClaim.isEmpty() && !pvcMount.isEmpty()) {
+            y.append("        volumeMounts:\n");
+            y.append("        - name: data-volume\n");
+            y.append("          mountPath: ").append(yamlQuote(pvcMount)).append("\n");
+            y.append("      volumes:\n");
+            y.append("      - name: data-volume\n");
+            y.append("        persistentVolumeClaim:\n");
+            y.append("          claimName: ").append(yamlQuote(pvcClaim)).append("\n");
         }
         return y.toString();
     }
@@ -1332,6 +1391,56 @@ public class K8sPanel extends ToolPanel {
         } catch (Exception impossible) {
             throw new IllegalStateException(impossible);
         }
+    }
+
+    private void saveGeneratedYaml(Component parent) {
+        if (!hasValidYaml) {
+            statusStrip.warn(I18n.get("devtools.inputRequired"));
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        String baseName = val(nameField).isEmpty() ? "manifest" : val(nameField);
+        chooser.setSelectedFile(new java.io.File(baseName + "-k8s.yaml"));
+        if (chooser.showSaveDialog(parent) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+        Path path = chooser.getSelectedFile().toPath();
+        try {
+            new com.aqishi.toolbox.vault.AtomicFiles()
+                    .write(path, outputArea.getText().getBytes(StandardCharsets.UTF_8));
+            statusStrip.success(I18n.get("devtools.saved"));
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
+        }
+    }
+
+    private void sendToK8sManager() {
+        if (!hasValidYaml) {
+            statusStrip.warn(I18n.get("devtools.inputRequired"));
+            return;
+        }
+        String yaml = outputArea.getText().trim();
+        MainFrame frame = MainFrame.getMainFrame(getView());
+        if (frame != null) {
+            ToolPanel target = frame.findTool(ToolCatalog.K8S_MANAGER.getId());
+            if (target instanceof LazyToolPanel lazy) {
+                target = lazy.resolveDelegate();
+            }
+            if (target != null) {
+                target.getView();
+                target.receivePayload(yaml, getName());
+                frame.selectTool(ToolCatalog.K8S_MANAGER.getId());
+                statusStrip.info(I18n.get("cloud.kit.applyToCluster"));
+                return;
+            }
+        }
+        UIUtils.copyToClipboard(yaml);
+        statusStrip.success(I18n.get("devtools.copied"));
+    }
+
+    @Override
+    public void closeResources() {
+        // 当前生成器无后台调度器或流连接需要显式释放
     }
 
     private static String val(JTextField f) { return f.getText().trim(); }

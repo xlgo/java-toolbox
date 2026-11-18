@@ -1,7 +1,9 @@
 package com.aqishi.toolbox.feature.network.ui;
 
 import com.aqishi.toolbox.feature.network.application.BoundedLogBuffer;
+import com.aqishi.toolbox.ui.kit.Timers;
 
+import javax.swing.JComponent;
 import javax.swing.JTextArea;
 import javax.swing.Timer;
 import javax.swing.text.BadLocationException;
@@ -27,6 +29,7 @@ final class BoundedTextLog {
     private final ArrayDeque<Integer> lineLengths = new ArrayDeque<>();
     private final Timer timer;
     private final Consumer<BoundedTextLog> onStatsChanged;
+    private volatile boolean stopped = true;
 
     BoundedTextLog(JTextArea area, int maxLines, Consumer<BoundedTextLog> onStatsChanged) {
         this.area = area;
@@ -37,11 +40,17 @@ final class BoundedTextLog {
         this.timer.setCoalesce(true);
     }
 
+    void bindToShowing(JComponent host) {
+        Timers.bindToShowing(host, timer, () -> !stopped, this::flush);
+    }
+
     void start() {
+        stopped = false;
         timer.start();
     }
 
     void stop() {
+        stopped = true;
         timer.stop();
     }
 

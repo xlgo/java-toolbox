@@ -24,6 +24,7 @@ import java.util.Objects;
 public final class VaultAwareSshClientPanel extends SshClientPanel {
     private final SecretStore secrets;
     private SecretNoticeBar notice;
+    private Runnable changeListener;
 
     public VaultAwareSshClientPanel(SecretStore secrets) {
         super();
@@ -50,13 +51,23 @@ public final class VaultAwareSshClientPanel extends SshClientPanel {
     protected JComponent build() {
         JComponent content = super.build();
         notice = new SecretNoticeBar(this::unlock);
-        SshConfigStore.getInstance().addChangeListener(this::refreshNotice);
+        changeListener = this::refreshNotice;
+        SshConfigStore.getInstance().addChangeListener(changeListener);
         JPanel wrapper = new JPanel(new BorderLayout());
         wrapper.setOpaque(false);
         wrapper.add(notice, BorderLayout.NORTH);
         wrapper.add(content, BorderLayout.CENTER);
         refreshNotice();
         return wrapper;
+    }
+
+    @Override
+    public void closeResources() {
+        if (changeListener != null) {
+            SshConfigStore.getInstance().removeChangeListener(changeListener);
+            changeListener = null;
+        }
+        super.closeResources();
     }
 
     private void refreshNotice() {

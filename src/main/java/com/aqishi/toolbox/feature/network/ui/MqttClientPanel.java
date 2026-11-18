@@ -5,30 +5,40 @@ import com.aqishi.toolbox.feature.network.application.BoundedLogBuffer;
 import com.aqishi.toolbox.feature.network.application.MqttLogEntry;
 import com.aqishi.toolbox.feature.network.application.MqttSession;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
+import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.*;
+import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.Json;
-import com.aqishi.toolbox.util.UIUtils;
-import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Card;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.eclipse.paho.client.mqttv3.MqttMessage;
 
 import javax.swing.*;
-import javax.swing.border.EmptyBorder;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
 import javax.swing.table.DefaultTableModel;
+import javax.swing.table.TableRowSorter;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 /**
  * MQTT v3.1 / v3.1.1 client tool.
  *
- * <p>All blocking broker work happens on {@link MqttSession}'s own daemon thread;
- * the panel only prepares parameters on the EDT and applies the results the
- * session posts back to the EDT. The message log is fed through a bounded,
- * batched buffer so a busy topic cannot grow the table without limit.</p>
+ * <p>遵循 ui.kit 2.0 Card 槽位契约：状态徽章与连接/断开按钮置顶 Header，
+ * 使用惰性会话创建、显示生命周期定时器绑定与无弹窗状态栏反馈。</p>
  */
 public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
+
+    private final MqttSession.ClientFactory clientFactory;
+    private volatile MqttSession session;
+    private final BoundedLogBuffer<MqttLogEntry> logBuffer = new BoundedLogBuffer<>();
+    private final Timer logFlushTimer;
+    private volatile boolean closed;
 
     private JTextField brokerUrlField;
     private JTextField clientIdField;
@@ -39,7 +49,8 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
 
     private JButton connectBtn;
     private JButton disconnectBtn;
-    private JLabel statusLabel;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
 
     private JTextField subTopicField;
     private JComboBox<Integer> subQosCombo;
@@ -62,14 +73,10 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
     private Card connCard;
     private State currentState = State.DISCONNECTED;
 
-    private final MqttSession session;
-    private final BoundedLogBuffer<MqttLogEntry> logBuffer = new BoundedLogBuffer<>();
-    private final Timer logFlushTimer;
     private boolean publishInFlight;
     private boolean subscribeInFlight;
     private boolean lastCleanSession = true;
     private JButton unsubBtn;
-    private static final ObjectMapper jsonMapper = Json.prettyMapper();
 
     public MqttClientPanel() {
         this(null);
@@ -78,141 +85,120 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
     /** Test seam: {@code factory == null} uses real Paho clients. */
     MqttClientPanel(MqttSession.ClientFactory factory) {
         super(ToolCatalog.MQTT_CLIENT);
-        this.session = factory == null
-                ? new MqttSession(new PanelListener(), SwingUtilities::invokeLater)
-                : new MqttSession(new PanelListener(), SwingUtilities::invokeLater, factory);
+        this.clientFactory = factory;
         this.logFlushTimer = new Timer(100, e -> flushLog());
         this.logFlushTimer.setCoalesce(true);
     }
 
+    private MqttSession getSession() {
+        MqttSession s = this.session;
+        if (s == null) {
+            synchronized (this) {
+                s = this.session;
+                if (s == null) {
+                    s = clientFactory == null
+                            ? new MqttSession(new PanelListener(), SwingUtilities::invokeLater)
+                            : new MqttSession(new PanelListener(), SwingUtilities::invokeLater, clientFactory);
+                    if (closed) {
+                        s.close();
+                    }
+                    this.session = s;
+                }
+            }
+        }
+        return s;
+    }
+
     @Override
     protected JComponent build() {
-        JPanel mainPanel = new JPanel(new BorderLayout(0, 10));
-        mainPanel.setBorder(new EmptyBorder(12, 12, 12, 12));
+        closed = false;
+        JPanel mainPanel = Layouts.page();
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("tool.mqtt.status.disconnected"));
 
         // 1. 顶栏：MQTT Broker 连接配置
         mainPanel.add(buildConnectionCard(), BorderLayout.NORTH);
 
         // 2. 主区：左侧（订阅 + 发布）/ 右侧（实时消息流与详情）
-        JSplitPane mainSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
-        mainSplit.setResizeWeight(0.48);
-
-        JPanel leftPanel = new JPanel(new BorderLayout(0, 10));
+        JPanel leftPanel = Layouts.box(0, Tokens.SPACE_SM);
         leftPanel.add(buildSubscribeCard(), BorderLayout.NORTH);
         leftPanel.add(buildPublishCard(), BorderLayout.CENTER);
 
-        JPanel rightPanel = buildMessageLogCard();
-
-        mainSplit.setLeftComponent(leftPanel);
-        mainSplit.setRightComponent(rightPanel);
-
+        JComponent rightPanel = buildMessageLogCard();
+        JSplitPane mainSplit = Layouts.splitHorizontal(leftPanel, rightPanel, 0.46, 0.46);
         mainPanel.add(mainSplit, BorderLayout.CENTER);
+        mainPanel.add(statusStrip, BorderLayout.SOUTH);
 
         applyState(State.DISCONNECTED);
+        Timers.bindToShowing(mainPanel, logFlushTimer, () -> !closed, this::flushLog);
         logFlushTimer.start();
         return mainPanel;
     }
 
     private Card buildConnectionCard() {
-        connCard = Card.titled(I18n.get("tool.mqtt.broker")).setCollapsible(true);
-        connCard.setLayout(new BorderLayout(0, 8));
-        connCard.setBorder(new EmptyBorder(10, 12, 10, 12));
+        brokerUrlField = Fields.mono("tcp://broker.emqx.io:1883");
+        brokerUrlField.addActionListener(e -> doConnect());
 
-        // Line 1: Broker URL & Controls
-        JPanel row1 = new JPanel(new BorderLayout(8, 0));
-        row1.add(new JLabel(I18n.get("tool.mqtt.broker")), BorderLayout.WEST);
-
-        brokerUrlField = new JTextField("tcp://broker.emqx.io:1883");
-        brokerUrlField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        row1.add(brokerUrlField, BorderLayout.CENTER);
-
-        JPanel presetBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        presetBar.add(new JLabel(I18n.get("tool.mqtt.preset")));
-        JComboBox<String> presetCombo = new JComboBox<>(new String[]{
+        JComboBox<String> presetCombo = Fields.combo(new String[]{
                 "tcp://broker.emqx.io:1883",
                 "tcp://test.mosquitto.org:1883",
                 "tcp://127.0.0.1:1883"
-        });
+        }, 210);
         presetCombo.addActionListener(e -> brokerUrlField.setText((String) presetCombo.getSelectedItem()));
-        presetBar.add(presetCombo);
 
-        statusLabel = new JLabel(I18n.get("tool.mqtt.status.disconnected"), SwingConstants.CENTER);
-        statusLabel.setOpaque(true);
-        statusLabel.setBackground(Color.LIGHT_GRAY);
-        statusLabel.setForeground(Color.BLACK);
-        statusLabel.setBorder(new EmptyBorder(3, 10, 3, 10));
-        presetBar.add(statusLabel);
-
-        connectBtn = new JButton(I18n.get("tool.mqtt.btn.connect"));
-        connectBtn.setFont(connectBtn.getFont().deriveFont(Font.BOLD));
+        statusBadge = Badges.neutral(I18n.get("tool.mqtt.status.disconnected"));
+        connectBtn = Buttons.primary(I18n.get("tool.mqtt.btn.connect"), WorkbenchIcons.play());
         connectBtn.addActionListener(e -> doConnect());
 
-        disconnectBtn = new JButton(I18n.get("tool.mqtt.btn.disconnect"));
+        disconnectBtn = Buttons.danger(I18n.get("tool.mqtt.btn.disconnect"), WorkbenchIcons.stop());
         disconnectBtn.setEnabled(false);
         disconnectBtn.addActionListener(e -> doDisconnect());
 
-        presetBar.add(connectBtn);
-        presetBar.add(disconnectBtn);
+        clientIdField = Fields.mono("toolbox-" + UUID.randomUUID().toString().substring(0, 8));
+        clientIdField.setColumns(14);
+        usernameField = Fields.text("");
+        usernameField.setColumns(9);
+        passwordField = Fields.password();
+        passwordField.setColumns(9);
+        keepAliveSpinner = Fields.spinner(60, 5, 3600, 5);
+        cleanSessionCheckBox = Fields.check(I18n.get("tool.mqtt.cleanSession"), true);
 
-        row1.add(presetBar, BorderLayout.EAST);
-        connCard.add(row1, BorderLayout.NORTH);
+        JPanel row1 = Layouts.box(Tokens.SPACE_SM, 0);
+        row1.add(brokerUrlField, BorderLayout.CENTER);
+        row1.add(presetCombo, BorderLayout.EAST);
 
-        // Line 2: Advanced Auth & Options
-        JPanel row2 = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
-        row2.add(new JLabel(I18n.get("tool.mqtt.clientId")));
-        clientIdField = new JTextField("toolbox-" + UUID.randomUUID().toString().substring(0, 8), 14);
-        row2.add(clientIdField);
+        JPanel row2 = Layouts.wrapRow(Tokens.SPACE_MD, Tokens.SPACE_XS,
+                Fields.label(I18n.get("tool.mqtt.clientId")), clientIdField,
+                Fields.label(I18n.get("tool.mqtt.username")), usernameField,
+                Fields.label(I18n.get("tool.mqtt.password")), passwordField,
+                Fields.label(I18n.get("tool.mqtt.keepAlive")), keepAliveSpinner,
+                cleanSessionCheckBox);
 
-        row2.add(new JLabel(I18n.get("tool.mqtt.username")));
-        usernameField = new JTextField("", 8);
-        row2.add(usernameField);
+        FormGrid form = new FormGrid();
+        form.row(I18n.get("tool.mqtt.broker"), row1);
+        form.fullRow(row2);
 
-        row2.add(new JLabel(I18n.get("tool.mqtt.password")));
-        passwordField = new JPasswordField("", 8);
-        row2.add(passwordField);
-
-        row2.add(new JLabel(I18n.get("tool.mqtt.keepAlive")));
-        keepAliveSpinner = new JSpinner(new SpinnerNumberModel(60, 5, 3600, 5));
-        row2.add(keepAliveSpinner);
-
-        cleanSessionCheckBox = new JCheckBox(I18n.get("tool.mqtt.cleanSession"), true);
-        row2.add(cleanSessionCheckBox);
-
-        connCard.add(row2, BorderLayout.SOUTH);
+        connCard = Card.collapsible(I18n.get("tool.mqtt.broker"));
+        connCard.addHeaderStatus(statusBadge);
+        connCard.addHeaderAction(disconnectBtn);
+        connCard.addHeaderAction(connectBtn);
+        connCard.setContent(form);
         return connCard;
     }
 
     private Card buildSubscribeCard() {
-        Card card = Card.plain();
-        card.setLayout(new BorderLayout(0, 6));
-        card.setBorder(new EmptyBorder(10, 12, 10, 12));
-
-        JLabel title = new JLabel(I18n.get("tool.mqtt.sub.title"));
-        title.setFont(title.getFont().deriveFont(Font.BOLD));
-        card.add(title, BorderLayout.NORTH);
-
-        JPanel subBar = new JPanel(new BorderLayout(6, 0));
-        subTopicField = new JTextField("testtopic/#");
-        subTopicField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        subBar.add(subTopicField, BorderLayout.CENTER);
-
-        JPanel rightControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        rightControls.add(new JLabel("QoS:"));
-        subQosCombo = new JComboBox<>(new Integer[]{0, 1, 2});
-        rightControls.add(subQosCombo);
-
-        subBtn = new JButton(I18n.get("tool.mqtt.sub.btn"));
+        subTopicField = Fields.mono("testtopic/#");
+        subQosCombo = Fields.combo(new Integer[]{0, 1, 2}, 65);
+        subBtn = Buttons.secondary(I18n.get("tool.mqtt.sub.btn"));
         subBtn.addActionListener(e -> doSubscribe());
-        rightControls.add(subBtn);
-
-        unsubBtn = new JButton(I18n.get("tool.mqtt.sub.unsubscribe"));
+        unsubBtn = Buttons.ghost(I18n.get("tool.mqtt.sub.unsubscribe"));
         unsubBtn.addActionListener(e -> doUnsubscribe());
-        rightControls.add(unsubBtn);
 
-        subBar.add(rightControls, BorderLayout.EAST);
-        card.add(subBar, BorderLayout.CENTER);
+        JPanel subBar = Layouts.box(Tokens.SPACE_XS, 0);
+        subBar.add(subTopicField, BorderLayout.CENTER);
+        subBar.add(Layouts.wrapRow(Tokens.SPACE_XS, 0,
+                Fields.label("QoS:"), subQosCombo), BorderLayout.EAST);
 
-        // Table for active subscriptions
         subTableModel = new DefaultTableModel(new Object[]{
                 "Topic", "QoS", I18n.get("tool.mqtt.sub.col.status")}, 0) {
             @Override
@@ -221,100 +207,82 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
             }
         };
         subTable = new JTable(subTableModel);
-        subTable.setRowHeight(24);
-        subTable.getColumnModel().getColumn(1).setPreferredWidth(40);
-        subTable.getColumnModel().getColumn(2).setPreferredWidth(70);
+        Tables.style(subTable);
+        subTable.getColumnModel().getColumn(1).setPreferredWidth(45);
+        subTable.getColumnModel().getColumn(2).setPreferredWidth(80);
+        // 选中无通配符的订阅主题时自动同步至发布区 Topic
+        subTable.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting() && pubTopicField != null) {
+                int row = subTable.getSelectedRow();
+                if (row >= 0) {
+                    String t = String.valueOf(subTableModel.getValueAt(row, 0));
+                    if (!t.contains("#") && !t.contains("+")) {
+                        pubTopicField.setText(t);
+                    }
+                }
+            }
+        });
 
-        JScrollPane tableScroll = new JScrollPane(subTable);
-        tableScroll.setPreferredSize(new Dimension(0, 90));
-        card.add(tableScroll, BorderLayout.SOUTH);
+        JScrollPane tableScroll = Fields.scroll(subTable);
+        tableScroll.setPreferredSize(new Dimension(200, 110));
 
+        JPanel body = Layouts.box(0, Tokens.SPACE_XS);
+        body.add(subBar, BorderLayout.NORTH);
+        body.add(tableScroll, BorderLayout.CENTER);
+
+        Card card = Card.collapsible(I18n.get("tool.mqtt.sub.title"));
+        card.addHeaderAction(unsubBtn);
+        card.addHeaderAction(subBtn);
+        card.setContent(body);
         return card;
     }
 
     private Card buildPublishCard() {
-        Card card = Card.plain();
-        card.setLayout(new BorderLayout(0, 6));
-        card.setBorder(new EmptyBorder(10, 12, 10, 12));
+        pubTopicField = Fields.mono("testtopic/demo");
+        pubTopicField.setColumns(14);
+        pubQosCombo = Fields.combo(new Integer[]{0, 1, 2}, 65);
+        retainCheckBox = Fields.check(I18n.get("tool.mqtt.pub.retain"), false);
 
-        JPanel topRow = new JPanel(new BorderLayout(6, 0));
-        JLabel title = new JLabel(I18n.get("tool.mqtt.pub.title"));
-        title.setFont(title.getFont().deriveFont(Font.BOLD));
-        topRow.add(title, BorderLayout.WEST);
+        JPanel pubBar = Layouts.box(Tokens.SPACE_SM, 0);
+        pubBar.add(Fields.label("Topic:"), BorderLayout.WEST);
+        pubBar.add(pubTopicField, BorderLayout.CENTER);
+        pubBar.add(Layouts.wrapRow(Tokens.SPACE_SM, 0,
+                Fields.label("QoS:"), pubQosCombo, retainCheckBox), BorderLayout.EAST);
 
-        JPanel pubOpts = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        pubOpts.add(new JLabel("Topic:"));
-        pubTopicField = new JTextField("testtopic/demo", 14);
-        pubTopicField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        pubOpts.add(pubTopicField);
+        pubPayloadArea = Fields.area(6, 30);
+        pubPayloadArea.setFont(Tokens.fontMono());
+        pubPayloadArea.setText("{\n  \"msg\": \"Hello MQTT\",\n  \"time\": " + System.currentTimeMillis() + "\n}");
 
-        pubOpts.add(new JLabel("QoS:"));
-        pubQosCombo = new JComboBox<>(new Integer[]{0, 1, 2});
-        pubOpts.add(pubQosCombo);
+        int mask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        KeyStroke ctrlEnter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, mask);
+        pubPayloadArea.getInputMap(JComponent.WHEN_FOCUSED).put(ctrlEnter, "mqtt.publish");
+        pubPayloadArea.getActionMap().put("mqtt.publish", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                doPublish();
+            }
+        });
 
-        retainCheckBox = new JCheckBox(I18n.get("tool.mqtt.pub.retain"));
-        pubOpts.add(retainCheckBox);
-
-        topRow.add(pubOpts, BorderLayout.CENTER);
-        card.add(topRow, BorderLayout.NORTH);
-
-        pubPayloadArea = new JTextArea("{\n  \"msg\": \"Hello MQTT\",\n  \"time\": " + System.currentTimeMillis() + "\n}");
-        pubPayloadArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        JScrollPane payloadScroll = new JScrollPane(pubPayloadArea);
-        card.add(payloadScroll, BorderLayout.CENTER);
-
-        JPanel bottomRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-        formatJsonBtn = new JButton(I18n.get("tool.mqtt.pub.format"));
+        formatJsonBtn = Buttons.snug(I18n.get("tool.mqtt.pub.format"));
         formatJsonBtn.addActionListener(e -> formatPubPayload());
-        bottomRow.add(formatJsonBtn);
-
-        pubBtn = new JButton(I18n.get("tool.mqtt.pub.send"));
-        pubBtn.setFont(pubBtn.getFont().deriveFont(Font.BOLD));
+        pubBtn = Buttons.primary(I18n.get("tool.mqtt.pub.send"), WorkbenchIcons.play());
         pubBtn.addActionListener(e -> doPublish());
-        bottomRow.add(pubBtn);
 
-        card.add(bottomRow, BorderLayout.SOUTH);
+        JPanel body = Layouts.box(0, Tokens.SPACE_XS);
+        body.add(pubBar, BorderLayout.NORTH);
+        body.add(CodeEditor.wrap(pubPayloadArea, true), BorderLayout.CENTER);
+
+        Card card = Card.flush(I18n.get("tool.mqtt.pub.title"));
+        card.addHeaderAction(formatJsonBtn);
+        card.addHeaderAction(pubBtn);
+        card.setContent(body);
         return card;
     }
 
-    private JPanel buildMessageLogCard() {
-        Card card = Card.plain();
-        card.setLayout(new BorderLayout(0, 6));
-        card.setBorder(new EmptyBorder(10, 12, 10, 12));
-
-        JPanel headerPanel = new JPanel(new BorderLayout());
-        JLabel title = new JLabel(I18n.get("tool.mqtt.log.title"));
-        title.setFont(title.getFont().deriveFont(Font.BOLD));
-        headerPanel.add(title, BorderLayout.WEST);
-
-        JPanel btnPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
-        logStatsLabel = new JLabel();
-        btnPanel.add(logStatsLabel);
-
-        JButton copyBtn = new JButton(I18n.get("tool.mqtt.log.copy"));
-        copyBtn.addActionListener(e -> {
-            String text = msgDetailArea.getText();
-            if (text != null && !text.isEmpty()) {
-                UIUtils.copyToClipboard(text);
-                UIUtils.info(getView(), I18n.get("tool.mqtt.log.copied"));
-            }
-        });
-        btnPanel.add(copyBtn);
-
-        JButton clearBtn = new JButton(I18n.get("tool.mqtt.log.clear"));
-        clearBtn.addActionListener(e -> clearLog());
-        btnPanel.add(clearBtn);
-        headerPanel.add(btnPanel, BorderLayout.EAST);
-
-        card.add(headerPanel, BorderLayout.NORTH);
-
-        // Messages Split Table / Detail
-        JSplitPane msgSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT);
-        msgSplit.setResizeWeight(0.65);
-
+    private JComponent buildMessageLogCard() {
         msgTableModel = new MqttMessageTableModel();
         msgTable = new JTable(msgTableModel);
-        msgTable.setRowHeight(22);
+        Tables.style(msgTable);
         msgTable.getColumnModel().getColumn(0).setPreferredWidth(60);
         msgTable.getColumnModel().getColumn(1).setPreferredWidth(80);
         msgTable.getColumnModel().getColumn(2).setPreferredWidth(120);
@@ -322,33 +290,61 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
         msgTable.getColumnModel().getColumn(4).setPreferredWidth(50);
         msgTable.getColumnModel().getColumn(5).setPreferredWidth(200);
 
+        TableRowSorter<MqttMessageTableModel> sorter = new TableRowSorter<>(msgTableModel);
+        msgTable.setRowSorter(sorter);
+
+        JTextField filterField = Fields.text("", I18n.get("network.kit.filterPlaceholder"));
+        filterField.setColumns(14);
+        filterField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { applyLogFilter(sorter, filterField.getText()); }
+            @Override public void removeUpdate(DocumentEvent e) { applyLogFilter(sorter, filterField.getText()); }
+            @Override public void changedUpdate(DocumentEvent e) { applyLogFilter(sorter, filterField.getText()); }
+        });
+
         msgTable.getSelectionModel().addListSelectionListener(e -> {
             if (!e.getValueIsAdjusting()) {
-                int row = msgTable.getSelectedRow();
-                if (row >= 0 && row < msgTableModel.getRowCount()) {
-                    showDetail(msgTableModel.entryAt(row).payload());
+                int viewRow = msgTable.getSelectedRow();
+                if (viewRow >= 0) {
+                    int modelRow = msgTable.convertRowIndexToModel(viewRow);
+                    if (modelRow >= 0 && modelRow < msgTableModel.getRowCount()) {
+                        showDetail(msgTableModel.entryAt(modelRow).payload());
+                    }
                 }
             }
         });
 
-        JScrollPane tableScroll = new JScrollPane(msgTable);
-        msgSplit.setTopComponent(tableScroll);
+        logStatsLabel = Fields.caption("");
+        JButton copyBtn = Buttons.snug(I18n.get("tool.mqtt.log.copy"), WorkbenchIcons.copy());
+        JButton clearBtn = Buttons.ghost(I18n.get("tool.mqtt.log.clear"), WorkbenchIcons.clear());
+        clearBtn.addActionListener(e -> clearLog());
 
-        msgDetailArea = new JTextArea();
-        msgDetailArea.setEditable(false);
-        msgDetailArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
-        JScrollPane detailScroll = new JScrollPane(msgDetailArea);
-        msgSplit.setBottomComponent(detailScroll);
+        msgDetailArea = Fields.output(6, 30);
+        msgDetailArea.setFont(Tokens.fontMono());
+        Buttons.bindCopy(copyBtn, msgDetailArea::getText, statusStrip);
 
-        card.add(msgSplit, BorderLayout.CENTER);
+        JSplitPane msgSplit = Layouts.splitVertical(
+                Fields.scroll(msgTable), CodeEditor.wrap(msgDetailArea, true), 0.62, 0.62);
+
+        Card card = Card.flush(I18n.get("tool.mqtt.log.title"));
+        card.addHeaderStatus(logStatsLabel);
+        card.addHeaderAction(filterField);
+        card.addHeaderAction(copyBtn);
+        card.addHeaderAction(clearBtn);
+        card.setContent(msgSplit);
         updateLogStats();
         return card;
     }
 
+    private static void applyLogFilter(TableRowSorter<MqttMessageTableModel> sorter, String query) {
+        String text = query == null ? "" : query.trim();
+        sorter.setRowFilter(text.isEmpty() ? null : RowFilter.regexFilter("(?i)" + Pattern.quote(text)));
+    }
+
     private void showDetail(String payload) {
         try {
-            Object jsonObj = jsonMapper.readValue(payload, Object.class);
-            msgDetailArea.setText(jsonMapper.writeValueAsString(jsonObj));
+            ObjectMapper mapper = Json.prettyMapper();
+            Object jsonObj = mapper.readValue(payload, Object.class);
+            msgDetailArea.setText(mapper.writeValueAsString(jsonObj));
         } catch (Exception ex) {
             msgDetailArea.setText(payload);
         }
@@ -358,7 +354,7 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
     private void doConnect() {
         String brokerUrl = brokerUrlField.getText().trim();
         if (brokerUrl.isEmpty()) {
-            UIUtils.error(getView(), I18n.get("tool.mqtt.err.noBroker"));
+            statusStrip.error(I18n.get("tool.mqtt.err.noBroker"));
             return;
         }
 
@@ -374,11 +370,13 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
 
         applyState(State.CONNECTING);
         appendLog(MqttLogEntry.system("-", I18n.get("tool.mqtt.log.connecting", brokerUrl)));
-        session.connect(settings);
+        getSession().connect(settings);
     }
 
     private void doDisconnect() {
-        session.disconnect();
+        if (session != null) {
+            session.disconnect();
+        }
         applyState(State.DISCONNECTED);
         markSubscriptions(I18n.get("tool.mqtt.sub.col.inactive"));
         appendLog(MqttLogEntry.system("-", I18n.get("tool.mqtt.log.manualDisconnect")));
@@ -387,36 +385,44 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
     /** Releases the MQTT client without updating Swing controls during exit. */
     @Override
     public void closeResources() {
+        MqttSession s;
+        synchronized (this) {
+            closed = true;
+            s = this.session;
+        }
         stopLogFlushTimer();
-        session.close();
+        if (s != null) {
+            s.close();
+        }
     }
 
     private void doSubscribe() {
         if (!isConnected()) {
-            UIUtils.warn(getView(), I18n.get("tool.mqtt.warn.noConnection"), I18n.get("tool.mqtt.tip"));
+            statusStrip.warn(I18n.get("tool.mqtt.warn.noConnection"));
             return;
         }
 
         String topic = subTopicField.getText().trim();
         if (topic.isEmpty()) {
-            UIUtils.error(getView(), I18n.get("tool.mqtt.err.noSubTopic"));
+            statusStrip.error(I18n.get("tool.mqtt.err.noSubTopic"));
             return;
         }
         int qos = (Integer) subQosCombo.getSelectedItem();
 
         subscribeInFlight = true;
         updateActionButtons();
-        session.subscribe(topic, qos);
+        getSession().subscribe(topic, qos);
     }
 
     private void doUnsubscribe() {
-        int row = subTable.getSelectedRow();
-        if (row < 0) {
+        int viewRow = subTable.getSelectedRow();
+        if (viewRow < 0) {
             return;
         }
+        int row = subTable.convertRowIndexToModel(viewRow);
         String topic = String.valueOf(subTableModel.getValueAt(row, 0));
         subTableModel.removeRow(row);
-        if (isConnected()) {
+        if (isConnected() && session != null) {
             session.unsubscribe(topic);
         }
     }
@@ -430,13 +436,13 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
 
     private void doPublish() {
         if (!isConnected()) {
-            UIUtils.warn(getView(), I18n.get("tool.mqtt.warn.noConnection"), I18n.get("tool.mqtt.tip"));
+            statusStrip.warn(I18n.get("tool.mqtt.warn.noConnection"));
             return;
         }
 
         String topic = pubTopicField.getText().trim();
         if (topic.isEmpty()) {
-            UIUtils.error(getView(), I18n.get("tool.mqtt.err.noPubTopic"));
+            statusStrip.error(I18n.get("tool.mqtt.err.noPubTopic"));
             return;
         }
         int qos = (Integer) pubQosCombo.getSelectedItem();
@@ -445,18 +451,18 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
 
         publishInFlight = true;
         updateActionButtons();
-        session.publish(topic, payloadStr.getBytes(StandardCharsets.UTF_8), qos, retain, payloadStr);
+        getSession().publish(topic, payloadStr.getBytes(StandardCharsets.UTF_8), qos, retain, payloadStr);
     }
 
     private void formatPubPayload() {
         String text = pubPayloadArea.getText();
         if (text != null && !text.trim().isEmpty()) {
             try {
-                Object jsonObj = jsonMapper.readValue(text, Object.class);
-                pubPayloadArea.setText(jsonMapper.writeValueAsString(jsonObj));
+                ObjectMapper mapper = Json.prettyMapper();
+                Object jsonObj = mapper.readValue(text, Object.class);
+                pubPayloadArea.setText(mapper.writeValueAsString(jsonObj));
             } catch (Exception ex) {
-                UIUtils.error(getView(), I18n.get("tool.mqtt.err.formatFailed", ex.getMessage()),
-                        I18n.get("tool.mqtt.title.jsonError"));
+                statusStrip.error(I18n.get("tool.mqtt.err.formatFailed", Errors.describeRoot(ex)));
             }
         }
     }
@@ -473,24 +479,24 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
         boolean editable = state == State.DISCONNECTED || state == State.LOST;
         switch (state) {
             case CONNECTED -> {
-                statusLabel.setText(I18n.get("tool.mqtt.status.connected"));
-                statusLabel.setBackground(new Color(46, 125, 50));
-                statusLabel.setForeground(Color.WHITE);
+                String text = I18n.get("tool.mqtt.status.connected");
+                statusBadge.setBadge(text, Badges.Tone.SUCCESS);
+                statusStrip.success(text);
             }
             case CONNECTING -> {
-                statusLabel.setText(I18n.get("tool.mqtt.status.connecting"));
-                statusLabel.setBackground(Color.ORANGE);
-                statusLabel.setForeground(Color.BLACK);
+                String text = I18n.get("tool.mqtt.status.connecting");
+                statusBadge.setBadge(text, Badges.Tone.WARNING);
+                statusStrip.info(text);
             }
             case LOST -> {
-                statusLabel.setText(I18n.get("tool.mqtt.status.lost"));
-                statusLabel.setBackground(Color.LIGHT_GRAY);
-                statusLabel.setForeground(Color.BLACK);
+                String text = I18n.get("tool.mqtt.status.lost");
+                statusBadge.setBadge(text, Badges.Tone.DANGER);
+                statusStrip.warn(text);
             }
             default -> {
-                statusLabel.setText(I18n.get("tool.mqtt.status.disconnected"));
-                statusLabel.setBackground(Color.LIGHT_GRAY);
-                statusLabel.setForeground(Color.BLACK);
+                String text = I18n.get("tool.mqtt.status.disconnected");
+                statusBadge.setBadge(text, Badges.Tone.NEUTRAL);
+                statusStrip.neutral(text);
             }
         }
 
@@ -528,8 +534,10 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
 
         msgTableModel.apply(flush);
         if (followTail && msgTableModel.getRowCount() > 0) {
-            int last = msgTableModel.getRowCount() - 1;
-            msgTable.scrollRectToVisible(msgTable.getCellRect(last, 0, true));
+            int lastView = msgTable.convertRowIndexToView(msgTableModel.getRowCount() - 1);
+            if (lastView >= 0) {
+                msgTable.scrollRectToVisible(msgTable.getCellRect(lastView, 0, true));
+            }
         }
         if (flush.evictedCount() > 0 || flush.droppedCount() > 0) {
             updateLogStats();
@@ -612,23 +620,22 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
         public void onFailed(MqttSession.Operation operation, String message) {
             if (operation == MqttSession.Operation.CONNECT) {
                 applyState(State.DISCONNECTED);
-                UIUtils.error(getView(), I18n.get("tool.mqtt.err.connectFailed", message),
-                        I18n.get("tool.mqtt.title.connectError"));
+                statusStrip.error(I18n.get("tool.mqtt.err.connectFailed", message));
                 return;
             }
             if (operation == MqttSession.Operation.SUBSCRIBE) {
                 subscribeInFlight = false;
                 updateActionButtons();
-                UIUtils.error(getView(), I18n.get("tool.mqtt.err.subscribeFailed", message));
+                statusStrip.error(I18n.get("tool.mqtt.err.subscribeFailed", message));
                 return;
             }
             if (operation == MqttSession.Operation.PUBLISH) {
                 publishInFlight = false;
                 updateActionButtons();
-                UIUtils.error(getView(), I18n.get("tool.mqtt.err.publishFailed", message));
+                statusStrip.error(I18n.get("tool.mqtt.err.publishFailed", message));
                 return;
             }
-            UIUtils.error(getView(), I18n.get("tool.mqtt.err.operationFailed", message));
+            statusStrip.error(I18n.get("tool.mqtt.err.operationFailed", message));
         }
 
         @Override
@@ -686,7 +693,7 @@ public class MqttClientPanel extends ToolPanel implements ManagedResourceOwner {
     }
 
     MqttSession sessionForTest() {
-        return session;
+        return getSession();
     }
 
     /** Feeds the log the way the Paho callback thread does. Thread-safe. */

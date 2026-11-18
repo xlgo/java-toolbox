@@ -11,15 +11,22 @@ import com.aqishi.toolbox.feature.monitor.domain.WallLayout;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.infra.secrets.SecretStore;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.Json;
 import com.aqishi.toolbox.util.UIUtils;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import javax.swing.*;
 import javax.swing.tree.*;
@@ -55,7 +62,10 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
     /** 画面墙底色：内容区底色，不跟随主题 */
     static final Color GRID_BG  = new Color(18, 18, 20);
 
-    private final VideoWallStore store;
+    private static final String CUSTOM_SOURCES_KEY = "monitor.customSources";
+
+    private final SecretStore configuredSecrets;
+    private VideoWallStore store;
     private final VideoWallPlayers players;
     private final SecretStore.Listener secretListener = status ->
             SwingUtilities.invokeLater(() -> onSecretStatus(status));
@@ -66,6 +76,13 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
 
     private JPanel videoGrid;
     private JLabel hiddenLabel;
+    private StatusStrip statusStrip;
+    private DefaultTreeModel deviceTreeModel;
+    private DefaultMutableTreeNode deviceRootNode;
+    private JTree deviceTree;
+    private JFrame fullscreenFrame;
+    private final List<CameraInfo> customSources = new ArrayList<>();
+
     private final List<VideoCell> cells       = new ArrayList<>();
     private final List<VideoCell> multiSel    = new ArrayList<>();
     private VideoCell primaryCell = null;
@@ -80,36 +97,45 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
         this(SecretStore.disabled());
     }
 
-    /** 生产入口：配置走 ConfigManager，流地址里的密码走保险库。 */
+    /** 生产入口：配置走 ConfigManager，流地址里的密码走保险库（延迟初始化）。 */
     public VideoMonitorPanel(SecretStore secrets) {
-        this(new VideoWallStore(VideoWallStore.Settings.configManager(), secrets), PreviewVideoPlayer::new);
+        super(ToolCatalog.VIDEO_MONITOR);
+        this.configuredSecrets = secrets == null ? SecretStore.disabled() : secrets;
+        this.players = new VideoWallPlayers(PreviewVideoPlayer::new, this::onFrame);
     }
 
     /** 测试入口：注入隔离的配置与假播放器。 */
     VideoMonitorPanel(VideoWallStore store, VideoPlayerFactory playerFactory) {
         super(ToolCatalog.VIDEO_MONITOR);
         this.store = Objects.requireNonNull(store, "store");
+        this.configuredSecrets = store.secrets();
         this.players = new VideoWallPlayers(playerFactory, this::onFrame);
+    }
+
+    private VideoWallStore store() {
+        if (store == null) {
+            store = new VideoWallStore(VideoWallStore.Settings.configManager(), configuredSecrets);
+        }
+        return store;
     }
 
     // ==================== 构建主面板 ====================
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
+        statusStrip.info(I18n.get("tool.videomonitor.previewHint"));
 
-        // 布局选择与格子操作都是低频动作，压成一条按首选高度占页首的紧凑卡片，
-        // 剩下的纵向空间整块留给画面墙。
         root.add(buildControlCard(), BorderLayout.NORTH);
-        root.add(Fields.caption(I18n.get("tool.videomonitor.previewHint")), BorderLayout.SOUTH);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        // 设备树只是「把摄像头分配进格子」的来源：weight 0 让窗口变宽时多出来的宽度全部给画面
         root.add(Layouts.splitHorizontal(
-                buildDeviceTree(), buildVideoArea(), 0.0, 0.22), BorderLayout.CENTER);
+                buildDeviceTree(), buildVideoArea(), 0.0, 0.24), BorderLayout.CENTER);
 
-        savedNames.addAll(store.savedLayoutNames());
+        savedNames.addAll(store().savedLayoutNames());
         rebuildCombo();
         restoreWall();
-        store.secrets().addListener(secretListener);
+        store().secrets().addListener(secretListener);
         return root;
     }
 
@@ -159,7 +185,7 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
         bar.right(splitBtn);
         bar.right(mergeBtn);
 
-        Card card = Card.titled("\uD83D\uDCF9 视频监控").setCollapsible(true);
+        Card card = Card.titled(I18n.get(ToolCatalog.VIDEO_MONITOR.getLabelKey())).setCollapsible(true);
         card.setContent(bar);
         return card;
     }
@@ -171,7 +197,7 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
         try {
             layoutCombo.removeAllItems();
             for (String lbl : PRESET_LABELS) layoutCombo.addItem(lbl + " 画面");
-            for (String name : savedNames)   layoutCombo.addItem("\u2B50 " + name);
+            for (String name : savedNames)   layoutCombo.addItem(name);
             layoutCombo.addItem("自定义...");
         } finally {
             updatingCombo = false;
@@ -215,32 +241,21 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
 
     // ==================== 左侧设备树 ====================
     private JComponent buildDeviceTree() {
-        DefaultMutableTreeNode root = new DefaultMutableTreeNode("\uD83D\uDCE1 所有设备");
-        addArea(root, "\uD83C\uDFE2 一楼大厅",
-                "门口摄像头-01,电梯口-02,前台区域-03",
-                "rtsp://192.168.1.101,rtsp://192.168.1.102,rtsp://192.168.1.103");
-        addArea(root, "\uD83C\uDFE2 二楼办公区",
-                "会议室A-04,走廊东段-05,财务室-06",
-                "rtsp://192.168.1.104,rtsp://192.168.1.105,rtsp://192.168.1.106");
-        addArea(root, "\uD83C\uDD7F\uFE0F 停车场",
-                "入口道闸-07,出口道闸-08,B1层全景-09,B2层全景-10",
-                "rtsp://192.168.1.107,rtsp://192.168.1.108,rtsp://192.168.1.109,rtsp://192.168.1.110");
-        addArea(root, "\uD83D\uDD12 安防周界",
-                "北围墙-11,南围墙-12,东门岗亭-13,西门岗亭-14",
-                "rtsp://192.168.1.111,rtsp://192.168.1.112,rtsp://192.168.1.113,rtsp://192.168.1.114");
+        deviceRootNode = new DefaultMutableTreeNode("所有设备");
+        deviceTreeModel = new DefaultTreeModel(deviceRootNode);
+        deviceTree = new JTree(deviceTreeModel);
+        deviceTree.setFont(Tokens.fontBody());
+        deviceTree.setRootVisible(true);
+        deviceTree.setShowsRootHandles(true);
 
-        JTree tree = new JTree(root);
-        tree.setFont(Tokens.fontBody());
-        tree.setRootVisible(true);
-        tree.setShowsRootHandles(true);
-        tree.expandRow(0);
-        tree.expandRow(1);
+        loadCustomSources();
+        rebuildDeviceTreeNodes();
 
-        tree.addMouseListener(new MouseAdapter() {
+        deviceTree.addMouseListener(new MouseAdapter() {
             @Override
             public void mouseClicked(MouseEvent e) {
                 if (e.getClickCount() == 2) {
-                    TreePath path = tree.getPathForLocation(e.getX(), e.getY());
+                    TreePath path = deviceTree.getPathForLocation(e.getX(), e.getY());
                     if (path == null) return;
                     Object obj = ((DefaultMutableTreeNode) path.getLastPathComponent()).getUserObject();
                     if (obj instanceof CameraInfo) assignCamera((CameraInfo) obj);
@@ -248,21 +263,66 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
             }
         });
 
-        tree.setCellRenderer(new DefaultTreeCellRenderer() {
+        deviceTree.setCellRenderer(new DefaultTreeCellRenderer() {
             @Override
             public Component getTreeCellRendererComponent(JTree t, Object value,
                     boolean sel, boolean expanded, boolean leaf, int row, boolean hasFocus) {
                 super.getTreeCellRendererComponent(t, value, sel, expanded, leaf, row, hasFocus);
                 Object obj = ((DefaultMutableTreeNode) value).getUserObject();
-                if (obj instanceof CameraInfo) setText("\uD83D\uDCF7 " + ((CameraInfo) obj).name);
+                if (obj instanceof CameraInfo cam) {
+                    setText(cam.name);
+                    setIcon(WorkbenchIcons.camera());
+                } else {
+                    setIcon(WorkbenchIcons.folder());
+                }
                 return this;
             }
         });
 
-        // 原来的「设备列表」标题带与右侧分隔线交给卡片：标题带样式统一，也不会和分隔条画出双线
+        JButton addSrcBtn = Buttons.ghost(I18n.get("monitor.kit.video.addSource"));
+        addSrcBtn.addActionListener(e -> addOrEditCustomSource(null));
+        JButton editSrcBtn = Buttons.ghost(I18n.get("monitor.kit.video.editSource"));
+        editSrcBtn.addActionListener(e -> editSelectedCustomSource());
+        JButton delSrcBtn = Buttons.ghost(I18n.get("monitor.kit.video.delSource"));
+        delSrcBtn.addActionListener(e -> deleteSelectedCustomSource());
+
         Card card = Card.flush("设备列表");
-        card.setContent(Fields.scroll(tree));
+        card.setContent(Fields.scroll(deviceTree));
+        card.setFooter(Layouts.wrapRow(addSrcBtn, editSrcBtn, delSrcBtn));
         return card;
+    }
+
+    private void rebuildDeviceTreeNodes() {
+        deviceRootNode.removeAllChildren();
+        addArea(deviceRootNode, "一楼大厅",
+                "门口摄像头-01,电梯口-02,前台区域-03",
+                "rtsp://192.168.1.101,rtsp://192.168.1.102,rtsp://192.168.1.103");
+        addArea(deviceRootNode, "二楼办公区",
+                "会议室A-04,走廊东段-05,财务室-06",
+                "rtsp://192.168.1.104,rtsp://192.168.1.105,rtsp://192.168.1.106");
+        addArea(deviceRootNode, "停车场",
+                "入口道闸-07,出口道闸-08,B1层全景-09,B2层全景-10",
+                "rtsp://192.168.1.107,rtsp://192.168.1.108,rtsp://192.168.1.109,rtsp://192.168.1.110");
+        addArea(deviceRootNode, "安防周界",
+                "北围墙-11,南围墙-12,东门岗亭-13,西门岗亭-14",
+                "rtsp://192.168.1.111,rtsp://192.168.1.112,rtsp://192.168.1.113,rtsp://192.168.1.114");
+
+        if (!customSources.isEmpty()) {
+            Map<String, DefaultMutableTreeNode> groupNodes = new LinkedHashMap<>();
+            for (CameraInfo cam : customSources) {
+                String grp = cam.group == null || cam.group.isBlank() ? "Custom" : cam.group;
+                DefaultMutableTreeNode grpNode = groupNodes.computeIfAbsent(grp, k -> {
+                    DefaultMutableTreeNode n = new DefaultMutableTreeNode(k);
+                    deviceRootNode.add(n);
+                    return n;
+                });
+                grpNode.add(new DefaultMutableTreeNode(cam));
+            }
+        }
+        deviceTreeModel.reload();
+        for (int i = 0; i < Math.min(2, deviceTree.getRowCount()); i++) {
+            deviceTree.expandRow(i);
+        }
     }
 
     private void addArea(DefaultMutableTreeNode root, String areaName, String names, String urls) {
@@ -270,9 +330,90 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
         String[] ns = names.split(",");
         String[] us = urls.split(",");
         for (int i = 0; i < ns.length; i++) {
-            area.add(new DefaultMutableTreeNode(new CameraInfo(ns[i].trim(), us[i].trim() + ":554/stream")));
+            area.add(new DefaultMutableTreeNode(new CameraInfo(ns[i].trim(), us[i].trim() + ":554/stream", areaName, false)));
         }
         root.add(area);
+    }
+
+    private void loadCustomSources() {
+        customSources.clear();
+        String raw = store().settings().get(CUSTOM_SOURCES_KEY, "");
+        if (raw == null || raw.isBlank()) return;
+        try {
+            JsonNode arr = Json.mapper().readTree(raw);
+            if (arr.isArray()) {
+                for (JsonNode n : arr) {
+                    customSources.add(new CameraInfo(
+                            n.path("name").asText(""),
+                            n.path("url").asText(""),
+                            n.path("group").asText("Custom"),
+                            true));
+                }
+            }
+        } catch (Exception ex) {
+            Errors.ignored("VideoMonitorPanel.loadCustomSources", ex);
+        }
+    }
+
+    private void saveCustomSources() {
+        try {
+            ArrayNode arr = Json.mapper().createArrayNode();
+            for (CameraInfo c : customSources) {
+                ObjectNode o = arr.addObject();
+                o.put("name", c.name);
+                o.put("group", c.group);
+                o.put("url", c.url);
+            }
+            store().settings().set(CUSTOM_SOURCES_KEY, arr.toString());
+            store().settings().save();
+        } catch (Exception ex) {
+            Errors.ignored("VideoMonitorPanel.saveCustomSources", ex);
+        }
+    }
+
+    private void addOrEditCustomSource(CameraInfo existing) {
+        JTextField nameF = Fields.text(existing == null ? "" : existing.name);
+        JTextField groupF = Fields.text(existing == null ? "Custom" : existing.group);
+        JTextField urlF = Fields.mono(existing == null ? "http://127.0.0.1/snapshot.jpg" : existing.url);
+        FormGrid fg = new FormGrid();
+        fg.row(I18n.get("monitor.kit.video.sourceName"), nameF);
+        fg.row(I18n.get("monitor.kit.video.sourceGroup"), groupF);
+        fg.row(I18n.get("monitor.kit.video.sourceUrl"), urlF);
+        int res = JOptionPane.showConfirmDialog(
+                SwingUtilities.getWindowAncestor(deviceTree), fg,
+                I18n.get(existing == null ? "monitor.kit.video.addSource" : "monitor.kit.video.editSource"),
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (res != JOptionPane.OK_OPTION) return;
+        String name = nameF.getText().trim(), grp = groupF.getText().trim(), url = urlF.getText().trim();
+        if (name.isEmpty() || url.isEmpty()) return;
+        if (existing != null) {
+            int idx = customSources.indexOf(existing);
+            if (idx >= 0) customSources.set(idx, new CameraInfo(name, url, grp, true));
+        } else {
+            customSources.add(new CameraInfo(name, url, grp, true));
+        }
+        saveCustomSources();
+        rebuildDeviceTreeNodes();
+    }
+
+    private CameraInfo selectedCustomSource() {
+        TreePath path = deviceTree == null ? null : deviceTree.getSelectionPath();
+        if (path == null) return null;
+        Object obj = ((DefaultMutableTreeNode) path.getLastPathComponent()).getUserObject();
+        return (obj instanceof CameraInfo cam && cam.custom) ? cam : null;
+    }
+
+    private void editSelectedCustomSource() {
+        CameraInfo cam = selectedCustomSource();
+        if (cam != null) addOrEditCustomSource(cam);
+    }
+
+    private void deleteSelectedCustomSource() {
+        CameraInfo cam = selectedCustomSource();
+        if (cam != null && customSources.remove(cam)) {
+            saveCustomSources();
+            rebuildDeviceTreeNodes();
+        }
     }
 
     // ==================== 右侧视频区 ====================
@@ -355,7 +496,7 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
 
     private void persist() {
         try {
-            store.save(model, selection).exceptionally(error -> {
+            store().save(model, selection).exceptionally(error -> {
                 // 保险库写入失败：地址里的密码仍在内存里可用，下次保存再试
                 Errors.log("Unable to store video stream passwords in the vault", error);
                 return null;
@@ -372,7 +513,7 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
         for (int i = 0; i < model.channels().size(); i++) {
             VideoSource source = model.channels().get(i);
             if (source == null || !source.credentialsPending()) continue;
-            VideoSource resolved = store.resolve(source);
+            VideoSource resolved = store().resolve(source);
             if (resolved == source) continue;
             model.replace(resolved);
             changed = true;
@@ -450,7 +591,7 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
     // ==================== 布局保存与恢复 ====================
     /** 启动时恢复上次的布局与全部通道（含隐藏通道）；从未保存过时用 1 画面。 */
     private void restoreWall() {
-        VideoWallStore.Saved saved = store.load();
+        VideoWallStore.Saved saved = store().load();
         if (saved != null) {
             model = saved.model();
             selection = saved.selection().isEmpty() ? "custom" : saved.selection();
@@ -465,18 +606,18 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
         // 名称列表以逗号分隔保存，名称里的逗号会把一个布局拆成两个
         name = name.trim().replace(',', ' ');
 
-        store.saveNamedLayout(name, model.layout());
+        store().saveNamedLayout(name, model.layout());
         if (!savedNames.contains(name)) savedNames.add(name);
         selection = "saved:" + name;
         rebuildCombo();   // 重建下拉项不再触发换布局，当前通道不受影响
         persist();
 
-        UIUtils.info(owner, "布局 \"" + name + "\" 已保存！", "保存成功");
+        if (statusStrip != null) statusStrip.success(name);
     }
 
     /** 命名布局只存几何：套用时通道分配照常保留。 */
     private void applySaved(String name) {
-        WallLayout layout = store.namedLayout(name);
+        WallLayout layout = store().namedLayout(name);
         if (layout == null) {
             syncComboToSelection();
             return;
@@ -535,7 +676,7 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
         VideoSource source = VideoSource.create(null, url);
         model.assign(cells.indexOf(cell), source);
         sourcesChanged();
-        if (source.hasCredentials() && !store.canPersistSecrets()) {
+        if (source.hasCredentials() && !store().canPersistSecrets()) {
             UIUtils.info(owner, I18n.get("tool.videomonitor.url.sessionOnly"));
         }
     }
@@ -577,12 +718,21 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
     }
 
     // ==================== 资源释放 ====================
-    /** 释放全部播放器与保险库监听；配置在每次变更时已保存，这里不再写盘。可重复调用。 */
+    /** 释放全部播放器、全屏窗口与保险库监听；配置在每次变更时已保存，这里不再写盘。可重复调用。 */
     @Override
     public void closeResources() {
         if (closed) return;
         closed = true;
-        store.secrets().removeListener(secretListener);
+        if (fullscreenFrame != null) {
+            fullscreenFrame.dispose();
+            fullscreenFrame = null;
+        }
+        fullscreenCell = null;
+        if (store != null) {
+            store.secrets().removeListener(secretListener);
+        } else {
+            configuredSecrets.removeListener(secretListener);
+        }
         players.shutdown();
     }
 
@@ -690,25 +840,58 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
             return s == null ? null : players.player(s.id());
         }
 
-        /** 全屏窗口与格子共用同一个播放器，关窗口不影响格子里的播放。 */
+        /** 全屏窗口与格子共用同一个播放器，非模态无边框窗口支持 Esc 或双击退出。 */
         private void openFullscreen() {
             VideoSource s = source();
             if (s == null) return;
-            JDialog dlg = new JDialog(SwingUtilities.getWindowAncestor(this),
-                    "全屏 - " + s.name(), Dialog.ModalityType.APPLICATION_MODAL);
-            dlg.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
-            VideoCell fc = new VideoCell(index, null);
-            fc.setPreferredSize(new Dimension(960, 720));
-            dlg.add(fc);
-            dlg.pack();
-            dlg.setLocationRelativeTo(null);
-            fullscreenCell = fc;
-            try {
-                dlg.setVisible(true);
-            } finally {
-                fullscreenCell = null;
-                dlg.dispose();
+            if (fullscreenFrame != null) {
+                fullscreenFrame.dispose();
             }
+            JFrame frame = new JFrame(s.name());
+            frame.setUndecorated(true);
+            frame.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+
+            VideoCell fc = new VideoCell(index, null);
+            JLabel hintLbl = Fields.caption(I18n.get("monitor.kit.video.exitFullscreen"));
+            hintLbl.setForeground(Color.LIGHT_GRAY);
+            JPanel bar = Layouts.box();
+            bar.setBackground(GRID_BG);
+            bar.setOpaque(true);
+            bar.setBorder(BorderFactory.createEmptyBorder(4, 10, 4, 10));
+            bar.add(hintLbl, BorderLayout.CENTER);
+
+            JPanel container = new JPanel(new BorderLayout());
+            container.setBackground(GRID_BG);
+            container.add(bar, BorderLayout.NORTH);
+            container.add(fc, BorderLayout.CENTER);
+            frame.setContentPane(container);
+
+            Runnable closeAction = () -> {
+                fullscreenCell = null;
+                fullscreenFrame = null;
+                frame.dispose();
+            };
+            container.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW)
+                    .put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "exitFullscreen");
+            container.getActionMap().put("exitFullscreen", new AbstractAction() {
+                @Override public void actionPerformed(ActionEvent e) { closeAction.run(); }
+            });
+            fc.addMouseListener(new MouseAdapter() {
+                @Override public void mouseClicked(MouseEvent e) {
+                    if (e.getClickCount() == 2) closeAction.run();
+                }
+            });
+            frame.addWindowListener(new WindowAdapter() {
+                @Override public void windowClosed(WindowEvent e) {
+                    fullscreenCell = null;
+                    if (fullscreenFrame == frame) fullscreenFrame = null;
+                }
+            });
+
+            fullscreenFrame = frame;
+            fullscreenCell = fc;
+            frame.setExtendedState(JFrame.MAXIMIZED_BOTH);
+            frame.setVisible(true);
         }
 
         @Override
@@ -811,9 +994,9 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
             // 状态角标（右上）：播放中为红色实况，暂停为灰色；凭据未就绪时在地址行说明
             if (running || !source.credentialsPending()) {
                 g2.setFont(UIUtils.plainFont().deriveFont(9f));
-                String badge = live ? I18n.get("tool.videomonitor.live") : I18n.get(running
-                        ? "tool.videomonitor.preview" : "tool.videomonitor.paused");
-                int bw = Math.max(38, g2.getFontMetrics().stringWidth(badge) + 8);
+                String badge = live ? I18n.get("monitor.kit.video.liveBadge") : I18n.get(running
+                        ? "monitor.kit.video.demoBadge" : "tool.videomonitor.paused");
+                int bw = Math.max(46, g2.getFontMetrics().stringWidth(badge) + 10);
                 g2.setColor(live ? new Color(210, 55, 55, 220) : new Color(90, 95, 110, 220));
                 g2.fillRoundRect(w - bw - 6, 5, bw, 14, 4, 4);
                 g2.setColor(Color.WHITE);
@@ -862,7 +1045,14 @@ public class VideoMonitorPanel extends ToolPanel implements ManagedResourceOwner
     private static class CameraInfo {
         final String name;
         final String url;
-        CameraInfo(String name, String url) { this.name = name; this.url = url; }
+        final String group;
+        final boolean custom;
+        CameraInfo(String name, String url, String group, boolean custom) {
+            this.name = name;
+            this.url = url;
+            this.group = group;
+            this.custom = custom;
+        }
         @Override public String toString() { return name; }
     }
 }

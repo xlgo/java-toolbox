@@ -179,19 +179,33 @@ public final class CronConflictDetector {
                     // 5 字段 cron 表达式
                     name = "task_" + autoId++;
                     expr = line;
-                } else if (tokens.length == 6) {
-                    // 检查第 0 个 token 是否像 cron 字段（如 0, *, */5 等以数字或星号开头）
-                    char c = tokens[0].charAt(0);
-                    if (Character.isDigit(c) || c == '*' || c == '?') {
-                        name = "task_" + autoId++;
-                        expr = line;
+                } else if (tokens.length >= 6) {
+                    char first = tokens[0].charAt(0);
+                    boolean startsLikeCron = Character.isDigit(first) || first == '*' || first == '?';
+                    if (tokens.length == 6 && startsLikeCron) {
+                        char sixth = tokens[5].charAt(0);
+                        if (Character.isDigit(sixth) || sixth == '*' || sixth == '?') {
+                            // 6 字段 cron 表达式
+                            name = "task_" + autoId++;
+                            expr = line;
+                        } else {
+                            // Linux crontab 行: 前 5 个字段是 cron，后面是命令
+                            expr = String.join(" ", Arrays.copyOf(tokens, 5));
+                            name = line.substring(expr.length()).trim();
+                        }
+                    } else if (startsLikeCron && tokens.length >= 6) {
+                        // 判断是否标准 5 字段或 6 字段 Linux crontab 行
+                        boolean sixIsCron = isCronToken(tokens[5]);
+                        int cronCount = sixIsCron && tokens.length >= 7 ? 6 : 5;
+                        expr = String.join(" ", Arrays.copyOf(tokens, cronCount));
+                        name = line.substring(expr.length()).trim();
+                        if (name.isEmpty()) {
+                            name = "task_" + autoId++;
+                        }
                     } else {
                         name = tokens[0];
                         expr = line.substring(tokens[0].length()).trim();
                     }
-                } else if (tokens.length >= 7) {
-                    name = tokens[0];
-                    expr = line.substring(tokens[0].length()).trim();
                 } else {
                     name = "task_" + autoId++;
                     expr = line;
@@ -201,6 +215,12 @@ public final class CronConflictDetector {
             list.add(new TaskSpec(name, expr));
         }
         return list;
+    }
+
+    private static boolean isCronToken(String token) {
+        if (token == null || token.isEmpty()) return false;
+        char c = token.charAt(0);
+        return Character.isDigit(c) || c == '*' || c == '?';
     }
 
     private static boolean isValidCronFieldCount(String expr) {

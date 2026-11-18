@@ -2,21 +2,25 @@ package com.aqishi.toolbox.feature.cloud.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.cloud.domain.DockerRunConverter;
+import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.ActionBar;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.*;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 /**
  * Docker Run 转 Docker Compose 转换器面板。
  */
-public class DockerComposePanel extends ToolPanel {
+public class DockerComposePanel extends ToolPanel implements ManagedResourceOwner {
 
     public DockerComposePanel() {
         super(ToolCatalog.DOCKER_CONVERT);
@@ -24,6 +28,7 @@ public class DockerComposePanel extends ToolPanel {
 
     @Override
     protected JComponent build() {
+        StatusStrip statusStrip = new StatusStrip();
         JPanel root = Layouts.page();
 
         JTextArea input = Fields.area(8, 40);
@@ -31,46 +36,77 @@ public class DockerComposePanel extends ToolPanel {
 
         JTextArea out = Fields.output(10, 40);
 
-        JButton convert = Buttons.primary("转换为 Compose");
-        JButton copy = Buttons.ghost("复制结果");
-        JButton clear = Buttons.ghost("清空");
+        JButton convert = Buttons.primary(I18n.get("devtools.run"));
+        JButton copy = Buttons.secondary(I18n.get("devtools.copy"));
+        JButton save = Buttons.secondary(I18n.get("cloud.kit.saveCompose"));
+        JButton clear = Buttons.ghost(I18n.get("devtools.clear"));
 
-        // ===== 顶部操作卡片 =====
-        // 这个工具没有可调参数，所以卡片里只放一行操作条：左侧说明支持的参数，右侧是按钮。
-        // 按钮留在顶部而不是页面中央，命令与结果才能各自占满下方的空间。
-        ActionBar bar = new ActionBar();
-        bar.left(Fields.caption("识别 --name / -p / -v / -e / --restart / --network / --privileged / -h 等常用参数"));
-        bar.right(clear);
-        bar.right(convert);
-        Card config = Card.titled("Docker Run 转 Compose");
-        config.setContent(bar);
+        Buttons.bindCopy(copy, out::getText, statusStrip);
 
-        // ===== 命令与 YAML 左右并排 =====
-        // 两侧都是等宽文本，横向分栏时窗口一变宽两边同时受益；复制动作跟着结果卡片走。
-        Card inputCard = Card.flush("输入 Docker Run 命令");
-        inputCard.setContent(Fields.scroll(input));
+        Card inputCard = Card.flush("Docker Run");
+        inputCard.addHeaderAction(clear);
+        inputCard.addHeaderAction(convert);
+        inputCard.setContent(CodeEditor.wrap(input));
+        inputCard.setFooter(Fields.caption("--name / -p / -v / -e / --restart / --network / --privileged / -h"));
 
-        Card outputCard = Card.flush("输出 Docker Compose YAML");
-        outputCard.setContent(Fields.scroll(out));
+        Card outputCard = Card.flush("Docker Compose YAML");
+        outputCard.addHeaderAction(save);
         outputCard.addHeaderAction(copy);
+        outputCard.setContent(CodeEditor.wrap(out));
 
-        root.add(config, BorderLayout.NORTH);
         root.add(Layouts.splitHorizontal(inputCard, outputCard, 0.5), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         convert.addActionListener(e -> {
             try {
                 out.setText(convertToCompose(input.getText()));
+                out.setCaretPosition(0);
+                statusStrip.success(I18n.get("devtools.done"));
             } catch (Exception ex) {
-                out.setText("转换出错：" + ex.getMessage());
+                String msg = Errors.describeRoot(ex);
+                out.setText("# " + msg);
+                statusStrip.error(msg);
             }
         });
 
-        copy.addActionListener(e -> UIUtils.copyToClipboard(out.getText()));
-        clear.addActionListener(e -> { input.setText(""); out.setText(""); });
+        save.addActionListener(e -> {
+            if (out.getText().isBlank()) return;
+            JFileChooser chooser = new JFileChooser();
+            chooser.setSelectedFile(new File("docker-compose.yml"));
+            if (chooser.showSaveDialog(getView()) != JFileChooser.APPROVE_OPTION
+                    || chooser.getSelectedFile() == null) {
+                return;
+            }
+            File target = chooser.getSelectedFile();
+            if (target.exists() && !UIUtils.confirm(getView(),
+                    I18n.get("devtools.overwrite"), I18n.get("devtools.save"))) {
+                return;
+            }
+            try {
+                Files.writeString(target.toPath(), out.getText(), StandardCharsets.UTF_8);
+                statusStrip.success(target.getAbsolutePath());
+            } catch (Exception ex) {
+                statusStrip.error(Errors.describeRoot(ex));
+            }
+        });
 
-        // 默认触发一次转换
+        clear.addActionListener(e -> {
+            input.setText("");
+            out.setText("");
+            statusStrip.clear();
+        });
+
+        KeyStroke ctrlEnter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER,
+                Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx());
+        input.getInputMap(JComponent.WHEN_FOCUSED).put(ctrlEnter, "compose.convert");
+        input.getActionMap().put("compose.convert", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                convert.doClick();
+            }
+        });
+
         convert.doClick();
-
         return root;
     }
 
@@ -83,5 +119,10 @@ public class DockerComposePanel extends ToolPanel {
             text.append("# ").append(warning).append('\n');
         }
         return text.toString();
+    }
+
+    @Override
+    public void closeResources() {
+        // 无持久后台资源需要释放
     }
 }

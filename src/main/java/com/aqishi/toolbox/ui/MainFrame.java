@@ -58,14 +58,11 @@ public class MainFrame extends JFrame {
     private void createTools() {
         toolRegistry = ToolRegistry.createDefault();
         ToolboxContext context = new ToolboxContext(vaultService, secureClipboard);
-        java.util.List<ToolPanel> registered = toolRegistry.createAll(context);
+        // 采用惰性代理列表，避免应用启动时一次性创建 80+ 重型工具面板
+        java.util.List<ToolPanel> registered = toolRegistry.createLazyAll(context);
         tools = registered.toArray(new ToolPanel[0]);
-        for (int i = 0; i < tools.length; i++) {
-            if (com.aqishi.toolbox.Main.startupProgressUpdater != null) {
-                int percent = 40 + (int) (60.0 * (i + 1) / tools.length);
-                String name = tools[i].getClass().getSimpleName().replace("Panel", "");
-                com.aqishi.toolbox.Main.startupProgressUpdater.accept(percent, "正在载入工具组件: " + name);
-            }
+        if (com.aqishi.toolbox.Main.startupProgressUpdater != null) {
+            com.aqishi.toolbox.Main.startupProgressUpdater.accept(85, I18n.get("startup.initializing"));
         }
     }
 
@@ -561,8 +558,18 @@ public class MainFrame extends JFrame {
         if (topLangLabel.getLabelFor() instanceof JComponent field) {
             field.setToolTipText(I18n.get("top.lang"));
         }
+        if (statusMemoryLabel != null) {
+            statusMemoryLabel.setToolTipText(I18n.get("status.gcTip"));
+        }
         sidebar.refreshLabels();
         sidebar.setSelectedTool(currentToolId);
+        if (tools != null) {
+            for (ToolPanel tool : tools) {
+                if (tool.isViewBuilt()) {
+                    tool.onLocaleChanged();
+                }
+            }
+        }
         updateCurrentToolLabel();
         updateStatusBar();
         revalidate();
@@ -581,6 +588,16 @@ public class MainFrame extends JFrame {
         statusJdkLabel = statusSegment();
         statusCpuLabel = statusSegment();
         statusMemoryLabel = statusSegment();
+        statusMemoryLabel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        statusMemoryLabel.setToolTipText(I18n.get("status.gcTip"));
+        statusMemoryLabel.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override
+            public void mouseClicked(java.awt.event.MouseEvent e) {
+                System.gc();
+                updateStatusBar();
+                statusReadyLabel.setText(I18n.get("status.memoryReleased"));
+            }
+        });
         statusSegments = java.util.Arrays.asList(
                 statusReadyLabel, statusJdkLabel, statusCpuLabel, statusMemoryLabel);
 

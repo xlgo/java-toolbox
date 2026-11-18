@@ -1,9 +1,17 @@
 package com.aqishi.toolbox.feature.codec.ui;
 
 import com.aqishi.toolbox.catalog.ToolCatalog;
+import com.aqishi.toolbox.ui.kit.ActionBar;
+import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.util.I18n;
 import org.w3c.dom.Document;
+import org.w3c.dom.NamedNodeMap;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
 
+import javax.swing.*;
 import javax.swing.tree.DefaultMutableTreeNode;
 import javax.swing.tree.DefaultTreeModel;
 import javax.xml.XMLConstants;
@@ -18,9 +26,11 @@ import java.io.StringReader;
 import java.io.StringWriter;
 
 /**
- * XML 格式化 / 压缩面板：支持直接在输出结果中进行行内折叠，带属性与标签语法着色。
+ * XML 格式化 / 压缩面板：自适应深浅色主题折叠树，完整保留 CDATA 与 Comment 节点，支持缩进宽度配置。
  */
 public class XmlPanel extends AbstractTreeFormatPanel {
+
+    private JComboBox<Integer> indentCombo;
 
     public XmlPanel() {
         super(ToolCatalog.XML_FORMAT);
@@ -57,15 +67,22 @@ public class XmlPanel extends AbstractTreeFormatPanel {
     }
 
     @Override
-    protected void buildTree(String xml) throws Exception {
+    protected void addExtraActions(ActionBar bar) {
+        indentCombo = Fields.combo(new Integer[]{2, 4}, 64);
+        indentCombo.addActionListener(e -> runFormatAsync(false));
+        bar.right(Layouts.wrapRow(4, 0, Fields.label(I18n.get("codec.kit.indent")), indentCombo));
+    }
+
+    @Override
+    protected DefaultMutableTreeNode buildTreeRoot(String xml) throws Exception {
         InputSource src = new InputSource(new StringReader(xml.trim()));
         Document doc = newSecureDocumentBuilder().parse(src);
-        org.w3c.dom.Element rootElement = doc.getDocumentElement();
+        return convertDomNodeToTreeNode(doc.getDocumentElement());
+    }
 
-        DefaultMutableTreeNode rootTreeNode = convertDomNodeToTreeNode(rootElement);
-        prettyTree.setModel(new DefaultTreeModel(rootTreeNode));
-
-        // 默认展开
+    @Override
+    protected void buildTree(String xml) throws Exception {
+        prettyTree.setModel(new DefaultTreeModel(buildTreeRoot(xml)));
         for (int i = 0; i < prettyTree.getRowCount(); i++) {
             prettyTree.expandRow(i);
         }
@@ -73,25 +90,24 @@ public class XmlPanel extends AbstractTreeFormatPanel {
 
     @Override
     protected String prettyText(String xml) throws Exception {
-        return format(xml, true);
+        int spaces = indentCombo != null && indentCombo.getSelectedItem() instanceof Integer val ? val : 2;
+        return format(xml, true, spaces);
     }
 
     @Override
     protected String compactText(String xml) throws Exception {
-        return format(xml, false);
+        return format(xml, false, 2);
     }
 
-    private String format(String xml, boolean pretty) throws Exception {
+    private String format(String xml, boolean pretty, int indentSpaces) throws Exception {
         if (xml == null || xml.trim().isEmpty()) return "";
-
         InputSource src = new InputSource(new StringReader(xml.trim()));
         Document document = newSecureDocumentBuilder().parse(src);
 
         Transformer transformer = newSecureTransformer();
-
         if (pretty) {
             transformer.setOutputProperty(OutputKeys.INDENT, "yes");
-            transformer.setOutputProperty("{http://xml.apache.org/xslt}indent-amount", "2");
+            transformer.setOutputProperty("{http://xml.apache.org/xslt}indent-amount", String.valueOf(indentSpaces));
         } else {
             transformer.setOutputProperty(OutputKeys.INDENT, "no");
         }
@@ -99,7 +115,6 @@ public class XmlPanel extends AbstractTreeFormatPanel {
         StringWriter writer = new StringWriter();
         transformer.transform(new DOMSource(document), new StreamResult(writer));
         String result = writer.toString();
-
         if (!pretty) {
             result = result.replaceAll(">\\s+<", "><").trim();
         }
@@ -125,46 +140,61 @@ public class XmlPanel extends AbstractTreeFormatPanel {
         return tf.newTransformer();
     }
 
-    private DefaultMutableTreeNode convertDomNodeToTreeNode(org.w3c.dom.Node node) {
-        String nodeName = node.getNodeName();
+    private DefaultMutableTreeNode convertDomNodeToTreeNode(Node node) {
+        if (node.getNodeType() == Node.COMMENT_NODE) {
+            String comment = "<html><span style='color:" + CodeTreeCellRenderer.C_MUTED
+                    + "'><i>&lt;!-- " + escapeHtml(node.getNodeValue()) + " --&gt;</i></span></html>";
+            return new DefaultMutableTreeNode(new CodeFolderNode(comment, comment));
+        }
+        if (node.getNodeType() == Node.CDATA_SECTION_NODE) {
+            String cdata = "<html><span style='color:" + CodeTreeCellRenderer.C_STR
+                    + "'>&lt;![CDATA[" + escapeHtml(node.getNodeValue()) + "]]&gt;</span></html>";
+            return new DefaultMutableTreeNode(new CodeFolderNode(cdata, cdata));
+        }
+
+        String nodeName = escapeHtml(node.getNodeName());
         StringBuilder attrsHtml = new StringBuilder();
         if (node.hasAttributes()) {
-            org.w3c.dom.NamedNodeMap attrs = node.getAttributes();
+            NamedNodeMap attrs = node.getAttributes();
             for (int i = 0; i < attrs.getLength(); i++) {
-                org.w3c.dom.Node attr = attrs.item(i);
-                attrsHtml.append(" <span style='color:#d19a66'>")
-                         .append(attr.getNodeName())
-                         .append("</span>=<span style='color:#98c311'>\"")
-                         .append(escapeHtml(attr.getNodeValue()))
-                         .append("\"</span>");
+                Node attr = attrs.item(i);
+                attrsHtml.append(" <span style='color:").append(CodeTreeCellRenderer.C_NUM).append("'>")
+                        .append(escapeHtml(attr.getNodeName()))
+                        .append("</span>=<span style='color:").append(CodeTreeCellRenderer.C_STR).append("'>\"")
+                        .append(escapeHtml(attr.getNodeValue()))
+                        .append("\"</span>");
             }
         }
 
-        // 标签开闭文本构建
-        String open = "<html><span style='color:#e06c75'><b>&lt;" + nodeName + "</b></span>" + attrsHtml + "<span style='color:#e06c75'><b>&gt;</b></span></html>";
-        String close = "<html><span style='color:#e06c75'><b>&lt;" + nodeName + "</b></span>" + attrsHtml + "<span style='color:#e06c75'><b>&gt;...&lt;/" + nodeName + "&gt;</b></span></html>";
+        String tagColor = CodeTreeCellRenderer.C_KEY;
+        String open = "<html><span style='color:" + tagColor + "'><b>&lt;" + nodeName + "</b></span>" + attrsHtml + "<span style='color:" + tagColor + "'><b>&gt;</b></span></html>";
+        String close = "<html><span style='color:" + tagColor + "'><b>&lt;" + nodeName + "</b></span>" + attrsHtml + "<span style='color:" + tagColor + "'><b>&gt;...&lt;/" + nodeName + "&gt;</b></span></html>";
 
-        org.w3c.dom.NodeList children = node.getChildNodes();
-
-        // 检查是否只包含一个纯文本子节点
-        if (children.getLength() == 1 && children.item(0).getNodeType() == org.w3c.dom.Node.TEXT_NODE) {
+        NodeList children = node.getChildNodes();
+        if (children.getLength() == 1 && children.item(0).getNodeType() == Node.TEXT_NODE) {
             String textContent = escapeHtml(children.item(0).getTextContent().trim());
-            String leafText = "<html><span style='color:#e06c75'><b>&lt;" + nodeName + "</b></span>" + attrsHtml + "<span style='color:#e06c75'><b>&gt;</b></span>"
-                    + textContent + "<span style='color:#e06c75'><b>&lt;/" + nodeName + "&gt;</b></span></html>";
+            String leafText = "<html><span style='color:" + tagColor + "'><b>&lt;" + nodeName + "</b></span>" + attrsHtml
+                    + "<span style='color:" + tagColor + "'><b>&gt;</b></span>"
+                    + textContent + "<span style='color:" + tagColor + "'><b>&lt;/" + nodeName + "&gt;</b></span></html>";
             return new DefaultMutableTreeNode(new CodeFolderNode(leafText, leafText));
         }
 
         DefaultMutableTreeNode container = new DefaultMutableTreeNode(new CodeFolderNode(open, close));
-
         for (int i = 0; i < children.getLength(); i++) {
-            org.w3c.dom.Node child = children.item(i);
-            if (child.getNodeType() == org.w3c.dom.Node.ELEMENT_NODE) {
+            Node child = children.item(i);
+            short type = child.getNodeType();
+            if (type == Node.ELEMENT_NODE || type == Node.COMMENT_NODE || type == Node.CDATA_SECTION_NODE) {
                 container.add(convertDomNodeToTreeNode(child));
+            } else if (type == Node.TEXT_NODE) {
+                String trimmed = child.getTextContent().trim();
+                if (!trimmed.isEmpty()) {
+                    String textLine = "<html><span>" + escapeHtml(trimmed) + "</span></html>";
+                    container.add(new DefaultMutableTreeNode(new CodeFolderNode(textLine, textLine)));
+                }
             }
         }
 
-        // 结束标签作为代码行塞入
-        String endText = "<html><span style='color:#e06c75'><b>&lt;/" + nodeName + "&gt;</b></span></html>";
+        String endText = "<html><span style='color:" + tagColor + "'><b>&lt;/" + nodeName + "&gt;</b></span></html>";
         container.add(new DefaultMutableTreeNode(new CodeFolderNode(endText, endText)));
         return container;
     }

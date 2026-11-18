@@ -6,21 +6,30 @@ import com.aqishi.toolbox.feature.security.domain.CertInspectorService;
 import com.aqishi.toolbox.feature.security.domain.CertUtils;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 import javax.swing.*;
 import java.awt.*;
 import java.io.File;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
 import java.util.List;
@@ -36,7 +45,8 @@ import java.util.function.Consumer;
  */
 public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwner {
 
-    private final CertInspectorService service;
+    private volatile CertInspectorService service;
+    private StatusStrip statusStrip;
 
     // Tab 1: CSR
     private JTextArea csrInputArea;
@@ -56,6 +66,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
     private byte[] currentP12Bytes;
     private JButton p12ChooseBtn;
     private JButton p12UnlockBtn;
+    private JButton p12ClearBtn;
     private JButton p12ExportCertBtn;
     private JButton p12ExportKeyBtn;
     private final AtomicReference<SwingWorker<?, ?>> p12Worker = new AtomicReference<>();
@@ -64,6 +75,8 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
     private JTextArea chainInputArea;
     private JTextArea chainLogArea;
     private JLabel chainStatusLabel;
+    private JTextField chainHostField;
+    private JButton chainFetchBtn;
     private JButton chainValidateBtn;
     private JButton chainSampleBtn;
     private JButton chainFileBtn;
@@ -71,7 +84,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
     private final AtomicReference<SwingWorker<?, ?>> chainWorker = new AtomicReference<>();
 
     public CertInspectorPanel() {
-        this(ToolCatalog.CERT_INSPECTOR, new CertInspectorService());
+        super(ToolCatalog.CERT_INSPECTOR);
     }
 
     public CertInspectorPanel(CertInspectorService service) {
@@ -83,9 +96,24 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
         this.service = Objects.requireNonNull(service, "service");
     }
 
+    private CertInspectorService getService() {
+        CertInspectorService current = service;
+        if (current == null) {
+            synchronized (this) {
+                current = service;
+                if (current == null) {
+                    current = new CertInspectorService();
+                    service = current;
+                }
+            }
+        }
+        return current;
+    }
+
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
         JTabbedPane mainTabs = new JTabbedPane();
 
         mainTabs.addTab(I18n.get("tool.certinspector.tab.csr", "CSR 签名请求解析"), buildCsrTab());
@@ -93,6 +121,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
         mainTabs.addTab(I18n.get("tool.certinspector.tab.chain", "证书链完整性诊断"), buildChainTab());
 
         root.add(mainTabs, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         return root;
     }
 
@@ -106,6 +135,8 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
 
         csrInputArea = Fields.area(8, 30);
         csrInputArea.putClientProperty("JTextField.placeholderText", "粘贴 -----BEGIN CERTIFICATE REQUEST----- 格式的 CSR 文本");
+        CodeEditor csrInputEditor = CodeEditor.wrap(csrInputArea, false)
+                .enableFileDrop(1_000_000, statusStrip::error);
 
         csrParseBtn = Buttons.primary(I18n.get("tool.certinspector.btn.parseCsr", "解析 CSR"));
         csrSampleBtn = Buttons.secondary("加载示例 CSR");
@@ -121,24 +152,20 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
             setInputControlsEnabled(true, new JComponent[]{csrInputArea});
             csrInputArea.setText("");
             csrResultArea.setText("");
+            statusStrip.clear();
         });
 
-        JPanel btnBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, Tokens.SPACE_SM, 0));
-        btnBar.setOpaque(false);
-        btnBar.add(csrParseBtn);
-        btnBar.add(csrSampleBtn);
-        btnBar.add(csrFileBtn);
-        btnBar.add(csrClearBtn);
+        JPanel btnBar = Layouts.wrapRow(Tokens.SPACE_SM, 0, csrParseBtn, csrSampleBtn, csrFileBtn, csrClearBtn);
 
         Card inputCard = Card.titled(I18n.get("tool.certinspector.card.csrInput", "CSR 文本内容"));
         JPanel inputBody = Layouts.box(0, Tokens.SPACE_SM);
-        inputBody.add(Fields.scroll(csrInputArea), BorderLayout.CENTER);
+        inputBody.add(csrInputEditor, BorderLayout.CENTER);
         inputBody.add(btnBar, BorderLayout.SOUTH);
         inputCard.setContent(inputBody);
 
         csrResultArea = Fields.output(10, 30);
         Card resultCard = Card.flush(I18n.get("tool.certinspector.card.csrResult", "CSR 解析详情与自签名校验"));
-        resultCard.setContent(Fields.scroll(csrResultArea));
+        resultCard.setContent(CodeEditor.wrap(csrResultArea, false));
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT);
         split.setResizeWeight(0.45);
@@ -157,7 +184,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
             return;
         }
         runBackgroundWithInputs(csrWorker, csrButtons(), new JComponent[]{csrInputArea},
-                () -> service.parseCsr(pem),
+                () -> getService().parseCsr(pem),
                 info -> csrResultArea.setText(formatCsrInfo(info)),
                 error -> UIUtils.error(getView(), "解析 CSR 失败: " + Errors.describeRoot(error)));
     }
@@ -218,7 +245,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
             File file = chooser.getSelectedFile();
             runBackgroundWithInputs(csrWorker, csrButtons(), new JComponent[]{csrInputArea}, () -> {
                         String pem = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-                        return new CsrLoadResult(pem, service.parseCsr(pem.trim()));
+                        return new CsrLoadResult(pem, getService().parseCsr(pem.trim()));
                     },
                     result -> {
                         csrInputArea.setText(result.pem);
@@ -238,22 +265,34 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
 
         p12FileField = Fields.mono("");
         p12FileField.setEditable(false);
+        DropZones.installSingleFileDrop(p12FileField, this::loadPkcs12Path);
+
         p12ChooseBtn = Buttons.secondary("选择文件...");
         p12ChooseBtn.addActionListener(e -> choosePkcs12File());
 
         p12PasswordField = Fields.password();
+        p12PasswordField.addActionListener(e -> inspectPkcs12());
+        char p12DefaultEcho = p12PasswordField.getEchoChar();
+        JToggleButton showP12PwdBtn = new JToggleButton(WorkbenchIcons.eye(false));
+        showP12PwdBtn.setToolTipText(I18n.get("security.webhook.showSecret"));
+        showP12PwdBtn.addActionListener(e ->
+                p12PasswordField.setEchoChar(showP12PwdBtn.isSelected() ? (char) 0 : p12DefaultEcho));
+
         p12UnlockBtn = Buttons.primary("解锁并检查");
         p12UnlockBtn.addActionListener(e -> inspectPkcs12());
+        p12ClearBtn = Buttons.ghost(I18n.get("kit.workbench.clear"), WorkbenchIcons.clear());
+        p12ClearBtn.addActionListener(e -> clearPkcs12State());
 
         JPanel fileRow = new JPanel(new BorderLayout(Tokens.SPACE_SM, 0));
         fileRow.setOpaque(false);
         fileRow.add(p12FileField, BorderLayout.CENTER);
         fileRow.add(p12ChooseBtn, BorderLayout.EAST);
 
+        JPanel pwdActions = Layouts.wrapRow(Tokens.SPACE_XS, 0, showP12PwdBtn, p12UnlockBtn, p12ClearBtn);
         JPanel pwdRow = new JPanel(new BorderLayout(Tokens.SPACE_SM, 0));
         pwdRow.setOpaque(false);
         pwdRow.add(p12PasswordField, BorderLayout.CENTER);
-        pwdRow.add(p12UnlockBtn, BorderLayout.EAST);
+        pwdRow.add(pwdActions, BorderLayout.EAST);
 
         FormGrid configGrid = new FormGrid();
         configGrid.row("PKCS#12 文件", fileRow);
@@ -261,6 +300,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
 
         Card topCard = Card.titled("密钥库文件选择");
         topCard.setContent(configGrid);
+        DropZones.installSingleFileDrop(topCard, this::loadPkcs12Path);
 
         // 下方：左侧别名列表，右侧条目详情
         JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT);
@@ -304,17 +344,42 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
         JFileChooser chooser = new JFileChooser();
         chooser.setDialogTitle("选择 PKCS#12 文件 (.p12 / .pfx)");
         if (chooser.showOpenDialog(getView()) == JFileChooser.APPROVE_OPTION) {
-            File file = chooser.getSelectedFile();
-            runBackgroundWithInputs(p12Worker, p12Buttons(), new JComponent[]{p12PasswordField},
-                    () -> Files.readAllBytes(file.toPath()),
-                    bytes -> {
-                        p12FileField.setText(file.getAbsolutePath());
-                        currentP12Bytes = bytes;
-                        p12ListModel.clear();
-                        p12DetailArea.setText("");
-                    },
-                    error -> UIUtils.error(getView(), "读取失败: " + Errors.describeRoot(error)));
+            loadPkcs12Path(chooser.getSelectedFile().toPath());
         }
+    }
+
+    private void loadPkcs12Path(java.nio.file.Path path) {
+        if (path == null) {
+            return;
+        }
+        runBackgroundWithInputs(p12Worker, p12Buttons(), new JComponent[]{p12PasswordField},
+                () -> Files.readAllBytes(path),
+                bytes -> {
+                    p12FileField.setText(path.toAbsolutePath().toString());
+                    if (currentP12Bytes != null) {
+                        Arrays.fill(currentP12Bytes, (byte) 0);
+                    }
+                    currentP12Bytes = bytes;
+                    p12ListModel.clear();
+                    p12DetailArea.setText("");
+                    statusStrip.success(path.getFileName().toString());
+                },
+                error -> UIUtils.error(getView(), "读取失败: " + Errors.describeRoot(error)));
+    }
+
+    private void clearPkcs12State() {
+        cancelWorker(p12Worker);
+        if (currentP12Bytes != null) {
+            Arrays.fill(currentP12Bytes, (byte) 0);
+            currentP12Bytes = null;
+        }
+        char[] pwd = p12PasswordField.getPassword();
+        Arrays.fill(pwd, '\0');
+        p12PasswordField.setText("");
+        p12FileField.setText("");
+        p12ListModel.clear();
+        p12DetailArea.setText("");
+        statusStrip.info(I18n.get("security.inspect.p12Cleared"));
     }
 
     private void inspectPkcs12() {
@@ -325,7 +390,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
         char[] password = p12PasswordField.getPassword();
         byte[] p12Bytes = currentP12Bytes;
         runBackgroundWithInputs(p12Worker, p12Buttons(), new JComponent[]{p12PasswordField}, () -> {
-                    return service.inspectPkcs12(p12Bytes, password);
+                    return getService().inspectPkcs12(p12Bytes, password);
                 },
                 entries -> {
                     p12ListModel.clear();
@@ -403,11 +468,19 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
 
         chainInputArea = Fields.area(8, 30);
         chainInputArea.putClientProperty("JTextField.placeholderText", "粘贴包含多张证书的 PEM 文本（顺序任意，支持 Leaf + Intermediate + Root CA）");
+        CodeEditor chainInputEditor = CodeEditor.wrap(chainInputArea, false)
+                .enableFileDrop(1_000_000, statusStrip::error);
 
-        chainValidateBtn = Buttons.primary("执行证书链诊断");
+        chainHostField = Fields.mono("");
+        chainHostField.putClientProperty("JTextField.placeholderText", I18n.get("security.inspect.hostPlaceholder"));
+        chainHostField.addActionListener(e -> fetchRemoteChain());
+        chainFetchBtn = Buttons.secondary(I18n.get("security.inspect.fetchOnline"), WorkbenchIcons.download());
+        chainFetchBtn.addActionListener(e -> fetchRemoteChain());
+
+        chainValidateBtn = Buttons.primary("执行证书链诊断", WorkbenchIcons.play());
         chainSampleBtn = Buttons.secondary("生成测试自签链");
         chainFileBtn = Buttons.ghost("从文件加载...");
-        chainClearBtn = Buttons.ghost("清空");
+        chainClearBtn = Buttons.ghost("清空", WorkbenchIcons.clear());
 
         chainValidateBtn.addActionListener(e -> validateChain());
         chainSampleBtn.addActionListener(e -> generateSampleChain());
@@ -419,18 +492,21 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
             chainInputArea.setText("");
             chainLogArea.setText("");
             chainStatusLabel.setText("状态：就绪");
+            statusStrip.clear();
         });
 
-        JPanel btnBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, Tokens.SPACE_SM, 0));
-        btnBar.setOpaque(false);
-        btnBar.add(chainValidateBtn);
-        btnBar.add(chainSampleBtn);
-        btnBar.add(chainFileBtn);
-        btnBar.add(chainClearBtn);
+        JPanel onlineRow = Layouts.box(Tokens.SPACE_SM, 0);
+        onlineRow.add(Fields.label(I18n.get("security.inspect.onlineTitle")), BorderLayout.WEST);
+        onlineRow.add(chainHostField, BorderLayout.CENTER);
+        onlineRow.add(chainFetchBtn, BorderLayout.EAST);
+
+        JPanel btnBar = Layouts.wrapRow(Tokens.SPACE_SM, 0,
+                chainValidateBtn, chainSampleBtn, chainFileBtn, chainClearBtn);
 
         Card inputCard = Card.titled("输入多级证书 (PEM 格式)");
         JPanel inputBody = Layouts.box(0, Tokens.SPACE_SM);
-        inputBody.add(Fields.scroll(chainInputArea), BorderLayout.CENTER);
+        inputBody.add(onlineRow, BorderLayout.NORTH);
+        inputBody.add(chainInputEditor, BorderLayout.CENTER);
         inputBody.add(btnBar, BorderLayout.SOUTH);
         inputCard.setContent(inputBody);
 
@@ -440,7 +516,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
         JPanel resultBody = new JPanel(new BorderLayout(0, Tokens.SPACE_XS));
         resultBody.setOpaque(false);
         resultBody.add(chainStatusLabel, BorderLayout.NORTH);
-        resultBody.add(Fields.scroll(chainLogArea), BorderLayout.CENTER);
+        resultBody.add(CodeEditor.wrap(chainLogArea, false), BorderLayout.CENTER);
         resultCard.setContent(resultBody);
 
         JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT);
@@ -453,6 +529,45 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
         return panel;
     }
 
+    private void fetchRemoteChain() {
+        String raw = chainHostField.getText().trim();
+        if (raw.isEmpty()) {
+            statusStrip.warn(I18n.get("security.inspect.hostPlaceholder"));
+            return;
+        }
+        statusStrip.info(I18n.get("security.inspect.fetching"));
+        runBackgroundWithInputs(chainWorker, chainButtons(), new JComponent[]{chainHostField, chainInputArea}, () -> {
+                    String hostPort = raw.replaceFirst("^https?://", "").replaceFirst("/.*$", "");
+                    int colon = hostPort.lastIndexOf(':');
+                    String host = colon > 0 ? hostPort.substring(0, colon) : hostPort;
+                    int port = colon > 0 ? Integer.parseInt(hostPort.substring(colon + 1)) : 443;
+                    SSLSocketFactory factory = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                    try (SSLSocket socket = (SSLSocket) factory.createSocket()) {
+                        socket.connect(new InetSocketAddress(host, port), 8000);
+                        socket.setSoTimeout(8000);
+                        socket.startHandshake();
+                        SSLSession session = socket.getSession();
+                        Certificate[] certs = session.getPeerCertificates();
+                        StringBuilder pem = new StringBuilder();
+                        for (Certificate cert : certs) {
+                            if (cert instanceof X509Certificate x509) {
+                                if (!pem.isEmpty()) pem.append('\n');
+                                pem.append(CertUtils.toPem(x509));
+                            }
+                        }
+                        String fullPem = pem.toString();
+                        return new ChainLoadResult(fullPem, getService().validateCertificateChainFromPem(fullPem));
+                    }
+                },
+                result -> {
+                    chainInputArea.setText(result.pem);
+                    showChainResult(result.validation);
+                    statusStrip.success(I18n.get("security.inspect.fetchSuccess",
+                            String.valueOf(result.validation.getSortedChain().size()), raw));
+                },
+                error -> statusStrip.error(Errors.describeRoot(error)));
+    }
+
     private void validateChain() {
         String pem = chainInputArea.getText().trim();
         if (pem.isEmpty()) {
@@ -460,7 +575,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
             return;
         }
         runBackgroundWithInputs(chainWorker, chainButtons(), new JComponent[]{chainInputArea},
-                () -> service.validateCertificateChainFromPem(pem),
+                () -> getService().validateCertificateChainFromPem(pem),
                 this::showChainResult,
                 error -> showChainError(Errors.describeRoot(error)));
     }
@@ -476,7 +591,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
                             "RSA 2048", "demo.local", "JavaToolbox", "App", "Beijing", "Beijing", "CN",
                             "demo.local,localhost,127.0.0.1", 2);
                     String pem = leafRes.getCertificatePem() + "\n" + rootRes.getCertificatePem();
-                    return new ChainLoadResult(pem, service.validateCertificateChainFromPem(pem));
+                    return new ChainLoadResult(pem, getService().validateCertificateChainFromPem(pem));
                 },
                 result -> {
                     chainInputArea.setText(result.pem);
@@ -493,7 +608,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
             File file = chooser.getSelectedFile();
             runBackgroundWithInputs(chainWorker, chainButtons(), new JComponent[]{chainInputArea}, () -> {
                         String pem = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-                        return new ChainLoadResult(pem, service.validateCertificateChainFromPem(pem.trim()));
+                        return new ChainLoadResult(pem, getService().validateCertificateChainFromPem(pem.trim()));
                     },
                     result -> {
                         chainInputArea.setText(result.pem);
@@ -529,7 +644,7 @@ public class CertInspectorPanel extends ToolPanel implements ManagedResourceOwne
     }
 
     private JButton[] chainButtons() {
-        return new JButton[]{chainValidateBtn, chainSampleBtn, chainFileBtn};
+        return new JButton[]{chainValidateBtn, chainSampleBtn, chainFileBtn, chainFetchBtn};
     }
 
     private <T> void runBackground(AtomicReference<SwingWorker<?, ?>> currentWorker,

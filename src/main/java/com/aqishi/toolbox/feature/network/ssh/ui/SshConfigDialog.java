@@ -1,68 +1,69 @@
 package com.aqishi.toolbox.feature.network.ssh.ui;
 
-import com.aqishi.toolbox.util.UIUtils;
-import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.infra.secrets.SecretPrompter;
-import com.aqishi.toolbox.infra.secrets.SecretStore;
-import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
-import com.aqishi.toolbox.ui.secrets.SwingSecretPrompter;
-
 import com.aqishi.toolbox.feature.network.ssh.domain.SshConnectionConfig;
 import com.aqishi.toolbox.feature.network.ssh.domain.SshSecurityUtils;
+import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.infra.SshSessionInstance;
+import com.aqishi.toolbox.infra.secrets.SecretPrompter;
+import com.aqishi.toolbox.infra.secrets.SecretStore;
 import com.aqishi.toolbox.ui.kit.Buttons;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
+import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.secrets.SwingSecretPrompter;
+import com.aqishi.toolbox.util.I18n;
+import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.File;
-import com.aqishi.toolbox.feature.network.ssh.domain.SshConnectionConfig;
-import com.aqishi.toolbox.feature.network.ssh.domain.SshSecurityUtils;
-import com.aqishi.toolbox.feature.network.ssh.infra.SshSessionInstance;
 
 /**
- * SSH 服务器连接配置编辑对话框
+ * SSH 服务器连接配置编辑对话框：按私钥来源动态显隐输入区，并以可取消的后台任务执行连接测试。
  */
 public class SshConfigDialog extends JDialog {
 
     private final SshConnectionConfig config;
     private boolean saved = false;
 
-    private JTextField nameField;
-    private JTextField groupField;
-    private JTextField hostField;
-    private JSpinner portSpinner;
-    private JTextField usernameField;
+    private final JTextField nameField;
+    private final JTextField groupField;
+    private final JTextField hostField;
+    private final JSpinner portSpinner;
+    private final JTextField usernameField;
 
-    private JComboBox<SshConnectionConfig.AuthType> authTypeCombo;
+    private final JComboBox<SshConnectionConfig.AuthType> authTypeCombo;
+    private final JPasswordField passwordField;
 
-    // 密码认证面板组件
-    private JPanel passwordPanel;
-    private JPasswordField passwordField;
+    private final JPanel keyPanel;
+    private final JComboBox<SshConnectionConfig.KeySource> keySourceCombo;
+    private final JTextField keyPathField;
+    private final JTextArea keyContentArea;
+    private final JPasswordField passphraseField;
 
-    // 私钥认证面板组件
-    private JPanel keyPanel;
-    private JComboBox<SshConnectionConfig.KeySource> keySourceCombo;
-    private JTextField keyPathField;
-    private JButton browseKeyBtn;
-    private JTextArea keyContentArea;
-    private JPasswordField passphraseField;
+    private final JSpinner timeoutSpinner;
+    private final JSpinner keepAliveSpinner;
+    private final JCheckBox autoReconnectCheck;
+    private final JTextArea remarksArea;
 
-    // 高级连接参数
-    private JSpinner timeoutSpinner;
-    private JSpinner keepAliveSpinner;
-    private JCheckBox autoReconnectCheck;
-    private JTextArea remarksArea;
+    private final JButton testBtn;
+    private final StatusStrip statusStrip;
+    private volatile SwingWorker<Boolean, Void> testWorker;
+    private volatile SshSessionInstance activeTestSession;
 
     public SshConfigDialog(Window owner, SshConnectionConfig existingConfig) {
-        super(owner, existingConfig == null ? "新增 SSH 服务器" : "编辑 SSH 服务器", ModalityType.APPLICATION_MODAL);
+        super(owner, I18n.get(existingConfig == null ? "tool.ssh.dialog.addTitle" : "tool.ssh.dialog.editTitle"),
+                ModalityType.APPLICATION_MODAL);
         this.config = existingConfig != null ? existingConfig.clone() : new SshConnectionConfig();
 
-        setSize(540, 680);
+        setSize(560, 680);
         setLocationRelativeTo(owner);
-        setLayout(new BorderLayout(10, 10));
+        setLayout(new BorderLayout(Tokens.SPACE_SM, Tokens.SPACE_SM));
 
         JTabbedPane tabbedPane = new JTabbedPane();
         tabbedPane.setFont(Tokens.fontSectionTitle());
@@ -72,57 +73,52 @@ public class SshConfigDialog extends JDialog {
         basicPanel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
         FormGrid form = new FormGrid();
-
         nameField = Fields.text(config.getName());
         groupField = Fields.text(config.getGroup());
         hostField = Fields.text(config.getHost());
-
-        portSpinner = new JSpinner(new SpinnerNumberModel(config.getPort(), 1, 65535, 1));
+        portSpinner = Fields.spinner(config.getPort(), 1, 65535, 1);
         usernameField = Fields.text(config.getUsername());
 
-        form.row("连接名称:", nameField);
-        form.row("分组名称:", groupField);
-        form.row("服务器地址(IP/Host):", hostField);
-        form.row("端口号:", portSpinner);
-        form.row("登录用户名:", usernameField);
+        form.row(I18n.get("tool.ssh.field.name"), nameField);
+        form.row(I18n.get("tool.ssh.field.group"), groupField);
+        form.row(I18n.get("tool.ssh.field.host"), hostField);
+        form.rowCompact(I18n.get("tool.ssh.field.port"), portSpinner);
+        form.row(I18n.get("tool.ssh.field.user"), usernameField);
 
         authTypeCombo = new JComboBox<>(SshConnectionConfig.AuthType.values());
         authTypeCombo.setSelectedItem(config.getAuthType());
-        form.row("认证方式:", authTypeCombo);
+        form.row(I18n.get("tool.ssh.field.auth"), authTypeCombo);
 
-        // 密码认证面板
-        passwordPanel = new JPanel(new BorderLayout(4, 4));
+        JPanel passwordPanel = new JPanel(new BorderLayout(4, 4));
         passwordField = Fields.password();
         passwordField.setText(config.resolvedPassword());
-        // CardLayout 的另一页包含私钥文本区，若直接放到 CENTER，JTextField 会被拉伸成大块空白。
         passwordPanel.add(passwordField, BorderLayout.NORTH);
 
-        // 私钥认证面板
         keyPanel = new JPanel();
         keyPanel.setLayout(new BoxLayout(keyPanel, BoxLayout.Y_AXIS));
 
-        JPanel keySourceBox = new JPanel(new BorderLayout(4, 4));
+        JPanel keySourceBox = new JPanel(new BorderLayout(Tokens.SPACE_XS, 0));
         keySourceCombo = new JComboBox<>(SshConnectionConfig.KeySource.values());
         keySourceCombo.setSelectedItem(config.getKeySource());
-        keySourceBox.add(new JLabel("私钥来源: "), BorderLayout.WEST);
+        keySourceBox.add(Fields.caption(I18n.get("tool.ssh.field.keySource")), BorderLayout.WEST);
         keySourceBox.add(keySourceCombo, BorderLayout.CENTER);
 
-        JPanel keyPathBox = new JPanel(new BorderLayout(4, 4));
+        JPanel keyPathBox = new JPanel(new BorderLayout(Tokens.SPACE_XS, 0));
         keyPathField = Fields.text(config.getKeyPath());
-        browseKeyBtn = Buttons.secondary("浏览...");
+        JButton browseKeyBtn = Buttons.secondary(I18n.get("tool.ssh.btn.browse"));
         browseKeyBtn.addActionListener(e -> chooseKeyFile());
         keyPathBox.add(keyPathField, BorderLayout.CENTER);
         keyPathBox.add(browseKeyBtn, BorderLayout.EAST);
 
-        keyContentArea = new JTextArea(4, 30);
+        keyContentArea = Fields.area(4, 30);
         keyContentArea.setFont(Tokens.fontMono());
         keyContentArea.setText(config.getKeyContent());
-        JScrollPane keyScroll = new JScrollPane(keyContentArea);
+        JComponent keyScroll = CodeEditor.wrap(keyContentArea);
 
-        JPanel passphraseBox = new JPanel(new BorderLayout(4, 4));
+        JPanel passphraseBox = new JPanel(new BorderLayout(Tokens.SPACE_XS, 0));
         passphraseField = Fields.password();
         passphraseField.setText(config.resolvedPassphrase());
-        passphraseBox.add(new JLabel("私钥口令(Passphrase): "), BorderLayout.WEST);
+        passphraseBox.add(Fields.caption(I18n.get("tool.ssh.field.passphrase")), BorderLayout.WEST);
         passphraseBox.add(passphraseField, BorderLayout.CENTER);
 
         keyPanel.add(keySourceBox);
@@ -133,10 +129,19 @@ public class SshConfigDialog extends JDialog {
         keyPanel.add(Box.createVerticalStrut(6));
         keyPanel.add(passphraseBox);
 
+        Runnable syncKeySource = () -> {
+            boolean useFile = keySourceCombo.getSelectedItem() != SshConnectionConfig.KeySource.TEXT_CONTENT;
+            keyPathBox.setVisible(useFile);
+            keyScroll.setVisible(!useFile);
+            keyPanel.revalidate();
+            keyPanel.repaint();
+        };
+        keySourceCombo.addActionListener(e -> syncKeySource.run());
+        syncKeySource.run();
+
         JPanel authCard = new JPanel(new CardLayout());
         authCard.add(passwordPanel, "PASSWORD");
         authCard.add(keyPanel, "PRIVATE_KEY");
-
         CardLayout cardLayout = (CardLayout) authCard.getLayout();
         authTypeCombo.addActionListener(e -> {
             SshConnectionConfig.AuthType sel = (SshConnectionConfig.AuthType) authTypeCombo.getSelectedItem();
@@ -144,179 +149,192 @@ public class SshConfigDialog extends JDialog {
         });
         cardLayout.show(authCard, config.getAuthType() == SshConnectionConfig.AuthType.PASSWORD ? "PASSWORD" : "PRIVATE_KEY");
 
-        form.row("身份凭据:", authCard);
-
-        basicPanel.add(form, BorderLayout.CENTER);
-        tabbedPane.addTab("基本配置", basicPanel);
+        form.row(I18n.get("tool.ssh.field.credentials"), authCard);
+        basicPanel.add(Fields.scrollVertical(form), BorderLayout.CENTER);
+        tabbedPane.addTab(I18n.get("tool.ssh.tab.basic"), basicPanel);
 
         // 2. 高级参数配置页
         JPanel advPanel = new JPanel(new BorderLayout());
         advPanel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
         FormGrid advForm = new FormGrid();
-
-        timeoutSpinner = new JSpinner(new SpinnerNumberModel(config.getConnectTimeoutMs() / 1000, 1, 120, 1));
-        keepAliveSpinner = new JSpinner(new SpinnerNumberModel(config.getKeepAliveSec(), 0, 300, 5));
-        autoReconnectCheck = new JCheckBox("连接断开时自动重连", config.isAutoReconnect());
-
-        remarksArea = new JTextArea(4, 30);
+        timeoutSpinner = Fields.spinner(config.getConnectTimeoutMs() / 1000, 1, 120, 1);
+        keepAliveSpinner = Fields.spinner(config.getKeepAliveSec(), 0, 300, 5);
+        autoReconnectCheck = new JCheckBox(I18n.get("tool.ssh.field.autoReconnect"), config.isAutoReconnect());
+        remarksArea = Fields.area(4, 30);
         remarksArea.setText(config.getRemarks());
 
-        advForm.row("连接超时(秒):", timeoutSpinner);
-        advForm.row("心跳保活(秒):", keepAliveSpinner);
-        advForm.row("重连设置:", autoReconnectCheck);
-        advForm.row("备注说明:", new JScrollPane(remarksArea));
+        advForm.rowCompact(I18n.get("tool.ssh.field.timeoutSec"), timeoutSpinner);
+        advForm.rowCompact(I18n.get("tool.ssh.field.keepAliveSec"), keepAliveSpinner);
+        advForm.row(I18n.get("tool.ssh.field.reconnect"), autoReconnectCheck);
+        advForm.row(I18n.get("tool.ssh.field.remarks"), Fields.scroll(remarksArea));
 
         advPanel.add(advForm, BorderLayout.CENTER);
-        tabbedPane.addTab("高级参数", advPanel);
+        tabbedPane.addTab(I18n.get("tool.ssh.tab.advanced"), advPanel);
 
         add(tabbedPane, BorderLayout.CENTER);
 
-        // 3. 底部按钮栏
-        JPanel bottomBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 8));
-        JButton testBtn = Buttons.secondary("测试连接");
-        testBtn.addActionListener(e -> testConnection());
-
-        JButton cancelBtn = Buttons.secondary("取消");
-        cancelBtn.addActionListener(e -> dispose());
-
-        JButton saveBtn = Buttons.primary("保存配置");
+        // 3. 底部状态条与操作栏
+        statusStrip = new StatusStrip();
+        testBtn = Buttons.secondary(I18n.get("tool.ssh.btn.testConn"));
+        testBtn.addActionListener(e -> toggleTestConnection());
+        JButton cancelBtn = Buttons.secondary(I18n.get("tool.ssh.btn.cancel"));
+        cancelBtn.addActionListener(e -> cancelAndDispose());
+        JButton saveBtn = Buttons.primary(I18n.get("tool.ssh.btn.save"));
         saveBtn.addActionListener(e -> saveConfig());
 
-        bottomBar.add(testBtn);
-        bottomBar.add(cancelBtn);
-        bottomBar.add(saveBtn);
-        add(bottomBar, BorderLayout.SOUTH);
+        JPanel actionRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS, testBtn, cancelBtn, saveBtn);
+        JPanel bottomWrap = Layouts.box(0, Tokens.SPACE_XS);
+        bottomWrap.setBorder(BorderFactory.createEmptyBorder(0, Tokens.SPACE_MD, Tokens.SPACE_SM, Tokens.SPACE_MD));
+        bottomWrap.add(statusStrip, BorderLayout.NORTH);
+        bottomWrap.add(actionRow, BorderLayout.EAST);
+        add(bottomWrap, BorderLayout.SOUTH);
+
+        setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                cancelTest();
+            }
+        });
     }
 
     private void chooseKeyFile() {
         JFileChooser chooser = new JFileChooser();
-        chooser.setDialogTitle("选择 SSH 私钥文件");
+        chooser.setDialogTitle(I18n.get("tool.ssh.chooseKey.title"));
         if (keyPathField.getText() != null && !keyPathField.getText().trim().isEmpty()) {
             chooser.setSelectedFile(new File(keyPathField.getText().trim()));
         }
-        int res = chooser.showOpenDialog(this);
-        if (res == JFileChooser.APPROVE_OPTION && chooser.getSelectedFile() != null) {
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION && chooser.getSelectedFile() != null) {
             keyPathField.setText(chooser.getSelectedFile().getAbsolutePath());
         }
     }
 
     private SshConnectionConfig buildFromForm() {
         SshConnectionConfig current = config.clone();
-        current.setName(nameField.getText().trim());
-        current.setGroup(groupField.getText().trim());
-        current.setHost(hostField.getText().trim());
-        current.setPort((Integer) portSpinner.getValue());
-        current.setUsername(usernameField.getText().trim());
-
-        SshConnectionConfig.AuthType authType = (SshConnectionConfig.AuthType) authTypeCombo.getSelectedItem();
-        current.setAuthType(authType);
-
-        if (authType == SshConnectionConfig.AuthType.PASSWORD) {
-            String pass = new String(passwordField.getPassword());
-            current.setEncryptedPassword(SshSecurityUtils.encrypt(pass));
-        } else {
-            current.setKeySource((SshConnectionConfig.KeySource) keySourceCombo.getSelectedItem());
-            current.setKeyPath(keyPathField.getText().trim());
-            current.setKeyContent(keyContentArea.getText().trim());
-            String pass = new String(passphraseField.getPassword());
-            current.setEncryptedPassphrase(SshSecurityUtils.encrypt(pass));
-        }
-
-        current.setConnectTimeoutMs(((Number) timeoutSpinner.getValue()).intValue() * 1000);
-        current.setKeepAliveSec(((Number) keepAliveSpinner.getValue()).intValue());
-        current.setAutoReconnect(autoReconnectCheck.isSelected());
-        current.setRemarks(remarksArea.getText());
-
+        applyFormTo(current);
         return current;
     }
 
-    private void testConnection() {
-        SshConnectionConfig cfg = buildFromForm();
-        if (cfg.getHost() == null || cfg.getHost().isEmpty()) {
-            UIUtils.warn(this, "请输入服务器地址 (Host)", "提示");
+    private void applyFormTo(SshConnectionConfig target) {
+        target.setName(nameField.getText().trim());
+        target.setGroup(groupField.getText().trim());
+        target.setHost(hostField.getText().trim());
+        target.setPort((Integer) portSpinner.getValue());
+        target.setUsername(usernameField.getText().trim());
+
+        SshConnectionConfig.AuthType authType = (SshConnectionConfig.AuthType) authTypeCombo.getSelectedItem();
+        target.setAuthType(authType);
+        if (authType == SshConnectionConfig.AuthType.PASSWORD) {
+            target.setEncryptedPassword(SshSecurityUtils.encrypt(new String(passwordField.getPassword())));
+        } else {
+            target.setKeySource((SshConnectionConfig.KeySource) keySourceCombo.getSelectedItem());
+            target.setKeyPath(keyPathField.getText().trim());
+            target.setKeyContent(keyContentArea.getText().trim());
+            target.setEncryptedPassphrase(SshSecurityUtils.encrypt(new String(passphraseField.getPassword())));
+        }
+        target.setConnectTimeoutMs(((Number) timeoutSpinner.getValue()).intValue() * 1000);
+        target.setKeepAliveSec(((Number) keepAliveSpinner.getValue()).intValue());
+        target.setAutoReconnect(autoReconnectCheck.isSelected());
+        target.setRemarks(remarksArea.getText());
+    }
+
+    private void toggleTestConnection() {
+        if (testWorker != null && !testWorker.isDone()) {
+            cancelTest();
+            statusStrip.warn(I18n.get("tool.ssh.testCancelled"));
             return;
         }
+        SshConnectionConfig cfg = buildFromForm();
+        if (cfg.getHost() == null || cfg.getHost().isEmpty()) {
+            statusStrip.warn(I18n.get("tool.ssh.warn.hostRequired"));
+            return;
+        }
+        testBtn.setText(I18n.get("network.kit.cancel"));
+        statusStrip.info(I18n.get("tool.ssh.testing"));
 
-        JDialog loadingDialog = new JDialog(this, "测试连接中...", true);
-        loadingDialog.setLayout(new FlowLayout(FlowLayout.CENTER, 20, 20));
-        loadingDialog.add(new JLabel("正在建立 SSH 连接，请稍候..."));
-        loadingDialog.setSize(300, 100);
-        loadingDialog.setLocationRelativeTo(this);
+        SwingWorker<Boolean, Void> worker = new SwingWorker<>() {
+            private String errorMessage;
 
-        new Thread(() -> {
-            SshSessionInstance session = SshSessionInstance.forConnectionTest(
-                    cfg, SshHostKeyPrompts.dialogs(SshConfigDialog.this));
-            boolean ok;
-            try {
-                ok = session.connectSync();
-            } finally {
-                session.close();
+            @Override
+            protected Boolean doInBackground() {
+                SshSessionInstance session = SshSessionInstance.forConnectionTest(
+                        cfg, SshHostKeyPrompts.dialogs(SshConfigDialog.this));
+                activeTestSession = session;
+                try {
+                    boolean ok = session.connectSync();
+                    errorMessage = session.getLastErrorMessage();
+                    return ok;
+                } finally {
+                    session.close();
+                    activeTestSession = null;
+                }
             }
 
-            SwingUtilities.invokeLater(() -> {
-                loadingDialog.dispose();
-                if (ok) {
-                    UIUtils.info(this, "测试连接成功！能够正常建立 SSH 会话。", "成功");
-                } else {
-                    UIUtils.error(this, "测试连接失败:\n" + session.getLastErrorMessage());
+            @Override
+            protected void done() {
+                if (testWorker != this) {
+                    return;
                 }
-            });
-        }).start();
+                testWorker = null;
+                testBtn.setText(I18n.get("tool.ssh.btn.testConn"));
+                if (isCancelled()) {
+                    return;
+                }
+                try {
+                    if (Boolean.TRUE.equals(get())) {
+                        statusStrip.success(I18n.get("tool.ssh.testSuccess"));
+                    } else {
+                        statusStrip.error(I18n.get("tool.ssh.testFailed", errorMessage));
+                    }
+                } catch (Exception ex) {
+                    statusStrip.error(I18n.get("tool.ssh.testFailed", ex.getMessage()));
+                }
+            }
+        };
+        testWorker = worker;
+        worker.execute();
+    }
 
-        loadingDialog.setVisible(true);
+    private void cancelTest() {
+        SwingWorker<Boolean, Void> worker = testWorker;
+        testWorker = null;
+        if (worker != null) {
+            worker.cancel(true);
+        }
+        SshSessionInstance session = activeTestSession;
+        activeTestSession = null;
+        if (session != null) {
+            session.close();
+        }
+        testBtn.setText(I18n.get("tool.ssh.btn.testConn"));
+    }
+
+    private void cancelAndDispose() {
+        cancelTest();
+        dispose();
     }
 
     private void saveConfig() {
         if (hostField.getText().trim().isEmpty()) {
-            UIUtils.warn(this, "请输入服务器地址 (Host)", "校验失败");
+            statusStrip.warn(I18n.get("tool.ssh.warn.hostRequired"));
             return;
         }
         if (usernameField.getText().trim().isEmpty()) {
-            UIUtils.warn(this, "请输入用户名", "校验失败");
+            statusStrip.warn(I18n.get("tool.ssh.warn.userRequired"));
             return;
         }
-
-        this.config.setName(nameField.getText().trim());
-        this.config.setGroup(groupField.getText().trim());
-        this.config.setHost(hostField.getText().trim());
-        this.config.setPort((Integer) portSpinner.getValue());
-        this.config.setUsername(usernameField.getText().trim());
-
-        SshConnectionConfig.AuthType authType = (SshConnectionConfig.AuthType) authTypeCombo.getSelectedItem();
-        this.config.setAuthType(authType);
-
-        if (authType == SshConnectionConfig.AuthType.PASSWORD) {
-            String pass = new String(passwordField.getPassword());
-            this.config.setEncryptedPassword(SshSecurityUtils.encrypt(pass));
-        } else {
-            this.config.setKeySource((SshConnectionConfig.KeySource) keySourceCombo.getSelectedItem());
-            this.config.setKeyPath(keyPathField.getText().trim());
-            this.config.setKeyContent(keyContentArea.getText().trim());
-            String pass = new String(passphraseField.getPassword());
-            this.config.setEncryptedPassphrase(SshSecurityUtils.encrypt(pass));
-        }
-
-        this.config.setConnectTimeoutMs(((Number) timeoutSpinner.getValue()).intValue() * 1000);
-        this.config.setKeepAliveSec(((Number) keepAliveSpinner.getValue()).intValue());
-        this.config.setAutoReconnect(autoReconnectCheck.isSelected());
-        this.config.setRemarks(remarksArea.getText());
-
+        applyFormTo(this.config);
         if (!prepareCredentialStorage()) return;
+        cancelTest();
         this.saved = true;
         dispose();
     }
 
-    /**
-     * Decides where typed credentials go. With a vault they are only ever stored there:
-     * an unlocked vault takes them when the caller saves; a locked one is unlocked first or
-     * the server is saved without them. Returns false while waiting or when cancelled.
-     */
     private boolean prepareCredentialStorage() {
         SecretStore store = SshConfigStore.getInstance().secretStore();
         SecretStore.Status status = store.status();
         if (status == SecretStore.Status.DISABLED) return true;
         if (!config.hasLocalSecrets()) {
-            // Nothing typed: keep a vault copy only if it could not be shown (vault locked).
             if (status == SecretStore.Status.UNLOCKED) config.setSecretStored(false);
             return true;
         }
@@ -333,6 +351,7 @@ public class SshConfigDialog extends JDialog {
                                 UIUtils.error(this, I18n.get("secrets.unlock.failed"));
                                 return;
                             }
+                            cancelTest();
                             this.saved = true;
                             dispose();
                         }));

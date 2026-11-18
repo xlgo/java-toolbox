@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.Security;
 import java.security.Signature;
+import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import java.util.*;
 
 /**
@@ -231,7 +233,7 @@ public class BatchDigestService {
      * 对文件流进行数字签名（例如 SHA256withRSA）。
      */
     public byte[] signFile(File file, PrivateKey privateKey, String signatureAlgorithm) throws Exception {
-        Signature sig = Signature.getInstance(signatureAlgorithm);
+        Signature sig = createSignature(signatureAlgorithm);
         sig.initSign(privateKey);
         byte[] buffer = new byte[BUFFER_SIZE];
         try (InputStream is = new BufferedInputStream(new FileInputStream(file))) {
@@ -247,7 +249,7 @@ public class BatchDigestService {
      * 校验文件的数字签名。
      */
     public boolean verifyFileSignature(File file, PublicKey publicKey, byte[] signatureBytes, String signatureAlgorithm) throws Exception {
-        Signature sig = Signature.getInstance(signatureAlgorithm);
+        Signature sig = createSignature(signatureAlgorithm);
         sig.initVerify(publicKey);
         byte[] buffer = new byte[BUFFER_SIZE];
         try (InputStream is = new BufferedInputStream(new FileInputStream(file))) {
@@ -257,5 +259,15 @@ public class BatchDigestService {
             }
         }
         return sig.verify(signatureBytes);
+    }
+
+    private static Signature createSignature(String signatureAlgorithm) throws Exception {
+        if (signatureAlgorithm != null && signatureAlgorithm.toUpperCase().contains("SM2")) {
+            if (Security.getProvider("BC") == null) {
+                Security.addProvider(new BouncyCastleProvider());
+            }
+            return Signature.getInstance(signatureAlgorithm, "BC");
+        }
+        return Signature.getInstance(signatureAlgorithm);
     }
 }

@@ -19,15 +19,9 @@ import com.aqishi.toolbox.infra.secrets.ProfileSecretManager;
 import com.aqishi.toolbox.infra.secrets.SecretStore;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.secrets.ProfileSecretUi;
-import com.aqishi.toolbox.ui.kit.ActionBar;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.FormGrid;
-import com.aqishi.toolbox.ui.kit.KitBorders;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.JsonFormatter;
 import com.aqishi.toolbox.util.UIUtils;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.ScanParams;
@@ -67,14 +61,14 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
     private JCheckBox useSshCheck;
     private JComboBox<SshConnectionConfig> sshCombo;
     private JButton connBtn;
-    // Collapsible Connection Panel (aligned with DatabasePanel)
-    private JPanel connHeaderPanel;
-    private JPanel connBodyPanel;
-    private JLabel connToggleLabel;
-    private boolean connCollapsed = false;
-    /** 连接状态：常驻连接卡片标题右侧，文字 + 语义色双重表达 */
+    private Card connectionCard;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
+    /** 连接状态：兼容旧文本标识，主显示位于 statusBadge */
     private JLabel connStatusLabel;
     private boolean isConnected = false;
+    private final List<String> cmdHistory = new ArrayList<>();
+    private int cmdHistoryIndex = -1;
 
     private JTextField searchField;
     private JButton refreshBtn;
@@ -175,11 +169,14 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
 
     @Override
     protected JComponent build() {
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(I18n.get("data.kit.disconnected"));
         JPanel root = Layouts.page();
 
-        // 连接配置固定在顶部，高度自适应；主体是「键浏览 → 值详情」的左右两栏
+        // 连接配置固定在顶部，高度自适应；主体是「键浏览 → 值详情」的左右两栏，底部 StatusStrip 替代轻操作弹窗
         root.add(buildConnectionCard(), BorderLayout.NORTH);
         root.add(Layouts.splitHorizontal(buildKeyBrowser(), buildWorkspace(), 0.3), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
         // Initialize connection state & actions
         toggleState(false);
@@ -198,7 +195,7 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
 
     // ==================== 顶部：连接配置卡片 ====================
 
-    /** 连接卡片：参考 DatabasePanel 的整体标题带折叠设计 */
+    /** 连接卡片：标准 Card.collapsible，状态徽章与连接/断开按钮置顶 Header */
     private Card buildConnectionCard() {
         profileCombo = Fields.combo(new String[0], 160);
         saveProfileBtn = Buttons.secondary("保存配置");
@@ -212,30 +209,12 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         for (int i = 0; i < 16; i++) dbs[i] = i;
         dbCombo = Fields.combo(dbs, 80);
 
+        statusBadge = Badges.neutral(I18n.get("data.kit.disconnected"));
         connBtn = Buttons.primary("连接");
-
-        // 连接状态
         connStatusLabel = new JLabel();
         connStatusLabel.setFont(Tokens.fontCaption());
         bindConnectionStatus();
 
-        // 标题带：左侧折叠开关，右侧状态与连接/断开按钮
-        connToggleLabel = new JLabel("▼ Redis 连接配置 (点击折叠)");
-        connToggleLabel.setFont(Tokens.fontSectionTitle());
-        connToggleLabel.setForeground(Tokens.foreground());
-
-        connHeaderPanel = Layouts.box(Tokens.SPACE_SM, 0);
-        connHeaderPanel.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-        connHeaderPanel.setBorder(KitBorders.padding(
-                Tokens.SPACE_MD - 2, Tokens.CARD_PADDING, Tokens.SPACE_SM, Tokens.CARD_PADDING));
-        connHeaderPanel.add(connToggleLabel, BorderLayout.WEST);
-
-        ActionBar headerActions = new ActionBar();
-        headerActions.left(connStatusLabel);
-        headerActions.left(connBtn);
-        connHeaderPanel.add(headerActions, BorderLayout.EAST);
-
-        // 主机/端口、密码/DB 各自成对
         JPanel hostRow = Layouts.box(Tokens.SPACE_MD, 0);
         hostRow.add(hostField, BorderLayout.CENTER);
         hostRow.add(trailingField("端口:", portField), BorderLayout.EAST);
@@ -248,7 +227,7 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         java.util.List<SshConnectionConfig> sshList = SshConfigStore.getInstance().getAll();
         sshCombo = Fields.combo(sshList.toArray(new SshConnectionConfig[0]));
         sshCombo.setEnabled(false);
-        useSshCheck.addActionListener(e -> sshCombo.setEnabled(useSshCheck.isSelected()));
+        useSshCheck.addActionListener(e -> sshCombo.setEnabled(useSshCheck.isSelected() && !isConnected));
         SshConfigStore.getInstance().addChangeListener(sshChanges);
 
         JPanel sshRow = Layouts.box(Tokens.SPACE_MD, 0);
@@ -261,66 +240,18 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         form.row("密码:", passRow);
         form.row("SSH 隧道:", sshRow);
 
-        JPanel formBox = Layouts.box();
-        formBox.setBorder(KitBorders.padding(
-                Tokens.SPACE_MD, Tokens.CARD_PADDING, Tokens.CARD_PADDING, Tokens.CARD_PADDING));
-        formBox.add(form, BorderLayout.CENTER);
-
-        // 细线放在 body 里而不是标题带下面，折叠后才会跟着一起消失
-        connBodyPanel = Layouts.box();
-        connBodyPanel.add(new Card.Hairline(), BorderLayout.NORTH);
-        connBodyPanel.add(formBox, BorderLayout.CENTER);
-
-        JPanel body = Layouts.box();
-        body.add(connHeaderPanel, BorderLayout.NORTH);
-        body.add(connBodyPanel, BorderLayout.CENTER);
-
-        java.awt.event.MouseAdapter toggleListener = new java.awt.event.MouseAdapter() {
-            @Override
-            public void mouseClicked(java.awt.event.MouseEvent e) {
-                toggleConnPanel();
-            }
-        };
-        connToggleLabel.addMouseListener(toggleListener);
-        connHeaderPanel.addMouseListener(toggleListener);
-
-        Card card = Card.plain().setFlush(true);
-        card.setContent(body);
-        return card;
+        connectionCard = Card.titled(getLabel()).setCollapsible(true);
+        connectionCard.addHeaderAction(statusBadge);
+        connectionCard.addHeaderAction(connBtn);
+        connectionCard.setContent(form);
+        return connectionCard;
     }
 
-    private void toggleConnPanel() {
-        setConnCollapsed(!connCollapsed);
-    }
-
-    private void setConnCollapsed(boolean collapsed) {
-        this.connCollapsed = collapsed;
-        if (connBodyPanel != null) {
-            connBodyPanel.setVisible(!collapsed);
-        }
-        if (connToggleLabel != null) {
-            connToggleLabel.setText(collapsed ? "▶ Redis 连接配置 (点击展开)" : "▼ Redis 连接配置 (点击折叠)");
-        }
-        JComponent v = getView();
-        if (v != null) {
-            v.revalidate();
-            v.repaint();
-        }
-    }
-
-    /**
-     * 让行尾按钮在窄窗口下保持完整文案。
-     *
-     * <p>{@code GridBagLayout} 在容器小于首选尺寸时会整体退回「最小尺寸」布局，
-     * 没有权重的行尾列会被压到最小宽度、文字省略成「修…」；把最小宽度提到首选宽度后，
-     * 有权重的输入列会先让出空间。</p>
-     */
     private static JButton keepWidth(JButton button) {
         button.setMinimumSize(button.getPreferredSize());
         return button;
     }
 
-    /** 行尾的「小标签 + 定长输入」组合，保持标签紧贴输入框 */
     private static JPanel trailingField(String label, JComponent field) {
         JPanel group = Layouts.box(Tokens.SPACE_SM, 0);
         group.add(Fields.label(label), BorderLayout.WEST);
@@ -328,11 +259,6 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         return group;
     }
 
-    /**
-     * 连接状态跟随「连接 / 断开」按钮的文案变化。
-     *
-     * <p>监听按钮文案而不是往 toggleState()/connectRedis() 里插 UI 代码，是为了不碰连接管理逻辑。</p>
-     */
     private void bindConnectionStatus() {
         updateConnStatus();
         connBtn.addPropertyChangeListener("text", e -> updateConnStatus());
@@ -343,12 +269,23 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         if ("断开".equals(text)) {
             connStatusLabel.setText("状态：已连接");
             connStatusLabel.setForeground(Tokens.success());
+            if (statusBadge != null) {
+                String info = connHost == null ? I18n.get("data.kit.connected")
+                        : connHost + ":" + connPort + " · DB " + connDb;
+                statusBadge.setBadge(info, Badges.Tone.SUCCESS);
+            }
         } else if ("连接中...".equals(text)) {
             connStatusLabel.setText("状态：连接中");
             connStatusLabel.setForeground(Tokens.warning());
+            if (statusBadge != null) {
+                statusBadge.setBadge(text, Badges.Tone.WARNING);
+            }
         } else {
             connStatusLabel.setText("状态：未连接");
             connStatusLabel.setForeground(Tokens.danger());
+            if (statusBadge != null) {
+                statusBadge.setBadge(I18n.get("data.kit.disconnected"), Badges.Tone.NEUTRAL);
+            }
         }
     }
 
@@ -405,6 +342,16 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         keyListModel = new DefaultListModel<>();
         keyList = new JList<>(keyListModel);
         keyList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        JPopupMenu keyMenu = new JPopupMenu();
+        JMenuItem copyKeyItem = new JMenuItem(I18n.get("devtools.copy"));
+        copyKeyItem.addActionListener(e -> {
+            if (currentSelectedKey != null && !currentSelectedKey.isEmpty()) {
+                UIUtils.copyToClipboard(currentSelectedKey);
+                if (statusStrip != null) statusStrip.success(I18n.get("kit.editor.copied"));
+            }
+        });
+        keyMenu.add(copyKeyItem);
+        keyList.setComponentPopupMenu(keyMenu);
         // 卡片底色与列表底色相同，放进有内边距的卡片要靠细描边才看得出边界
         listOrTreeCardPanel.add(Fields.scrollBoxed(keyList), "LIST");
 
@@ -412,6 +359,7 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         keyTree = new JTree(treeModel);
         keyTree.getSelectionModel().setSelectionMode(TreeSelectionModel.SINGLE_TREE_SELECTION);
         keyTree.setCellRenderer(new RedisTreeCellRenderer());
+        keyTree.setComponentPopupMenu(keyMenu);
         listOrTreeCardPanel.add(Fields.scrollBoxed(keyTree), "TREE");
         listOrTreeLayout.show(listOrTreeCardPanel, "TREE");
 
@@ -468,7 +416,7 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         stringArea = new JTextArea();
         stringArea.setFont(Tokens.fontMono());
         stringArea.setBorder(KitBorders.padding(Tokens.SPACE_SM));
-        valueCardPanel.add(Fields.scroll(stringArea), "STRING");
+        valueCardPanel.add(CodeEditor.wrap(stringArea), "STRING");
 
         hashModel = new DefaultTableModel(new Object[]{"字段 (Field)", "值 (Value)"}, 0);
         hashTable = new JTable(hashModel);
@@ -499,10 +447,20 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         delZsetRowBtn = Buttons.danger("- 删除所选");
         valueCardPanel.add(tableEditor(zsetTable, addZsetRowBtn, delZsetRowBtn), "ZSET");
 
-        // 保存动作放卡片标题右侧，避免在页面底部单独占一整行
+        // 保存与 JSON 美化放卡片标题右侧
+        JButton beautifyValueBtn = Buttons.secondary(I18n.get("network.kit.beautify"));
+        beautifyValueBtn.addActionListener(e -> {
+            if (!"string".equalsIgnoreCase(keyTypeLabel.getText())) return;
+            try {
+                stringArea.setText(JsonFormatter.pretty(stringArea.getText()));
+            } catch (Exception ex) {
+                if (statusStrip != null) statusStrip.warn(ex.getMessage());
+            }
+        });
         saveValueBtn = Buttons.primary("保存当前键的值");
         Card valueCard = Card.flush("当前键的值");
         valueCard.setContent(valueCardPanel);
+        valueCard.addHeaderAction(beautifyValueBtn);
         valueCard.addHeaderAction(saveValueBtn);
 
         JPanel page = tabPage();
@@ -511,8 +469,9 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         return page;
     }
 
-    /** 表格型值编辑器：表格铺满，增删按钮压在底部并用细线与表格分开 */
+    /** 表格型值编辑器：统一样式、表格铺满，增删按钮压在底部并用细线与表格分开 */
     private static JComponent tableEditor(JTable table, JButton add, JButton remove) {
+        Tables.style(table);
         ActionBar actions = new ActionBar();
         actions.left(add);
         actions.left(remove);
@@ -543,6 +502,29 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         consoleOutput.setText("=== Redis 命令终端 ===\n支持直接输入 Redis 常见命令，如: PING, INFO, KEYS *, GET key 等\n\n");
 
         consoleInput = Fields.mono("");
+        consoleInput.addKeyListener(new java.awt.event.KeyAdapter() {
+            @Override
+            public void keyPressed(java.awt.event.KeyEvent e) {
+                if (cmdHistory.isEmpty()) return;
+                if (e.getKeyCode() == java.awt.event.KeyEvent.VK_UP) {
+                    if (cmdHistoryIndex < 0) cmdHistoryIndex = cmdHistory.size();
+                    if (cmdHistoryIndex > 0) {
+                        cmdHistoryIndex--;
+                        consoleInput.setText(cmdHistory.get(cmdHistoryIndex));
+                    }
+                    e.consume();
+                } else if (e.getKeyCode() == java.awt.event.KeyEvent.VK_DOWN) {
+                    if (cmdHistoryIndex >= 0 && cmdHistoryIndex < cmdHistory.size() - 1) {
+                        cmdHistoryIndex++;
+                        consoleInput.setText(cmdHistory.get(cmdHistoryIndex));
+                    } else {
+                        cmdHistoryIndex = cmdHistory.size();
+                        consoleInput.setText("");
+                    }
+                    e.consume();
+                }
+            }
+        });
         runCmdBtn = Buttons.primary("执行");
 
         JPanel cmdInputRow = Layouts.box(Tokens.SPACE_SM, 0);
@@ -569,7 +551,9 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         hostField.setEnabled(!connected);
         portField.setEnabled(!connected);
         passField.setEnabled(!connected);
-        dbCombo.setEnabled(!connected);
+        dbCombo.setEnabled(true);
+        useSshCheck.setEnabled(!connected);
+        sshCombo.setEnabled(!connected && useSshCheck.isSelected());
 
         searchField.setEnabled(connected);
         refreshBtn.setEnabled(connected);
@@ -603,10 +587,73 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
             closeJedis();
             releaseSshBridge();
 
-            if (connBodyPanel != null && connCollapsed) {
-                setConnCollapsed(false);
+            if (connectionCard != null && connectionCard.isCollapsed()) {
+                connectionCard.setCollapsed(false);
             }
         }
+        updateConnStatus();
+    }
+
+    private void applyProfile(RedisProfile p) {
+        if (p == null) return;
+        ignoreProfileEvents = true;
+        try {
+            hostField.setText(p.host);
+            portField.setText(String.valueOf(p.port));
+            secretUi.fill(passField, p, "password");
+            dbCombo.setSelectedItem(p.db);
+            useSshCheck.setSelected(p.useSsh);
+            sshCombo.setEnabled(p.useSsh && !isConnected);
+            if (p.sshServerId != null) {
+                for (int i = 0; i < sshCombo.getItemCount(); i++) {
+                    SshConnectionConfig item = sshCombo.getItemAt(i);
+                    if (item != null && p.sshServerId.equals(item.getId())) {
+                        sshCombo.setSelectedIndex(i);
+                        break;
+                    }
+                }
+            }
+        } finally {
+            ignoreProfileEvents = false;
+        }
+    }
+
+    private void switchDbOnline() {
+        if (ignoreProfileEvents || !isConnected || jedis == null) return;
+        Integer selected = (Integer) dbCombo.getSelectedItem();
+        if (selected == null || selected == connDb) return;
+        final int targetDb = selected;
+        final int previousDb = connDb;
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() {
+                synchronized (redisLock) {
+                    if (!checkConnection()) throw new RuntimeException("Redis disconnected");
+                    jedis.select(targetDb);
+                }
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    get();
+                    connDb = targetDb;
+                    updateConnStatus();
+                    refreshKeys();
+                    if (statusStrip != null) {
+                        statusStrip.success(I18n.get("data.kit.switchDbOk", targetDb));
+                    }
+                } catch (Exception ex) {
+                    ignoreProfileEvents = true;
+                    dbCombo.setSelectedItem(previousDb);
+                    ignoreProfileEvents = false;
+                    if (statusStrip != null) {
+                        statusStrip.error(Errors.describeRoot(ex));
+                    }
+                }
+            }
+        }.execute();
     }
 
     private void initActions(JButton runCmdBtn) {
@@ -615,27 +662,24 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
             if (ignoreProfileEvents) return;
             String selectedName = (String) profileCombo.getSelectedItem();
             if (selectedName != null && profiles.containsKey(selectedName)) {
-                RedisProfile p = profiles.get(selectedName);
-                hostField.setText(p.host);
-                portField.setText(String.valueOf(p.port));
-                secretUi.fill(passField, p, "password");
-                dbCombo.setSelectedItem(p.db);
+                applyProfile(profiles.get(selectedName));
             }
         });
+        dbCombo.addActionListener(e -> switchDbOnline());
 
         saveProfileBtn.addActionListener(e -> {
             String name = UIUtils.input(null, "请输入连接配置名称：", "本地Redis");
             if (name == null || name.trim().isEmpty()) return;
             name = name.trim();
-            
+
             int port = 6379;
             try {
                 port = Integer.parseInt(portField.getText().trim());
             } catch (NumberFormatException ex) {
-                UIUtils.error(null, "端口格式不正确！");
+                if (statusStrip != null) statusStrip.error(Errors.describeRoot(ex));
                 return;
             }
-            
+
             RedisProfile p = new RedisProfile(
                 name,
                 hostField.getText().trim(),
@@ -643,8 +687,14 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
                 new String(passField.getPassword()),
                 (Integer) dbCombo.getSelectedItem()
             );
+            p.useSsh = useSshCheck.isSelected();
+            SshConnectionConfig ssh = (SshConnectionConfig) sshCombo.getSelectedItem();
+            p.sshServerId = ssh != null ? ssh.getId() : null;
             final String savedName = name;
-            secretUi.save(savedName, p, outcome -> refreshProfilesCombo(savedName));
+            secretUi.save(savedName, p, outcome -> {
+                refreshProfilesCombo(savedName);
+                if (statusStrip != null) statusStrip.success(I18n.get("data.kit.savedOk") + ": " + savedName);
+            });
         });
 
         delProfileBtn.addActionListener(e -> {
@@ -869,10 +919,16 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
                     toggleState(true);
                     refreshKeys();
                     consoleOutput.append("成功连接至 Redis 服务器: " + connHost + ":" + connPort + ", DB: " + connDb + "\n");
-                    setConnCollapsed(true);
+                    if (connectionCard != null && !connectionCard.isCollapsed()) {
+                        connectionCard.setCollapsed(true);
+                    }
+                    if (statusStrip != null) {
+                        statusStrip.success(connHost + ":" + connPort + " · DB " + connDb);
+                    }
                 } catch (Exception ex) {
                     toggleState(false);
-                    UIUtils.error(connBtn, "连接失败: " + Errors.describeRoot(ex));
+                    String err = Errors.describeRoot(ex);
+                    if (statusStrip != null) statusStrip.error(err);
                 }
             }
         }.execute();
@@ -1233,12 +1289,12 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
             protected void done() {
                 try {
                     get();
-                    UIUtils.info(null, "TTL 更新成功！");
+                    if (statusStrip != null) statusStrip.success(I18n.get("data.kit.savedOk"));
                     if (key.equals(currentSelectedKey)) {
                         loadKeyDetail(key);
                     }
                 } catch (Exception ex) {
-                    UIUtils.error(ttlField, "修改 TTL 失败: " + ex.getMessage());
+                    if (statusStrip != null) statusStrip.error(Errors.describeRoot(ex));
                 }
             }
         }.execute();
@@ -1290,12 +1346,12 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
             protected void done() {
                 try {
                     get();
-                    UIUtils.info(null, "保存成功！");
+                    if (statusStrip != null) statusStrip.success(I18n.get("data.kit.savedOk"));
                     if (edit.key().equals(currentSelectedKey)) {
                         loadKeyDetail(edit.key());
                     }
                 } catch (Exception ex) {
-                    UIUtils.error(saveValueBtn, "保存失败: " + Errors.describeRoot(ex));
+                    if (statusStrip != null) statusStrip.error(Errors.describeRoot(ex));
                 }
             }
         }.execute();
@@ -1341,26 +1397,84 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         return rows;
     }
 
+    private static String[] parseRedisArgs(String line) {
+        List<String> args = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        char quote = 0;
+        boolean escaped = false;
+        boolean hasToken = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (escaped) {
+                current.append(c);
+                escaped = false;
+                hasToken = true;
+            } else if (c == '\\' && quote != '\'') {
+                escaped = true;
+                hasToken = true;
+            } else if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                } else {
+                    current.append(c);
+                }
+            } else if (c == '"' || c == '\'') {
+                quote = c;
+                hasToken = true;
+            } else if (Character.isWhitespace(c)) {
+                if (hasToken) {
+                    args.add(current.toString());
+                    current.setLength(0);
+                    hasToken = false;
+                }
+            } else {
+                current.append(c);
+                hasToken = true;
+            }
+        }
+        if (hasToken) {
+            args.add(current.toString());
+        }
+        return args.toArray(new String[0]);
+    }
+
     private void executeConsoleCommand() {
         if (jedis == null) return;
         String line = consoleInput.getText().trim();
         if (line.isEmpty()) return;
 
+        String[] args = parseRedisArgs(line);
+        if (args.length == 0) return;
+        String cmd = args[0].toUpperCase(Locale.ROOT);
+        if (("FLUSHDB".equals(cmd) || "FLUSHALL".equals(cmd))
+                && !UIUtils.confirm(getView(), I18n.get("data.kit.confirmFlush"), cmd)) {
+            return;
+        }
+
+        if (cmdHistory.isEmpty() || !cmdHistory.get(cmdHistory.size() - 1).equals(line)) {
+            cmdHistory.add(line);
+            if (cmdHistory.size() > 200) cmdHistory.remove(0);
+        }
+        cmdHistoryIndex = cmdHistory.size();
+
         consoleOutput.append("> " + line + "\n");
         consoleInput.setText("");
 
-        // Parse args
-        String[] args = line.split("\\s+");
         new SwingWorker<String, Void>() {
+            private Integer switchedDb;
+
             @Override
             protected String doInBackground() {
                 synchronized (redisLock) {
                     try {
                         if (!checkConnection()) return "ERROR: Redis 连接已断开";
-                        // Execute simple arbitrary Redis commands
-                        String cmd = args[0].toUpperCase();
                         if ("PING".equals(cmd)) {
                             return jedis.ping();
+                        } else if ("SELECT".equals(cmd) && args.length >= 2) {
+                            int targetDb = Integer.parseInt(args[1]);
+                            String res = jedis.select(targetDb);
+                            switchedDb = targetDb;
+                            return res;
                         } else if ("SET".equals(cmd) && args.length >= 3) {
                             return jedis.set(args[1], args[2]);
                         } else if ("GET".equals(cmd) && args.length >= 2) {
@@ -1375,6 +1489,14 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
                             return String.valueOf(jedis.ttl(args[1]));
                         } else if ("TYPE".equals(cmd) && args.length >= 2) {
                             return jedis.type(args[1]);
+                        } else if ("HGETALL".equals(cmd) && args.length >= 2) {
+                            return String.valueOf(jedis.hgetAll(args[1]));
+                        } else if ("LRANGE".equals(cmd) && args.length >= 4) {
+                            return String.valueOf(jedis.lrange(args[1], Long.parseLong(args[2]), Long.parseLong(args[3])));
+                        } else if ("SMEMBERS".equals(cmd) && args.length >= 2) {
+                            return String.valueOf(jedis.smembers(args[1]));
+                        } else if ("ZRANGE".equals(cmd) && args.length >= 4) {
+                            return String.valueOf(jedis.zrangeWithScores(args[1], Long.parseLong(args[2]), Long.parseLong(args[3])));
                         } else if ("DBSIZE".equals(cmd)) {
                             return String.valueOf(jedis.dbSize());
                         } else if ("FLUSHDB".equals(cmd)) {
@@ -1384,8 +1506,7 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
                         } else if ("INFO".equals(cmd)) {
                             return jedis.info();
                         } else {
-                            // General commands backup
-                            return "暂未支持的控制台指令。可使用标准 PING/SET/GET/DEL/KEYS/EXISTS/TTL/TYPE/INFO 等。";
+                            return "Supported: PING/SELECT/SET/GET/DEL/EXISTS/TTL/TYPE/HGETALL/LRANGE/SMEMBERS/ZRANGE/DBSIZE/INFO";
                         }
                     } catch (Exception ex) {
                         return "ERROR: " + ex.getMessage();
@@ -1399,6 +1520,14 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
                     String res = get();
                     consoleOutput.append(res + "\n\n");
                     consoleOutput.setCaretPosition(consoleOutput.getDocument().getLength());
+                    if (switchedDb != null) {
+                        connDb = switchedDb;
+                        ignoreProfileEvents = true;
+                        dbCombo.setSelectedItem(switchedDb);
+                        ignoreProfileEvents = false;
+                        updateConnStatus();
+                        refreshKeys();
+                    }
                 } catch (Exception ignored) {
                     Errors.ignored("读取 Redis 命令执行结果失败，控制台不追加输出", ignored);
                 }
@@ -1525,11 +1654,9 @@ public class RedisPanel extends ToolPanel implements ManagedResourceOwner {
         } else if (profileCombo.getItemCount() > 0) {
             profileCombo.setSelectedIndex(0);
             String first = profileCombo.getItemAt(0);
-            RedisProfile p = profiles.get(first);
-            hostField.setText(p.host);
-            portField.setText(String.valueOf(p.port));
-            secretUi.fill(passField, p, "password");
-            dbCombo.setSelectedItem(p.db);
+            ignoreProfileEvents = false;
+            applyProfile(profiles.get(first));
+            return;
         }
         ignoreProfileEvents = false;
     }

@@ -7,7 +7,7 @@ import java.util.*;
 
 /**
  * Infers DTOs from all array elements, with deterministic names and conservative mixed-type
- * fallback.
+ * fallback. Supports Jackson, Fastjson2, Gson, and optional Jakarta Validation annotations.
  */
 public final class JsonDtoGenerator {
     public enum Style {
@@ -16,74 +16,62 @@ public final class JsonDtoGenerator {
         RECORD
     }
 
+    public enum JsonLib {
+        NONE("None"),
+        JACKSON("Jackson"),
+        FASTJSON2("Fastjson2"),
+        GSON("Gson");
+
+        private final String displayName;
+
+        JsonLib(String displayName) {
+            this.displayName = displayName;
+        }
+
+        @Override
+        public String toString() {
+            return displayName;
+        }
+    }
+
     public record Options(
             String packageName,
             String className,
             Style style,
-            boolean jackson,
-            Map<String, String> rename) {}
+            JsonLib jsonLib,
+            boolean jakartaValidation,
+            Map<String, String> rename) {
+
+        public Options {
+            jsonLib = jsonLib == null ? JsonLib.NONE : jsonLib;
+            rename = rename == null ? Map.of() : rename;
+        }
+
+        /** 兼容旧版 5 参数构造器 */
+        public Options(
+                String packageName,
+                String className,
+                Style style,
+                boolean jackson,
+                Map<String, String> rename) {
+            this(packageName, className, style, jackson ? JsonLib.JACKSON : JsonLib.NONE, false, rename);
+        }
+
+        public boolean jackson() {
+            return jsonLib == JsonLib.JACKSON;
+        }
+    }
 
     private static final Set<String> RESERVED =
             Set.of(
-                    "abstract",
-                    "assert",
-                    "boolean",
-                    "break",
-                    "byte",
-                    "case",
-                    "catch",
-                    "char",
-                    "class",
-                    "const",
-                    "continue",
-                    "default",
-                    "do",
-                    "double",
-                    "else",
-                    "enum",
-                    "extends",
-                    "final",
-                    "finally",
-                    "float",
-                    "for",
-                    "goto",
-                    "if",
-                    "implements",
-                    "import",
-                    "instanceof",
-                    "int",
-                    "interface",
-                    "long",
-                    "native",
-                    "new",
-                    "package",
-                    "private",
-                    "protected",
-                    "public",
-                    "return",
-                    "short",
-                    "static",
-                    "strictfp",
-                    "super",
-                    "switch",
-                    "synchronized",
-                    "this",
-                    "throw",
-                    "throws",
-                    "transient",
-                    "try",
-                    "void",
-                    "volatile",
-                    "while",
-                    "true",
-                    "false",
-                    "null",
-                    "record",
-                    "sealed",
-                    "permits",
-                    "yield",
-                    "var",
-                    "_");
+                    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char",
+                    "class", "const", "continue", "default", "do", "double", "else", "enum",
+                    "extends", "final", "finally", "float", "for", "goto", "if", "implements",
+                    "import", "instanceof", "int", "interface", "long", "native", "new", "package",
+                    "private", "protected", "public", "return", "short", "static", "strictfp",
+                    "super", "switch", "synchronized", "this", "throw", "throws", "transient",
+                    "try", "void", "volatile", "while", "true", "false", "null", "record",
+                    "sealed", "permits", "yield", "var", "_");
 
     private static final class Shape {
         String kind;
@@ -108,9 +96,7 @@ public final class JsonDtoGenerator {
         for (String value : options.rename().values()) validateIdentifier(value);
         JsonNode node =
                 new ObjectMapper()
-                        .enable(
-                                com.fasterxml.jackson.core.JsonParser.Feature
-                                        .STRICT_DUPLICATE_DETECTION)
+                        .enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                         .readTree(input);
         Shape root = infer(node, 0);
@@ -123,8 +109,7 @@ public final class JsonDtoGenerator {
         classNames.add(options.className());
         StringBuilder source =
                 new StringBuilder(
-                        "// Generated from sample data; Object denotes an unknown or mixed"
-                                + " type.\n");
+                        "// Generated from sample data; Object denotes an unknown or mixed type.\n");
         if (!options.packageName().isBlank())
             source.append("package ").append(options.packageName()).append(";\n\n");
         for (int index = 0; index < definitions.size(); index++) {
@@ -144,15 +129,8 @@ public final class JsonDtoGenerator {
                 int suffix = 2;
                 if (upper(name).equals("Class")) name = original = "classValue";
                 if (options.style() == Style.RECORD
-                        && Set.of(
-                                        "clone",
-                                        "finalize",
-                                        "getClass",
-                                        "hashCode",
-                                        "notify",
-                                        "notifyAll",
-                                        "toString",
-                                        "wait")
+                        && Set.of("clone", "finalize", "getClass", "hashCode",
+                                "notify", "notifyAll", "toString", "wait")
                                 .contains(name)) name = original = name + "Value";
                 while (!used.add(upper(name))) name = original + suffix++;
                 names.add(name);
@@ -168,7 +146,7 @@ public final class JsonDtoGenerator {
                 for (int i = 0; i < names.size(); i++)
                     source.append(indent)
                             .append("    ")
-                            .append(annotation(jsonNames.get(i), options))
+                            .append(annotation(jsonNames.get(i), types.get(i), options))
                             .append(types.get(i))
                             .append(' ')
                             .append(names.get(i))
@@ -179,7 +157,7 @@ public final class JsonDtoGenerator {
                 for (int i = 0; i < names.size(); i++)
                     source.append(indent)
                             .append("    ")
-                            .append(annotation(jsonNames.get(i), options))
+                            .append(annotation(jsonNames.get(i), types.get(i), options))
                             .append("private ")
                             .append(types.get(i))
                             .append(' ')
@@ -189,26 +167,12 @@ public final class JsonDtoGenerator {
                     for (int i = 0; i < names.size(); i++) {
                         String name = names.get(i), type = types.get(i), cap = upper(name);
                         source.append('\n')
-                                .append(indent)
-                                .append("    public ")
-                                .append(type)
-                                .append(" get")
-                                .append(cap)
-                                .append("() { return ")
-                                .append(name)
-                                .append("; }\n");
+                                .append(indent).append("    public ").append(type).append(" get").append(cap)
+                                .append("() { return ").append(name).append("; }\n");
                         source.append(indent)
-                                .append("    public void set")
-                                .append(cap)
-                                .append('(')
-                                .append(type)
-                                .append(' ')
-                                .append(name)
-                                .append(") { this.")
-                                .append(name)
-                                .append(" = ")
-                                .append(name)
-                                .append("; }\n");
+                                .append("    public void set").append(cap).append('(').append(type)
+                                .append(' ').append(name).append(") { this.").append(name)
+                                .append(" = ").append(name).append("; }\n");
                     }
             }
             if (index > 0) source.append(indent).append("}\n");
@@ -218,12 +182,23 @@ public final class JsonDtoGenerator {
         return source.append("}\n").toString();
     }
 
-    private static String annotation(String name, Options options) throws Exception {
-        return options.jackson()
-                ? "@com.fasterxml.jackson.annotation.JsonProperty("
-                        + new ObjectMapper().writeValueAsString(name)
-                        + ") "
-                : "";
+    private static String annotation(String name, String javaType, Options options) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        String quoted = new ObjectMapper().writeValueAsString(name);
+        switch (options.jsonLib()) {
+            case JACKSON -> sb.append("@com.fasterxml.jackson.annotation.JsonProperty(").append(quoted).append(") ");
+            case FASTJSON2 -> sb.append("@com.alibaba.fastjson2.annotation.JSONField(name = ").append(quoted).append(") ");
+            case GSON -> sb.append("@com.google.gson.annotations.SerializedName(").append(quoted).append(") ");
+            case NONE -> { }
+        }
+        if (options.jakartaValidation()) {
+            if ("java.lang.String".equals(javaType)) {
+                sb.append("@jakarta.validation.constraints.NotBlank ");
+            } else {
+                sb.append("@jakarta.validation.constraints.NotNull ");
+            }
+        }
+        return sb.toString();
     }
 
     private static String javaType(
@@ -237,8 +212,7 @@ public final class JsonDtoGenerator {
                 defs.add(new Definition(name, shape));
                 yield name;
             }
-            case "array" ->
-                    "java.util.List<" + javaType(shape.item, hint + "Item", defs, names) + ">";
+            case "array" -> "java.util.List<" + javaType(shape.item, hint + "Item", defs, names) + ">";
             case "integer" -> "java.lang.Integer";
             case "long" -> "java.lang.Long";
             case "bigint" -> "java.math.BigInteger";
@@ -258,9 +232,7 @@ public final class JsonDtoGenerator {
             if (node.size() > 1000)
                 throw new IllegalArgumentException(I18n.get("devtools.resultLimit"));
             Shape shape = new Shape("object");
-            node.fields()
-                    .forEachRemaining(
-                            e -> shape.fields.put(e.getKey(), infer(e.getValue(), depth + 1)));
+            node.fields().forEachRemaining(e -> shape.fields.put(e.getKey(), infer(e.getValue(), depth + 1)));
             return shape;
         }
         if (node.isArray()) {
@@ -269,10 +241,7 @@ public final class JsonDtoGenerator {
             return shape;
         }
         if (node.isIntegralNumber())
-            return new Shape(
-                    node.canConvertToInt()
-                            ? "integer"
-                            : node.canConvertToLong() ? "long" : "bigint");
+            return new Shape(node.canConvertToInt() ? "integer" : node.canConvertToLong() ? "long" : "bigint");
         if (node.isNumber()) return new Shape("decimal");
         return new Shape(node.isBoolean() ? "boolean" : "string");
     }
@@ -281,8 +250,7 @@ public final class JsonDtoGenerator {
         if (a == null || a.kind.equals("null")) return b;
         if (b == null || b.kind.equals("null")) return a;
         if (a.kind.equals(b.kind)) {
-            if (a.kind.equals("object"))
-                b.fields.forEach((k, v) -> a.fields.merge(k, v, JsonDtoGenerator::merge));
+            if (a.kind.equals("object")) b.fields.forEach((k, v) -> a.fields.merge(k, v, JsonDtoGenerator::merge));
             if (a.kind.equals("array")) a.item = merge(a.item, b.item);
             return a;
         }

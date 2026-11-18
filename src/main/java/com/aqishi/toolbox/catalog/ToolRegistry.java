@@ -78,6 +78,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 /**
@@ -254,10 +256,34 @@ public final class ToolRegistry {
         return panel;
     }
 
+    private static final Set<String> SSH_VAULT_TOOLS = Set.of(
+            "ssh", "http.client", "database.connector", "redis.management",
+            "kafka.connector", "docker.management", "k8s.manager");
+
     public List<ToolPanel> createAll(ToolboxContext context) {
         List<ToolPanel> panels = new ArrayList<>();
         for (ToolDescriptor descriptor : descriptors) {
             panels.add(create(descriptor.getId(), context));
+        }
+        return Collections.unmodifiableList(panels);
+    }
+
+    /**
+     * 创建惰性工具列表：启动阶段仅包装元数据与工厂，首次打开工具时才实例化真实面板，
+     * 显著降低启动耗时与冷启动内存占用。
+     */
+    public List<ToolPanel> createLazyAll(ToolboxContext context) {
+        AtomicBoolean sshVaultInstalled = new AtomicBoolean(false);
+        List<ToolPanel> panels = new ArrayList<>(descriptors.size());
+        for (ToolDescriptor descriptor : descriptors) {
+            String id = descriptor.getId();
+            Function<ToolboxContext, ToolPanel> factory = factoriesById.get(id);
+            panels.add(new LazyToolPanel(descriptor, () -> {
+                if (SSH_VAULT_TOOLS.contains(id) && sshVaultInstalled.compareAndSet(false, true)) {
+                    VaultAwareSshClientPanel.install(VaultSecretStore.of(context.getVaultService()));
+                }
+                return factory.apply(context);
+            }));
         }
         return Collections.unmodifiableList(panels);
     }

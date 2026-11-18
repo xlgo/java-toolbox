@@ -11,11 +11,15 @@ import com.aqishi.toolbox.feature.security.domain.JwtVerification;
 import com.aqishi.toolbox.feature.security.infra.JwksFetcher;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
@@ -29,6 +33,8 @@ import javax.swing.*;
 import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -88,6 +94,7 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
     private JLabel verdictLabel;
 
     private JTabbedPane tabs;
+    private StatusStrip statusStrip;
 
     /** 每次拉取递增；回调时代次对不上就说明结果已经过期（用户又点了一次或面板已关闭）。 */
     private final AtomicLong fetchGeneration = new AtomicLong();
@@ -110,11 +117,13 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
         tabs = new JTabbedPane();
         tabs.addTab(I18n.get("tool.jwk.tab.keys"), buildKeysTab());
         tabs.addTab(I18n.get("tool.jwk.tab.verify"), buildVerifyTab());
         tabs.addTab(I18n.get("tool.jwk.tab.pem"), buildPemTab());
         root.add(tabs, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
         return root;
     }
 
@@ -155,6 +164,7 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
 
         jwksArea = Fields.area(14, 30);
         jwksArea.putClientProperty("JTextField.placeholderText", I18n.get("tool.jwk.placeholder.jwks"));
+        DropZones.installSingleFileDrop(jwksArea, path -> loadTextIntoArea(path, jwksArea, () -> parseKeys(true)));
 
         JPanel content = new JPanel(new BorderLayout(0, Tokens.SPACE_SM));
         content.setOpaque(false);
@@ -163,9 +173,12 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
 
         Card card = Card.titled(I18n.get("tool.jwk.card.input"));
         card.setContent(content);
-        JButton parseBtn = Buttons.primary(I18n.get("tool.jwk.btn.parse"));
+        JButton genBtn = Buttons.secondary(I18n.get("security.jwk.generateBtn"), WorkbenchIcons.refresh());
+        JButton parseBtn = Buttons.primary(I18n.get("tool.jwk.btn.parse"), WorkbenchIcons.play());
+        card.addHeaderAction(genBtn);
         card.addHeaderAction(parseBtn);
 
+        genBtn.addActionListener(event -> generateNewJwk());
         parseBtn.addActionListener(event -> parseKeys(true));
         fetchBtn.addActionListener(event -> startFetch());
         urlField.addActionListener(event -> startFetch());
@@ -187,7 +200,7 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
             }
         };
         keyTable = new JTable(keyModel);
-        keyTable.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
+        Tables.style(keyTable);
         keyTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         keyTable.getColumnModel().getColumn(1).setMaxWidth(60);
         keyTable.getColumnModel().getColumn(2).setMaxWidth(80);
@@ -504,7 +517,8 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
         // 以文本框当前内容为准：用户可能刚改过 JWKS 还没点「解析」。
         boolean keysOk = parseKeys(false);
         long leeway = ((Number) leewaySpinner.getValue()).longValue();
-        JwtVerification result = service.verify(tokenArea.getText(), currentSet.keys(),
+        String rawToken = stripBearer(tokenArea.getText());
+        JwtVerification result = service.verify(rawToken, currentSet.keys(),
                 new JwkService.VerifyOptions(leeway, issuerField.getText(), audienceField.getText()));
 
         StringBuilder report = new StringBuilder();
@@ -554,6 +568,7 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
                 setStatus(verdictLabel, I18n.get("tool.jwk.verdict.INVALID"), Tokens.danger());
                 break;
         }
+        highlightMatchedKey(result.key());
     }
 
     // ==========================================
@@ -564,6 +579,7 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
 
         pemArea = Fields.area(12, 30);
         pemArea.putClientProperty("JTextField.placeholderText", I18n.get("tool.jwk.placeholder.pem"));
+        DropZones.installSingleFileDrop(pemArea, path -> loadTextIntoArea(path, pemArea, null));
         pemKidField = Fields.mono("");
         pemKidField.putClientProperty("JTextField.placeholderText", I18n.get("tool.jwk.placeholder.kid"));
         pemUseCombo = Fields.combo(new String[]{"", "sig", "enc"});
@@ -601,7 +617,7 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
         pemStatusLabel = Fields.caption("");
         JButton addBtn = Buttons.snug(I18n.get("tool.jwk.btn.addToKeys"));
         addBtn.setToolTipText(I18n.get("tool.jwk.tip.addToKeys"));
-        JButton copyBtn = Buttons.snug(I18n.get("tool.jwk.btn.copy"));
+        JButton copyBtn = Buttons.snug(I18n.get("tool.jwk.btn.copy"), WorkbenchIcons.copy());
         outputCard.addHeaderAction(pemStatusLabel);
         outputCard.addHeaderAction(addBtn);
         outputCard.addHeaderAction(copyBtn);
@@ -609,7 +625,7 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
         panel.add(Layouts.splitHorizontal(inputCard, outputCard, 0.5, 0.5), BorderLayout.CENTER);
 
         convertBtn.addActionListener(event -> convertPem());
-        copyBtn.addActionListener(event -> copy(pemOutputArea));
+        Buttons.bindCopy(copyBtn, pemOutputArea::getText, statusStrip);
         addBtn.addActionListener(event -> addConvertedToKeys());
         return panel;
     }
@@ -634,27 +650,109 @@ public class JwkPanel extends ToolPanel implements ManagedResourceOwner {
             return;
         }
         try {
-            JsonNode jwk = Json.mapper().readTree(converted);
-            ObjectNode set;
-            String existing = jwksArea.getText();
-            JsonNode current = existing == null || existing.isBlank() ? null : Json.mapper().readTree(existing);
-            if (current != null && current.isObject() && current.path("keys").isArray()) {
-                set = (ObjectNode) current;
-            } else {
-                set = Json.mapper().createObjectNode();
-                ArrayNode keys = set.putArray("keys");
-                if (current != null && current.isObject() && current.has("kty")) {
-                    keys.add(current);
-                }
-            }
-            ((ArrayNode) set.get("keys")).add(jwk);
-            jwksArea.setText(Json.prettyMapper().writeValueAsString(set));
-            parseKeys(false);
+            appendJwkJson(converted);
             setStatus(pemStatusLabel, I18n.get("tool.jwk.status.added"), Tokens.success());
             tabs.setSelectedIndex(0);
         } catch (Exception error) {
             setStatus(pemStatusLabel, I18n.get("tool.jwk.status.addFailed"), Tokens.danger());
         }
+    }
+
+    private void generateNewJwk() {
+        String[] options = {"RSA-2048", "RSA-4096", "EC P-256", "EC P-384", "OKP Ed25519", "oct HS256"};
+        Object choice = JOptionPane.showInputDialog(
+                getView(),
+                I18n.get("security.jwk.generatePrompt"),
+                I18n.get("security.jwk.generateTitle"),
+                JOptionPane.PLAIN_MESSAGE,
+                null,
+                options,
+                options[0]);
+        if (choice == null) {
+            return;
+        }
+        String spec = choice.toString();
+        new SwingWorker<String, Void>() {
+            @Override
+            protected String doInBackground() {
+                return service.generateJwkJson(spec);
+            }
+
+            @Override
+            protected void done() {
+                try {
+                    String jwkJson = get();
+                    appendJwkJson(jwkJson);
+                    statusStrip.success(I18n.get("security.jwk.generated", spec));
+                } catch (Exception ex) {
+                    statusStrip.error(Errors.describeRoot(ex));
+                }
+            }
+        }.execute();
+    }
+
+    private void appendJwkJson(String jwkJson) throws Exception {
+        JsonNode jwk = Json.mapper().readTree(jwkJson);
+        ObjectNode set;
+        String existing = jwksArea.getText();
+        JsonNode current = existing == null || existing.isBlank() ? null : Json.mapper().readTree(existing);
+        if (current != null && current.isObject() && current.path("keys").isArray()) {
+            set = (ObjectNode) current;
+        } else {
+            set = Json.mapper().createObjectNode();
+            ArrayNode keys = set.putArray("keys");
+            if (current != null && current.isObject() && current.has("kty")) {
+                keys.add(current);
+            }
+        }
+        ((ArrayNode) set.get("keys")).add(jwk);
+        jwksArea.setText(Json.prettyMapper().writeValueAsString(set));
+        parseKeys(false);
+    }
+
+    private void highlightMatchedKey(JwkKey matched) {
+        if (matched == null || keyTable == null) {
+            return;
+        }
+        for (int i = 0; i < rowItems.size(); i++) {
+            Object item = rowItems.get(i);
+            if (item instanceof JwkKey k && Objects.equals(k.thumbprint(), matched.thumbprint())) {
+                int viewRow = keyTable.convertRowIndexToView(i);
+                if (viewRow >= 0) {
+                    keyTable.setRowSelectionInterval(viewRow, viewRow);
+                    keyTable.scrollRectToVisible(keyTable.getCellRect(viewRow, 0, true));
+                }
+                if (statusStrip != null && matched.kid() != null) {
+                    statusStrip.success(I18n.get("security.jwk.matchedKid", matched.kid()));
+                }
+                break;
+            }
+        }
+    }
+
+    private void loadTextIntoArea(java.nio.file.Path path, JTextArea target, Runnable afterLoad) {
+        try {
+            target.setText(Files.readString(path, StandardCharsets.UTF_8));
+            target.setCaretPosition(0);
+            if (afterLoad != null) {
+                afterLoad.run();
+            }
+            if (statusStrip != null) {
+                statusStrip.success(path.getFileName().toString());
+            }
+        } catch (Exception ex) {
+            if (statusStrip != null) {
+                statusStrip.error(Errors.describeRoot(ex));
+            }
+        }
+    }
+
+    private static String stripBearer(String raw) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (trimmed.length() >= 7 && trimmed.substring(0, 7).equalsIgnoreCase("bearer ")) {
+            return trimmed.substring(7).trim();
+        }
+        return trimmed;
     }
 
     // ==========================================

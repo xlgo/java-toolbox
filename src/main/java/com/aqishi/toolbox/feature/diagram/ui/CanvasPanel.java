@@ -2,6 +2,7 @@ package com.aqishi.toolbox.feature.diagram.ui;
 
 import com.aqishi.toolbox.feature.diagram.domain.FlowEdge;
 import com.aqishi.toolbox.feature.diagram.domain.FlowNode;
+import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.UIUtils;
 
@@ -313,6 +314,9 @@ class CanvasPanel extends JPanel {
                         String currentState = CanvasPanel.this.parent.serializeToJson();
                         if (!currentState.equals(CanvasPanel.this.parent.dragStartState)) {
                             CanvasPanel.this.parent.undoStack.push(CanvasPanel.this.parent.dragStartState);
+                            while (CanvasPanel.this.parent.undoStack.size() > 50) {
+                                CanvasPanel.this.parent.undoStack.remove(0);
+                            }
                             CanvasPanel.this.parent.redoStack.clear();
                             CanvasPanel.this.parent.updateUndoRedoButtons();
                         }
@@ -1218,15 +1222,15 @@ class CanvasPanel extends JPanel {
     private void drawConnectionHandle(Graphics2D g2, FlowNode node) {
         int hx = node.x + node.w + 14;
         int hy = node.y + node.h / 2 - 9;
-        g2.setColor(UIManager.getColor("Component.accentColor"));
-        if (g2.getColor() == null) g2.setColor(Color.BLUE);
-        g2.drawOval(hx, hy, 18, 18);
-        g2.setColor(new Color(64, 158, 255, 30));
+        Color accent = Tokens.accent();
+        g2.setColor(new Color(accent.getRed(), accent.getGreen(), accent.getBlue(), 32));
         g2.fillOval(hx, hy, 18, 18);
-
-        g2.setColor(UIManager.getColor("Label.foreground"));
-        g2.setFont(new Font("Segoe UI Emoji", Font.PLAIN, 11));
-        g2.drawString("🔗", hx + 3, hy + 13);
+        g2.setColor(accent);
+        g2.setStroke(new BasicStroke(1.5f));
+        g2.drawOval(hx, hy, 18, 18);
+        g2.drawLine(hx + 5, hy + 9, hx + 13, hy + 9);
+        g2.drawLine(hx + 10, hy + 6, hx + 13, hy + 9);
+        g2.drawLine(hx + 10, hy + 12, hx + 13, hy + 9);
     }
 
     private void drawAllPorts(Graphics2D g2) {

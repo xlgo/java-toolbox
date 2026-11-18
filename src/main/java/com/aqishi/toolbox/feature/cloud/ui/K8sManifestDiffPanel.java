@@ -4,13 +4,15 @@ import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.cloud.domain.K8sManifestDiff;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
-import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -81,17 +83,17 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
                     + "  - port: 8080\n"
                     + "    targetPort: 8080\n";
 
-    private final JTextArea beforeInput = Fields.area(10, 35);
-    private final JTextArea afterInput = Fields.area(10, 35);
-    private final JTextArea outputArea = Fields.output(12, 45);
+    private JTextArea beforeInput;
+    private JTextArea afterInput;
+    private JTextArea outputArea;
 
-    private final JCheckBox filterNoiseCheck = Fields.check(I18n.get("k8s.diff.filterNoise"), true);
-    private final JTextField customIgnoreField = Fields.text("");
-    private final JTextField filterKeywordField = Fields.text("");
+    private JCheckBox filterNoiseCheck;
+    private JTextField customIgnoreField;
+    private JTextField filterKeywordField;
 
-    private final JButton runButton = Buttons.primary(I18n.get("devtools.run"));
-    private final JButton cancelButton = Buttons.secondary(I18n.get("devtools.cancel"));
-    private final JLabel statusLabel = Fields.caption(" ");
+    private JButton runButton;
+    private JButton cancelButton;
+    private StatusStrip statusStrip;
 
     private SwingWorker<String, Void> worker;
 
@@ -102,6 +104,22 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
+
+        beforeInput = Fields.area(10, 35);
+        beforeInput.setLineWrap(false);
+        afterInput = Fields.area(10, 35);
+        afterInput.setLineWrap(false);
+        outputArea = Fields.output(12, 45);
+        outputArea.setLineWrap(false);
+
+        filterNoiseCheck = Fields.check(I18n.get("cloud.kit.diff.ignoreMeta"), true);
+        filterNoiseCheck.setToolTipText(I18n.get("k8s.diff.filterNoise"));
+        customIgnoreField = Fields.text("");
+        filterKeywordField = Fields.text("");
+
+        runButton = Buttons.primary(I18n.get("devtools.run"), WorkbenchIcons.play());
+        cancelButton = Buttons.secondary(I18n.get("devtools.cancel"), WorkbenchIcons.stop());
 
         FormGrid options = new FormGrid();
         options.row("", filterNoiseCheck);
@@ -109,39 +127,59 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
         options.row(I18n.get("k8s.diff.filterKeyword"), filterKeywordField);
         options.fullRow(Fields.note(I18n.get("k8s.diff.hint")));
 
-        JPanel heading = Layouts.box(0, Tokens.SPACE_SM);
-        heading.add(Fields.scrollVertical(options), BorderLayout.CENTER);
-        heading.setPreferredSize(new Dimension(0, Math.min(180, options.getPreferredSize().height + 14)));
+        Card optionsCard = Card.collapsible(I18n.get("tool.netdiag.label.options"));
+        optionsCard.setContent(options);
 
         // Before 输入卡片
         Card beforeCard = Card.flush(I18n.get("k8s.diff.before"));
-        beforeCard.setContent(Fields.scroll(beforeInput));
-        JButton loadBefore = Buttons.snug(I18n.get("devtools.open"));
+        beforeCard.setContent(CodeEditor.wrap(beforeInput, true).enableFileDrop(2_000_000, statusStrip::error));
+        JButton loadBefore = Buttons.snug(I18n.get("devtools.open"), WorkbenchIcons.folder());
         loadBefore.addActionListener(e -> loadFile(beforeInput));
         JButton sampleBtn = Buttons.snug(I18n.get("devtools.sample"));
         sampleBtn.addActionListener(e -> {
             beforeInput.setText(SAMPLE_BEFORE);
+            beforeInput.setCaretPosition(0);
             afterInput.setText(SAMPLE_AFTER);
+            afterInput.setCaretPosition(0);
+            statusStrip.clear();
+        });
+        JButton swapBtn = Buttons.snug(I18n.get("cloud.kit.diff.swap"));
+        swapBtn.addActionListener(e -> {
+            String tmp = beforeInput.getText();
+            beforeInput.setText(afterInput.getText());
+            beforeInput.setCaretPosition(0);
+            afterInput.setText(tmp);
+            afterInput.setCaretPosition(0);
+            statusStrip.clear();
         });
         beforeCard.addHeaderAction(loadBefore);
         beforeCard.addHeaderAction(sampleBtn);
+        beforeCard.addHeaderAction(swapBtn);
 
         // After 输入卡片
         Card afterCard = Card.flush(I18n.get("k8s.diff.after"));
-        afterCard.setContent(Fields.scroll(afterInput));
-        JButton loadAfter = Buttons.snug(I18n.get("devtools.open"));
+        afterCard.setContent(CodeEditor.wrap(afterInput, true).enableFileDrop(2_000_000, statusStrip::error));
+        JButton loadAfter = Buttons.snug(I18n.get("devtools.open"), WorkbenchIcons.folder());
         loadAfter.addActionListener(e -> loadFile(afterInput));
+        JButton clearBtn = Buttons.snug(I18n.get("devtools.clear"), WorkbenchIcons.clear());
+        clearBtn.addActionListener(e -> {
+            beforeInput.setText("");
+            afterInput.setText("");
+            outputArea.setText("");
+            statusStrip.clear();
+        });
         afterCard.addHeaderAction(loadAfter);
+        afterCard.addHeaderAction(clearBtn);
 
         Component inputSplit = Layouts.splitHorizontal(beforeCard, afterCard, 0.5, 0.5);
         inputSplit.setMinimumSize(new Dimension(200, 150));
 
         // Output 输出卡片
         Card resultCard = Card.flush(I18n.get("devtools.output"));
-        resultCard.setContent(Fields.scroll(outputArea));
-        JButton copyBtn = Buttons.snug(I18n.get("devtools.copy"));
-        copyBtn.addActionListener(e -> UIUtils.copyToClipboard(outputArea.getText()));
-        JButton saveBtn = Buttons.snug(I18n.get("devtools.save"));
+        resultCard.setContent(CodeEditor.wrap(outputArea, true));
+        JButton copyBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyBtn, outputArea::getText, statusStrip);
+        JButton saveBtn = Buttons.snug(I18n.get("devtools.save"), WorkbenchIcons.download());
         saveBtn.addActionListener(e -> saveOutputFile());
         resultCard.addHeaderAction(copyBtn);
         resultCard.addHeaderAction(saveBtn);
@@ -149,12 +187,12 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
 
         Component mainSplit = Layouts.splitVertical(inputSplit, resultCard, 0.45);
 
-        // 底部动作栏
-        JPanel actions = Layouts.box();
-        actions.add(statusLabel);
+        // 底部状态与动作栏
+        JPanel actions = Layouts.box(Tokens.SPACE_MD, 0);
+        actions.add(statusStrip, BorderLayout.CENTER);
         actions.add(Layouts.wrapRow(cancelButton, runButton), BorderLayout.EAST);
 
-        root.add(heading, BorderLayout.NORTH);
+        root.add(optionsCard, BorderLayout.NORTH);
         root.add(mainSplit, BorderLayout.CENTER);
         root.add(actions, BorderLayout.SOUTH);
 
@@ -167,8 +205,21 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
 
         runButton.addActionListener(e -> executeDiff());
 
+        // Ctrl/Cmd + Enter 快捷触发对比
+        KeyStroke runKey = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx());
+        Action runAction = new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                executeDiff();
+            }
+        };
+        root.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(runKey, "k8s.diff.run");
+        root.getActionMap().put("k8s.diff.run", runAction);
+
         beforeInput.setText(SAMPLE_BEFORE);
+        beforeInput.setCaretPosition(0);
         afterInput.setText(SAMPLE_AFTER);
+        afterInput.setCaretPosition(0);
 
         return root;
     }
@@ -189,7 +240,7 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
 
         runButton.setEnabled(false);
         cancelButton.setEnabled(true);
-        statusLabel.setText(I18n.get("devtools.working"));
+        statusStrip.info(I18n.get("devtools.working"));
 
         worker = new SwingWorker<>() {
             @Override
@@ -203,13 +254,12 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
                     if (!isCancelled()) {
                         outputArea.setText(get());
                         outputArea.setCaretPosition(0);
-                        statusLabel.setText(I18n.get("devtools.done"));
+                        statusStrip.success(I18n.get("devtools.done"));
                     } else {
-                        statusLabel.setText(I18n.get("devtools.cancelled"));
+                        statusStrip.warn(I18n.get("devtools.cancelled"));
                     }
                 } catch (Exception error) {
-                    statusLabel.setText(Errors.describeRoot(error));
-                    statusLabel.setToolTipText(statusLabel.getText());
+                    statusStrip.error(Errors.describeRoot(error));
                 } finally {
                     worker = null;
                     runButton.setEnabled(true);
@@ -229,8 +279,10 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
                 throw new IllegalArgumentException(I18n.get("devtools.inputLimit"));
             }
             target.setText(Files.readString(path));
+            target.setCaretPosition(0);
+            statusStrip.clear();
         } catch (Exception error) {
-            UIUtils.error(target, Errors.describeRoot(error));
+            statusStrip.error(Errors.describeRoot(error));
         }
     }
 
@@ -242,8 +294,9 @@ public final class K8sManifestDiffPanel extends ToolPanel implements ManagedReso
         try {
             new com.aqishi.toolbox.vault.AtomicFiles()
                     .write(path, outputArea.getText().getBytes(StandardCharsets.UTF_8));
+            statusStrip.success(I18n.get("devtools.saved"));
         } catch (Exception error) {
-            UIUtils.error(outputArea, Errors.describeRoot(error));
+            statusStrip.error(Errors.describeRoot(error));
         }
     }
 

@@ -10,9 +10,11 @@ import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.Tables;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
@@ -23,6 +25,8 @@ import javax.swing.border.EmptyBorder;
 import javax.swing.table.AbstractTableModel;
 import javax.swing.table.DefaultTableCellRenderer;
 import java.awt.*;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -54,6 +58,8 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
     private static final long SINGLE_MAX_BYTES = EncodingBatchService.DEFAULT_MAX_BYTES;
     /** 预览区最多放多少字符：几十 MB 文本塞进 JTextArea 会卡住 EDT。 */
     private static final int PREVIEW_CHARS = 200_000;
+    /** 乱码诊断采样上限：避免超大粘贴文本在 EDT 上触发耗时组合穷举。 */
+    private static final int MOJIBAKE_SAMPLE_CHARS = 64 * 1024;
 
     /** 目标编码下拉框的选项；null 表示沿用源编码。 */
     private static final String[] TARGET_CHARSETS = {
@@ -72,8 +78,9 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
     private static final int COL_LINES = 6;
     private static final int COL_STATUS = 7;
 
-    private final EncodingBatchService service;
-    private final EncodingDetector detector;
+    private volatile EncodingBatchService service;
+    private volatile EncodingDetector detector;
+    private JTabbedPane tabs;
 
     // ---- 批量转换 ----
     private JTextField rootField;
@@ -126,7 +133,7 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
     private List<MojibakeRepair.Candidate> mojibakeCandidates = List.of();
 
     public FileEncodingPanel() {
-        this(ToolCatalog.FILE_ENCODING, new EncodingBatchService(), new EncodingDetector());
+        super(ToolCatalog.FILE_ENCODING);
     }
 
     public FileEncodingPanel(ToolDescriptor descriptor, EncodingBatchService service, EncodingDetector detector) {
@@ -135,9 +142,37 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         this.detector = Objects.requireNonNull(detector, "detector");
     }
 
+    private EncodingBatchService getService() {
+        EncodingBatchService current = this.service;
+        if (current == null) {
+            synchronized (this) {
+                current = this.service;
+                if (current == null) {
+                    current = new EncodingBatchService();
+                    this.service = current;
+                }
+            }
+        }
+        return current;
+    }
+
+    private EncodingDetector getDetector() {
+        EncodingDetector current = this.detector;
+        if (current == null) {
+            synchronized (this) {
+                current = this.detector;
+                if (current == null) {
+                    current = new EncodingDetector();
+                    this.detector = current;
+                }
+            }
+        }
+        return current;
+    }
+
     @Override
     protected JComponent build() {
-        JTabbedPane tabs = new JTabbedPane();
+        tabs = new JTabbedPane();
         tabs.addTab(I18n.get("tool.fileencoding.tab.batch"), buildBatchTab());
         tabs.addTab(I18n.get("tool.fileencoding.tab.single"), buildSingleTab());
         tabs.addTab(I18n.get("tool.fileencoding.tab.mojibake"), buildMojibakeTab());
@@ -187,11 +222,12 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         form.caption(I18n.get("tool.fileencoding.caption.batch",
                 Math.round(EncodingBatchService.DEFAULT_CONFIDENCE_THRESHOLD * 100)));
 
-        Card settings = Card.titled(I18n.get("tool.fileencoding.card.settings"));
+        Card settings = Card.collapsible(I18n.get("tool.fileencoding.card.settings"));
         settings.setContent(form);
 
         tableModel = new BatchTableModel();
         table = new JTable(tableModel);
+        Tables.style(table);
         table.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
         table.setAutoCreateRowSorter(true);
         table.setFillsViewportHeight(true);
@@ -204,6 +240,18 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         for (int column = 0; column < widths.length; column++) {
             table.getColumnModel().getColumn(column).setPreferredWidth(widths[column]);
         }
+        table.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    int viewRow = table.rowAtPoint(e.getPoint());
+                    int col = table.columnAtPoint(e.getPoint());
+                    if (viewRow >= 0 && col != COL_SELECTED && col != COL_CHARSET) {
+                        openRowInSingleTab(tableModel.row(table.convertRowIndexToModel(viewRow)));
+                    }
+                }
+            }
+        });
 
         JButton selectAll = Buttons.ghost(I18n.get("tool.fileencoding.btn.selectAll"));
         JButton selectNone = Buttons.ghost(I18n.get("tool.fileencoding.btn.selectNone"));
@@ -220,6 +268,10 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         tableCard.addHeaderAction(cancelButton);
         tableCard.addHeaderAction(scanButton);
         tableCard.addHeaderAction(convertButton);
+
+        DropZones.installSingleFileDrop(rootField, this::handleDroppedPath);
+        DropZones.installSingleFileDrop(table, this::handleDroppedPath);
+        DropZones.installSingleFileDrop(tableCard, this::handleDroppedPath);
 
         progressBar = new JProgressBar(0, 100);
         progressBar.setStringPainted(false);
@@ -294,7 +346,7 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         SwingWorker<EncodingBatchService.ScanResult, Integer> worker = new SwingWorker<>() {
             @Override
             protected EncodingBatchService.ScanResult doInBackground() throws IOException {
-                return service.scan(options, cancellation::get, (done, total, current) -> publish(done));
+                return getService().scan(options, cancellation::get, (done, total, current) -> publish(done));
             }
 
             @Override
@@ -425,7 +477,7 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         SwingWorker<EncodingBatchService.ConvertSummary, Integer> worker = new SwingWorker<>() {
             @Override
             protected EncodingBatchService.ConvertSummary doInBackground() {
-                return service.convert(requests, options, cancellation::get,
+                return getService().convert(requests, options, cancellation::get,
                         (done, total, current) -> publish(done));
             }
 
@@ -871,6 +923,10 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         });
         saveButton.addActionListener(event -> saveAs());
 
+        DropZones.installSingleFileDrop(sourceCard, this::handleSingleDrop);
+        DropZones.installSingleFileDrop(hexField, this::handleSingleDrop);
+        DropZones.installSingleFileDrop(previewArea, this::handleSingleDrop);
+
         JPanel tab = Layouts.box(0, Tokens.SPACE_MD);
         tab.setBorder(new EmptyBorder(Tokens.SPACE_SM, 0, 0, 0));
         tab.add(sourceCard, BorderLayout.NORTH);
@@ -879,16 +935,65 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
         return tab;
     }
 
+    private void handleDroppedPath(Path path) {
+        if (path == null) {
+            return;
+        }
+        if (Files.isDirectory(path)) {
+            rootField.setText(path.toAbsolutePath().toString());
+        } else if (Files.isRegularFile(path)) {
+            openFileInSingleTab(path);
+        }
+    }
+
+    private void handleSingleDrop(Path path) {
+        if (path == null) {
+            return;
+        }
+        if (Files.isDirectory(path)) {
+            rootField.setText(path.toAbsolutePath().toString());
+            if (tabs != null) {
+                tabs.setSelectedIndex(0);
+            }
+        } else if (Files.isRegularFile(path)) {
+            loadSingleFile(path);
+        }
+    }
+
+    private void openRowInSingleTab(BatchRow row) {
+        if (row == null || row.scan == null || row.scan.path() == null) {
+            return;
+        }
+        openFileInSingleTab(row.scan.path());
+    }
+
+    private void openFileInSingleTab(Path path) {
+        if (tabs != null) {
+            tabs.setSelectedIndex(1);
+        }
+        loadSingleFile(path);
+    }
+
     private void openSingleFile() {
         JFileChooser chooser = new JFileChooser(lastDirectory);
         if (chooser.showOpenDialog(getView()) != JFileChooser.APPROVE_OPTION) {
             return;
         }
-        File file = chooser.getSelectedFile();
-        lastDirectory = file.getParentFile();
-        loadSingle(file.getName(), () -> {
+        loadSingleFile(chooser.getSelectedFile().toPath());
+    }
+
+    private void loadSingleFile(Path path) {
+        if (path == null) {
+            return;
+        }
+        Path parent = path.toAbsolutePath().getParent();
+        if (parent != null) {
+            lastDirectory = parent.toFile();
+        }
+        String fileName = path.getFileName() == null ? path.toString() : path.getFileName().toString();
+        loadSingle(fileName, () -> {
             // 多读一个字节即可判断是否超限，不必相信可能随时变化的 File.length()
-            try (InputStream in = Files.newInputStream(file.toPath())) {
+            try (InputStream in = Files.newInputStream(path)) {
                 byte[] bytes = in.readNBytes((int) SINGLE_MAX_BYTES + 1);
                 if (bytes.length > SINGLE_MAX_BYTES) {
                     throw new FileTooLargeException();
@@ -975,7 +1080,7 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
 
     /** 后台线程：探测，并为每个候选与常用编码各做一次严格解码和预览。 */
     private Loaded analyzeSingle(String name, byte[] bytes) {
-        EncodingDetector.Result detection = detector.detect(bytes);
+        EncodingDetector.Result detection = getDetector().detect(bytes);
         List<Preview> previews = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
         for (EncodingDetector.Candidate candidate : detection.candidates()) {
@@ -1180,7 +1285,9 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
             setMojibakeStatus(I18n.get("tool.fileencoding.mojibake.empty"), Tokens.warning());
             return;
         }
-        MojibakeRepair.Report report = MojibakeRepair.repair(input);
+        boolean clipped = input.length() > MOJIBAKE_SAMPLE_CHARS;
+        String sample = clipped ? input.substring(0, MOJIBAKE_SAMPLE_CHARS) : input;
+        MojibakeRepair.Report report = MojibakeRepair.repair(sample);
         mojibakeCandidates = report.candidates();
         mojibakeListModel.clear();
         for (MojibakeRepair.Candidate candidate : report.candidates()) {
@@ -1193,6 +1300,9 @@ public class FileEncodingPanel extends ToolPanel implements ManagedResourceOwner
             status.append(I18n.get("tool.fileencoding.mojibake.none"));
         } else {
             status.append(I18n.get("tool.fileencoding.mojibake.found", report.candidates().size()));
+        }
+        if (clipped) {
+            status.append(" · ").append(I18n.get("tool.fileencoding.single.clipped", MOJIBAKE_SAMPLE_CHARS));
         }
         if (report.irreversible()) {
             status.append(' ').append(I18n.get("tool.fileencoding.mojibake.irreversible",

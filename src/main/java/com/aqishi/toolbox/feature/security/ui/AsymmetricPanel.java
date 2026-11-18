@@ -4,35 +4,54 @@ import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.security.domain.RSAUtils;
 import com.aqishi.toolbox.feature.security.domain.SM2Utils;
 import com.aqishi.toolbox.ui.ToolPanel;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.CodeEditor;
+import com.aqishi.toolbox.ui.kit.DropZones;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
-import com.aqishi.toolbox.util.UIUtils;
+import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.*;
 import java.awt.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
- * 非对称加密与签名面板（支持 RSA / SM2）。
+ * 非对称加密与签名工作台（支持 RSA / SM2，异步生成密钥对、算法切换密钥缓存、OAEP 填充与 PEM 文件拖放）。
  */
 public class AsymmetricPanel extends ToolPanel {
 
+    private static final String PADDING_PKCS1 = "RSA/ECB/PKCS1Padding";
+    private static final String PADDING_OAEP = "RSA/ECB/OAEPWithSHA-256AndMGF1Padding";
+
+    private final Map<String, String[]> keyCache = new HashMap<>();
+    private String activeAlgo = "RSA";
+
     private JComboBox<String> algoCombo;
     private JComboBox<Integer> keySizeCombo;
+    private JComboBox<String> rsaPaddingCombo;
     private JComboBox<String> sigAlgoCombo;
     private JLabel keySizeLabel;
+    private JLabel rsaPaddingLabel;
     private JLabel sigAlgoLabel;
-    
+
     private JTextArea pubKeyArea;
     private JTextArea priKeyArea;
     private JTextArea encryptInput;
     private JTextArea decryptInput;
     private JTextArea output;
+    private JButton genKeyBtn;
+    private StatusStrip statusStrip;
 
     public AsymmetricPanel() {
         super(ToolCatalog.ASYMMETRIC_CRYPTO);
@@ -41,45 +60,52 @@ public class AsymmetricPanel extends ToolPanel {
     @Override
     protected JComponent build() {
         JPanel root = Layouts.page();
+        statusStrip = new StatusStrip();
 
-        // ===== 密钥卡片：算法与公私钥同属一张表单，复制动作贴在各自行尾 =====
         algoCombo = Fields.combo(new String[]{"RSA", "SM2"});
         pubKeyArea = Fields.area(2, 40);
         priKeyArea = Fields.area(2, 40);
 
+        DropZones.installSingleFileDrop(pubKeyArea, path -> loadPemIntoArea(path, pubKeyArea));
+        DropZones.installSingleFileDrop(priKeyArea, path -> loadPemIntoArea(path, priKeyArea));
+
         keySizeCombo = Fields.combo(new Integer[]{1024, 2048, 4096}, 96);
         keySizeCombo.setSelectedItem(2048);
         keySizeLabel = Fields.label("密钥长度：");
+        rsaPaddingCombo = Fields.combo(new String[]{"PKCS#1 v1.5", "OAEP SHA-256"}, 130);
+        rsaPaddingLabel = Fields.label(I18n.get("security.asymmetric.padding"));
 
-        JButton genKeyBtn = Buttons.secondary("生成密钥对");
-        JButton copyPubBtn = Buttons.ghost("复制公钥");
-        JButton copyPriBtn = Buttons.ghost("复制私钥");
+        genKeyBtn = Buttons.secondary("生成密钥对", WorkbenchIcons.refresh());
+        JButton copyPubBtn = Buttons.ghost(I18n.get("security.asymmetric.copyPub"), WorkbenchIcons.copy());
+        JButton copyPriBtn = Buttons.ghost(I18n.get("security.asymmetric.copyPri"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyPubBtn, () -> pubKeyArea.getText().trim(), statusStrip);
+        Buttons.bindCopy(copyPriBtn, () -> priKeyArea.getText().trim(), statusStrip);
 
         FormGrid keyForm = new FormGrid();
         keyForm.row("算法：", algoCombo);
         keyForm.row("公钥：", boxedScroll(pubKeyArea), copyPubBtn);
         keyForm.row("私钥：", boxedScroll(priKeyArea), copyPriBtn);
 
-        Card keyCard = Card.titled("密钥对配置与生成");
+        Card keyCard = Card.collapsible(I18n.get("security.asymmetric.keyConfigTitle"));
         keyCard.setContent(keyForm);
-        // 密钥长度只在 RSA 下可见，跟生成按钮绑在标题右侧一起显隐，位置更好找
         keyCard.addHeaderAction(keySizeLabel);
         keyCard.addHeaderAction(keySizeCombo);
+        keyCard.addHeaderAction(rsaPaddingLabel);
+        keyCard.addHeaderAction(rsaPaddingCombo);
         keyCard.addHeaderAction(genKeyBtn);
 
-        // ===== 操作卡片：两个输入左右并排，动作合并成一行操作条 =====
-        encryptInput = Fields.area(2, 40);
-        decryptInput = Fields.area(2, 40);
+        encryptInput = Fields.area(3, 40);
+        decryptInput = Fields.area(3, 40);
 
         sigAlgoCombo = Fields.combo(
                 new String[]{"SHA256withRSA", "SHA1withRSA", "MD5withRSA"}, 150);
         sigAlgoLabel = Fields.label("签名算法：");
 
-        JButton encryptBtn = Buttons.primary("公钥加密");
+        JButton encryptBtn = Buttons.primary("公钥加密", WorkbenchIcons.play());
         JButton decryptBtn = Buttons.secondary("私钥解密");
         JButton signBtn = Buttons.secondary("私钥签名");
         JButton verifyBtn = Buttons.secondary("公钥验签");
-        JButton clearBtn = Buttons.ghost("清空");
+        JButton clearBtn = Buttons.ghost("清空", WorkbenchIcons.clear());
 
         ActionBar actions = new ActionBar();
         actions.right(encryptBtn);
@@ -88,8 +114,6 @@ public class AsymmetricPanel extends ToolPanel {
         actions.right(verifyBtn);
         actions.right(clearBtn);
 
-        // 签名算法放操作条左端，紧挨着「私钥签名 / 公钥验签」，用到它的地方就在旁边。
-        // 用 BorderLayout 而不是把下拉丢进 ActionBar：BoxLayout 会把下拉框拉到几百像素宽。
         JPanel sigGroup = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
         sigGroup.setOpaque(false);
         sigGroup.add(sigAlgoLabel);
@@ -108,157 +132,33 @@ public class AsymmetricPanel extends ToolPanel {
         Card opCard = Card.titled("加解密与签名验签");
         opCard.setContent(opBody);
 
-        // ===== 输出区占满剩余空间：签名、密钥说明都是长文本 =====
         output = Fields.output(6, 40);
+        CodeEditor outputEditor = CodeEditor.wrap(output, false);
         Card outputCard = Card.flush("输出结果");
-        outputCard.setContent(Fields.scroll(output));
+        JButton swapOutBtn = Buttons.snug(I18n.get("security.crypto.swap"), WorkbenchIcons.swap());
+        swapOutBtn.setToolTipText(I18n.get("security.asymmetric.swapTip"));
+        JButton copyOutBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopy(copyOutBtn, output::getText, statusStrip);
+        outputCard.addHeaderAction(swapOutBtn);
+        outputCard.addHeaderAction(copyOutBtn);
+        outputCard.setContent(outputEditor);
 
-        // 两张配置卡片按内容高度堆在顶部，剩下的高度全给输出卡片
-        root.add(Layouts.stack(Tokens.SPACE_LG, keyCard, opCard), BorderLayout.NORTH);
+        root.add(Layouts.stack(Tokens.SPACE_MD, keyCard, opCard), BorderLayout.NORTH);
         root.add(outputCard, BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
 
-        // ===== 逻辑与事件绑定 =====
-        algoCombo.addActionListener(e -> {
-            boolean isRsa = "RSA".equals(algoCombo.getSelectedItem());
-            keySizeCombo.setVisible(isRsa);
-            keySizeLabel.setVisible(isRsa);
-            sigAlgoCombo.setVisible(isRsa);
-            sigAlgoLabel.setVisible(isRsa);
-            // 清空旧数据
-            pubKeyArea.setText("");
-            priKeyArea.setText("");
-            output.setText("");
-        });
+        algoCombo.addActionListener(e -> onAlgorithmChanged());
+        genKeyBtn.addActionListener(e -> generateKeyAsync());
+        encryptBtn.addActionListener(e -> runEncrypt());
+        decryptBtn.addActionListener(e -> runDecrypt());
+        signBtn.addActionListener(e -> runSign());
+        verifyBtn.addActionListener(e -> runVerify());
 
-        genKeyBtn.addActionListener(e -> {
-            String algo = (String) algoCombo.getSelectedItem();
-            try {
-                if ("RSA".equals(algo)) {
-                    int size = (int) keySizeCombo.getSelectedItem();
-                    RSAUtils.RSAKeyPair kp = RSAUtils.generateKeyPair(size);
-                    pubKeyArea.setText(kp.publicKey);
-                    priKeyArea.setText(kp.privateKey);
-                    output.setText("[信息] RSA 密钥对已生成（长度：" + size + " 位）。\n\n公钥格式：Base64 (X.509)\n私钥格式：Base64 (PKCS#8)");
-                } else {
-                    SM2Utils.SM2KeyPair kp = SM2Utils.generateKeyPair();
-                    pubKeyArea.setText(kp.publicKey);
-                    priKeyArea.setText(kp.privateKey);
-                    output.setText("[信息] SM2 密钥对已生成（256 位）。\n\n公钥格式：Hex (04非压缩)\n私钥格式：Hex (D值)");
-                }
-            } catch (Exception ex) {
-                UIUtils.error(root, "密钥生成失败：" + ex.getMessage());
-            }
-        });
-
-        copyPubBtn.addActionListener(e -> {
-            String pub = pubKeyArea.getText().trim();
-            if (pub.isEmpty()) {
-                UIUtils.error(root, "公钥为空");
-                return;
-            }
-            UIUtils.copyToClipboard(pub);
-            output.setText("[信息] 公钥已复制到剪贴板。");
-        });
-
-        copyPriBtn.addActionListener(e -> {
-            String pri = priKeyArea.getText().trim();
-            if (pri.isEmpty()) {
-                UIUtils.error(root, "私钥为空");
-                return;
-            }
-            UIUtils.copyToClipboard(pri);
-            output.setText("[信息] 私钥已复制到剪贴板。");
-        });
-
-        encryptBtn.addActionListener(e -> {
-            String algo = (String) algoCombo.getSelectedItem();
-            String pub = pubKeyArea.getText().trim();
-            String text = encryptInput.getText();
-            if (pub.isEmpty()) { UIUtils.error(root, "请先生成或输入公钥"); return; }
-            if (text.isEmpty()) { UIUtils.error(root, "请输入要加密的文本"); return; }
-            try {
-                if ("RSA".equals(algo)) {
-                    String cipher = RSAUtils.encrypt(text, pub);
-                    output.setText("[RSA 加密结果 (Base64)]\n\n" + cipher);
-                    decryptInput.setText(cipher);
-                } else {
-                    String cipher = SM2Utils.encrypt(text, pub);
-                    output.setText("[SM2 加密结果 (Base64)]\n\n" + cipher);
-                    decryptInput.setText(cipher);
-                }
-            } catch (Exception ex) {
-                UIUtils.error(root, "加密失败：" + ex.getMessage());
-            }
-        });
-
-        decryptBtn.addActionListener(e -> {
-            String algo = (String) algoCombo.getSelectedItem();
-            String pri = priKeyArea.getText().trim();
-            String text = decryptInput.getText().trim();
-            if (pri.isEmpty()) { UIUtils.error(root, "请先生成或输入私钥"); return; }
-            if (text.isEmpty()) { UIUtils.error(root, "请输入要解密的密文"); return; }
-            try {
-                if ("RSA".equals(algo)) {
-                    String plain = RSAUtils.decrypt(text, pri);
-                    output.setText("[RSA 解密结果]\n\n" + plain);
-                } else {
-                    String plain = SM2Utils.decrypt(text, pri);
-                    output.setText("[SM2 解密结果]\n\n" + plain);
-                }
-            } catch (Exception ex) {
-                UIUtils.error(root, "解密失败：" + ex.getMessage());
-            }
-        });
-
-        signBtn.addActionListener(e -> {
-            String algo = (String) algoCombo.getSelectedItem();
-            String pri = priKeyArea.getText().trim();
-            String text = encryptInput.getText();
-            if (pri.isEmpty()) { UIUtils.error(root, "请先生成或输入私钥"); return; }
-            if (text.isEmpty()) { UIUtils.error(root, "请在上方输入要签名的明文"); return; }
-            try {
-                if ("RSA".equals(algo)) {
-                    String sigAlgo = (String) sigAlgoCombo.getSelectedItem();
-                    String sig = RSAUtils.sign(text, pri, sigAlgo);
-                    output.setText("[RSA 签名结果 (Base64)]\n算法：" + sigAlgo + "\n\n" + sig);
-                    decryptInput.setText(sig);
-                } else {
-                    String sig = SM2Utils.sign(text, pri);
-                    output.setText("[SM2 签名结果 (Base64)]\n算法：SM3withSM2\n\n" + sig);
-                    decryptInput.setText(sig);
-                }
-            } catch (Exception ex) {
-                UIUtils.error(root, "签名失败：" + ex.getMessage());
-            }
-        });
-
-        verifyBtn.addActionListener(e -> {
-            String algo = (String) algoCombo.getSelectedItem();
-            String pub = pubKeyArea.getText().trim();
-            String text = encryptInput.getText();
-            String sig = decryptInput.getText().trim();
-            if (pub.isEmpty()) { UIUtils.error(root, "请先生成或输入公钥"); return; }
-            if (text.isEmpty()) { UIUtils.error(root, "请输入原始明文"); return; }
-            if (sig.isEmpty()) { UIUtils.error(root, "请在下方输入签名值 (Base64)"); return; }
-            try {
-                if ("RSA".equals(algo)) {
-                    String sigAlgo = (String) sigAlgoCombo.getSelectedItem();
-                    boolean ok = RSAUtils.verify(text, sig, pub, sigAlgo);
-                    if (ok) {
-                        output.setText("[RSA 验签结果]\n算法：" + sigAlgo + "\n\n✓ 验签通过 — 签名有效，消息未被篡改。");
-                    } else {
-                        output.setText("[RSA 验签结果]\n算法：" + sigAlgo + "\n\n✗ 验签失败 — 签名无效或消息已被篡改！");
-                    }
-                } else {
-                    boolean ok = SM2Utils.verify(text, sig, pub);
-                    if (ok) {
-                        output.setText("[SM2 验签结果]\n算法：SM3withSM2\n\n✓ 验签通过 — 签名有效，消息未被篡改。");
-                    } else {
-                        output.setText("[SM2 验签结果]\n算法：SM3withSM2\n\n✗ 验签失败 — 签名无效或消息已被篡改！");
-                    }
-                }
-            } catch (Exception ex) {
-                UIUtils.error(root, "验签失败：" + ex.getMessage());
+        swapOutBtn.addActionListener(e -> {
+            String out = output.getText();
+            if (!out.isEmpty()) {
+                decryptInput.setText(out);
+                decryptInput.setCaretPosition(0);
             }
         });
 
@@ -266,24 +166,171 @@ public class AsymmetricPanel extends ToolPanel {
             encryptInput.setText("");
             decryptInput.setText("");
             output.setText("");
+            statusStrip.clear();
         });
 
         return root;
     }
 
-    /**
-     * 卡片内部嵌的文本域滚动区。
-     *
-     * <p>卡片底色与文本域底色相同，不描一条细线的话输入框会整个「消失」在卡片里；
-     * 这里只用最弱的分隔色画 1px，不会和卡片描边叠成双层边框。</p>
-     */
+    private void onAlgorithmChanged() {
+        keyCache.put(activeAlgo, new String[]{pubKeyArea.getText(), priKeyArea.getText()});
+        activeAlgo = (String) algoCombo.getSelectedItem();
+        boolean isRsa = "RSA".equals(activeAlgo);
+        keySizeCombo.setVisible(isRsa);
+        keySizeLabel.setVisible(isRsa);
+        rsaPaddingCombo.setVisible(isRsa);
+        rsaPaddingLabel.setVisible(isRsa);
+        sigAlgoCombo.setVisible(isRsa);
+        sigAlgoLabel.setVisible(isRsa);
+
+        String[] cached = keyCache.get(activeAlgo);
+        pubKeyArea.setText(cached == null ? "" : cached[0]);
+        priKeyArea.setText(cached == null ? "" : cached[1]);
+        output.setText("");
+        statusStrip.clear();
+    }
+
+    private void generateKeyAsync() {
+        String algo = (String) algoCombo.getSelectedItem();
+        int size = keySizeCombo.getSelectedItem() == null ? 2048 : (int) keySizeCombo.getSelectedItem();
+        genKeyBtn.setEnabled(false);
+        statusStrip.info(I18n.get("security.asymmetric.generating"));
+
+        new SwingWorker<String[], Void>() {
+            @Override
+            protected String[] doInBackground() throws Exception {
+                if ("RSA".equals(algo)) {
+                    RSAUtils.RSAKeyPair kp = RSAUtils.generateKeyPair(size);
+                    return new String[]{kp.publicKey, kp.privateKey};
+                }
+                SM2Utils.SM2KeyPair kp = SM2Utils.generateKeyPair();
+                return new String[]{kp.publicKey, kp.privateKey};
+            }
+
+            @Override
+            protected void done() {
+                genKeyBtn.setEnabled(true);
+                try {
+                    String[] pair = get();
+                    pubKeyArea.setText(pair[0]);
+                    priKeyArea.setText(pair[1]);
+                    keyCache.put(algo, pair);
+                    statusStrip.success(algo + ("RSA".equals(algo) ? " (" + size + ")" : " (256)"));
+                } catch (Exception ex) {
+                    statusStrip.error(Errors.describeRoot(ex));
+                }
+            }
+        }.execute();
+    }
+
+    private void runEncrypt() {
+        String algo = (String) algoCombo.getSelectedItem();
+        String pub = normalizeKeyText(pubKeyArea.getText());
+        String text = encryptInput.getText();
+        if (pub.isEmpty()) { statusStrip.warn("请先生成或输入公钥"); return; }
+        if (text.isEmpty()) { statusStrip.warn("请输入要加密的文本"); return; }
+        try {
+            String cipher = "RSA".equals(algo)
+                    ? RSAUtils.encrypt(text, pub, selectedRsaPadding())
+                    : SM2Utils.encrypt(text, pub);
+            output.setText(cipher);
+            decryptInput.setText(cipher);
+            statusStrip.success(algo);
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
+        }
+    }
+
+    private void runDecrypt() {
+        String algo = (String) algoCombo.getSelectedItem();
+        String pri = normalizeKeyText(priKeyArea.getText());
+        String text = decryptInput.getText().trim();
+        if (pri.isEmpty()) { statusStrip.warn("请先生成或输入私钥"); return; }
+        if (text.isEmpty()) { statusStrip.warn("请输入要解密的密文"); return; }
+        try {
+            String plain = "RSA".equals(algo)
+                    ? RSAUtils.decrypt(text, pri, selectedRsaPadding())
+                    : SM2Utils.decrypt(text, pri);
+            output.setText(plain);
+            statusStrip.success(algo);
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
+        }
+    }
+
+    private void runSign() {
+        String algo = (String) algoCombo.getSelectedItem();
+        String pri = normalizeKeyText(priKeyArea.getText());
+        String text = encryptInput.getText();
+        if (pri.isEmpty()) { statusStrip.warn("请先生成或输入私钥"); return; }
+        if (text.isEmpty()) { statusStrip.warn("请在上方输入要签名的明文"); return; }
+        try {
+            String sig = "RSA".equals(algo)
+                    ? RSAUtils.sign(text, pri, (String) sigAlgoCombo.getSelectedItem())
+                    : SM2Utils.sign(text, pri);
+            output.setText(sig);
+            decryptInput.setText(sig);
+            statusStrip.success(algo);
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
+        }
+    }
+
+    private void runVerify() {
+        String algo = (String) algoCombo.getSelectedItem();
+        String pub = normalizeKeyText(pubKeyArea.getText());
+        String text = encryptInput.getText();
+        String sig = decryptInput.getText().trim();
+        if (pub.isEmpty()) { statusStrip.warn("请先生成或输入公钥"); return; }
+        if (text.isEmpty()) { statusStrip.warn("请输入原始明文"); return; }
+        if (sig.isEmpty()) { statusStrip.warn("请在下方输入签名值 (Base64)"); return; }
+        try {
+            boolean ok = "RSA".equals(algo)
+                    ? RSAUtils.verify(text, sig, pub, (String) sigAlgoCombo.getSelectedItem())
+                    : SM2Utils.verify(text, sig, pub);
+            if (ok) {
+                statusStrip.success("✓ 验签通过 — 签名有效");
+            } else {
+                statusStrip.error("✗ 验签失败 — 签名无效或消息已被篡改");
+            }
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
+        }
+    }
+
+    private String selectedRsaPadding() {
+        return rsaPaddingCombo.getSelectedIndex() == 1 ? PADDING_OAEP : PADDING_PKCS1;
+    }
+
+    private void loadPemIntoArea(java.nio.file.Path path, JTextArea target) {
+        try {
+            String content = Files.readString(path, StandardCharsets.UTF_8);
+            target.setText(normalizeKeyText(content));
+            statusStrip.success(path.getFileName().toString());
+        } catch (Exception ex) {
+            statusStrip.error(Errors.describeRoot(ex));
+        }
+    }
+
+    private static String normalizeKeyText(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.contains("-----BEGIN ")) {
+            return trimmed.replaceAll("-----BEGIN [^-]+-----", "")
+                    .replaceAll("-----END [^-]+-----", "")
+                    .replaceAll("\\s+", "");
+        }
+        return trimmed;
+    }
+
     private static JScrollPane boxedScroll(JTextArea area) {
         JScrollPane scroll = Fields.scroll(area);
         scroll.setBorder(KitBorders.lineSubtle(1, 1, 1, 1));
         return scroll;
     }
 
-    /** 卡片内的子区块：小标题压在输入框上方，两栏并排时标题不会被挤到左边一列 */
     private static JPanel titledArea(String title, JTextArea area) {
         JPanel box = Layouts.box(0, Tokens.SPACE_XS);
         box.add(Fields.caption(title), BorderLayout.NORTH);

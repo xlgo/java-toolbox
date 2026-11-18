@@ -7,6 +7,7 @@ import com.aqishi.toolbox.feature.network.ssh.domain.SshConnectionConfig;
 import com.aqishi.toolbox.feature.network.ssh.infra.SshConfigStore;
 import com.aqishi.toolbox.feature.network.ssh.ui.SshHostKeyPrompts;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
+import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.infra.docker.DockerConnectionOptions;
 import com.aqishi.toolbox.infra.docker.DockerConnectionOptions.SshMode;
 import com.aqishi.toolbox.ui.ToolPanel;
@@ -50,6 +51,8 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
     private final Map<String, JButton> actions = new LinkedHashMap<>();
     private JPanel settings;
     private JLabel statusLabel;
+    private Badges.BadgeLabel statusBadge;
+    private StatusStrip statusStrip;
     private JTable table;
     private DefaultTableModel model;
     private JTextArea output;
@@ -85,6 +88,11 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
 
     @Override
     protected JComponent build() {
+        statusStrip = new StatusStrip();
+        statusStrip.neutral(t("disconnected"));
+        statusLabel = Fields.caption(t("disconnected"));
+        statusLabel.setVisible(false);
+
         JPanel root = Layouts.page();
         executableField = Fields.text("docker");
         contextField = Fields.text("");
@@ -92,34 +100,35 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         useSshCheck = Fields.check(t("ssh"), false);
         sshCombo = Fields.combo(new SshConnectionConfig[0]);
         sshModeCombo = Fields.combo(SshMode.values());
-        sshModeCombo.addActionListener(
-                e -> {
-                    if (kindCombo != null) updateActions();
-                });
+        sshModeCombo.addActionListener(e -> {
+            if (kindCombo != null) updateActions();
+        });
         tunnelHostField = Fields.text("127.0.0.1");
         tunnelPortSpinner = Fields.spinner(2375, 1, 65535, 1);
+
         FormGrid tunnelForm = new FormGrid();
         JPanel target = Layouts.box(Tokens.SPACE_SM, 0);
         target.add(tunnelHostField, BorderLayout.CENTER);
-        target.add(
-                Layouts.wrapRow(Fields.caption(t("ssh.remotePort")), tunnelPortSpinner),
-                BorderLayout.EAST);
+        target.add(Layouts.wrapRow(Fields.caption(t("ssh.remotePort")), tunnelPortSpinner), BorderLayout.EAST);
         tunnelForm.row(t("ssh.remoteHost"), target);
         tunnelForm.fullRow(Fields.note(t("ssh.tunnelHint")));
         tunnelSettings = Layouts.box(0, 0);
         tunnelSettings.add(tunnelForm);
         tunnelSettings.setVisible(false);
-        connectBtn = button("connect", this::connect);
-        disconnectBtn = button("disconnect", this::disconnect);
-        cancelBtn = button("cancel", this::disconnect);
-        settingsBtn =
-                button(
-                        "settings",
-                        () -> {
-                            settings.setVisible(!settings.isVisible());
-                            getView().revalidate();
-                        });
+
+        statusBadge = Badges.neutral(I18n.get("cloud.kit.disconnected"));
+        connectBtn = Buttons.primary(t("connect"));
+        connectBtn.addActionListener(e -> connect());
+        disconnectBtn = Buttons.secondary(t("disconnect"));
+        disconnectBtn.addActionListener(e -> disconnect());
+        cancelBtn = Buttons.danger(t("cancel"));
+        cancelBtn.addActionListener(e -> disconnect());
+        settingsBtn = button("settings", () -> {
+            settings.setVisible(!settings.isVisible());
+            getView().revalidate();
+        });
         useSshCheck.addActionListener(e -> updateActions());
+
         FormGrid options = new FormGrid();
         options.row(t("executable"), executableField);
         options.row(t("context"), contextField);
@@ -128,61 +137,58 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         settings = Layouts.box(0, 0);
         settings.add(options);
         settings.setVisible(false);
+
         JPanel connection = Layouts.box(0, Tokens.SPACE_SM);
-        connection.add(
-                Layouts.wrapRow(
-                        useSshCheck,
-                        sshCombo,
-                        sshModeCombo,
-                        settingsBtn,
-                        connectBtn,
-                        disconnectBtn,
-                        cancelBtn),
-                BorderLayout.NORTH);
+        connection.add(Layouts.wrapRow(useSshCheck, sshCombo, sshModeCombo, settingsBtn), BorderLayout.NORTH);
         JPanel connectionBody = Layouts.box(0, Tokens.SPACE_SM);
         connectionBody.add(tunnelSettings, BorderLayout.NORTH);
         connectionBody.add(settings, BorderLayout.CENTER);
         connection.add(connectionBody, BorderLayout.CENTER);
+
         connectionCard = Card.titled(t("title")).setCollapsible(true);
+        connectionCard.addHeaderAction(statusBadge);
+        connectionCard.addHeaderAction(cancelBtn);
+        connectionCard.addHeaderAction(disconnectBtn);
+        connectionCard.addHeaderAction(connectBtn);
         connectionCard.setContent(connection);
         root.add(connectionCard, BorderLayout.NORTH);
+
         kindCombo = Fields.combo(Kind.values());
         allCheck = Fields.check(t("all"), true);
         filterField = Fields.text("");
         filterField.setToolTipText(t("filter"));
         refreshBtn = button("refresh", this::refresh);
-        inspectBtn = button("inspect", () -> selected((c, k, id) -> c.inspect(k, id)));
-        logsBtn =
-                button(
-                        "logs",
-                        () -> {
-                            int tail = (int) tailSpinner.getValue();
-                            selected((c, k, id) -> c.logs(id, tail));
-                        });
-        statsBtn = button("stats", () -> selected((c, k, id) -> c.stats(id)));
+        inspectBtn = button("inspect", () -> selected((c, k, id) -> formatJsonResult(c.inspect(k, id))));
+        logsBtn = button("logs", () -> {
+            int tail = (int) tailSpinner.getValue();
+            selected((c, k, id) -> c.logs(id, tail));
+        });
+        statsBtn = button("stats", () -> selected((c, k, id) -> formatJsonResult(c.stats(id))));
         pullBtn = button("pull", this::pull);
         createBtn = button("create", this::create);
-        deleteBtn = button("delete", this::delete);
+        deleteBtn = Buttons.danger(t("delete"));
+        deleteBtn.addActionListener(e -> delete());
         tailSpinner = Fields.spinner(200, 1, 10000, 100);
-        JPanel browser = Layouts.box(0, Tokens.SPACE_SM);
+
+        JPanel browserBody = Layouts.box(0, Tokens.SPACE_SM);
         FormGrid search = new FormGrid();
-        search.row(
-                t("resources"),
-                Layouts.wrapRow(kindCombo, allCheck, refreshBtn, pullBtn, createBtn));
+        search.row(t("resources"), Layouts.wrapRow(kindCombo, allCheck, refreshBtn, pullBtn, createBtn));
         search.row(t("filter"), filterField);
-        browser.add(search, BorderLayout.NORTH);
-        model =
-                new DefaultTableModel() {
-                    @Override
-                    public boolean isCellEditable(int r, int c) {
-                        return false;
-                    }
-                };
+        browserBody.add(search, BorderLayout.NORTH);
+
+        model = new DefaultTableModel() {
+            @Override
+            public boolean isCellEditable(int r, int c) {
+                return false;
+            }
+        };
         table = new JTable(model);
+        Tables.style(table);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setAutoCreateRowSorter(true);
         table.getSelectionModel().addListSelectionListener(e -> updateActions());
-        browser.add(Fields.scroll(table), BorderLayout.CENTER);
+        browserBody.add(Fields.scroll(table), BorderLayout.CENTER);
+
         JPanel operations = Layouts.box(0, Tokens.SPACE_XS);
         JPanel lifecycle = Layouts.wrapRow();
         for (String action : List.of("start", "stop", "restart", "pause", "unpause")) {
@@ -192,40 +198,38 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         }
         lifecycle.add(deleteBtn);
         operations.add(lifecycle, BorderLayout.NORTH);
-        operations.add(
-                Layouts.wrapRow(
-                        inspectBtn, logsBtn, Fields.caption(t("tail")), tailSpinner, statsBtn),
+        operations.add(Layouts.wrapRow(inspectBtn, logsBtn, Fields.caption(t("tail")), tailSpinner, statsBtn),
                 BorderLayout.SOUTH);
-        browser.add(operations, BorderLayout.SOUTH);
+
+        Card browser = Card.flush(t("resources"));
+        browser.setContent(browserBody);
+        browser.setFooter(operations);
+
         output = Fields.area(8, 60);
         output.setEditable(false);
+        JButton copyOutputBtn = Buttons.secondary(I18n.get("devtools.copy"));
+        Buttons.bindCopy(copyOutputBtn, output::getText, statusStrip);
         Card details = Card.titled(t("output"));
-        details.setContent(Fields.scroll(output));
-        root.add(Layouts.splitVertical(browser, details, .72, .72), BorderLayout.CENTER);
-        statusLabel = Fields.caption(t("disconnected"));
-        root.add(statusLabel, BorderLayout.SOUTH);
-        kindCombo.addActionListener(
-                e -> {
-                    resetRows();
-                    refresh();
-                });
+        details.addHeaderAction(copyOutputBtn);
+        details.setContent(CodeEditor.wrap(output));
+
+        root.add(Layouts.splitVertical(browser, details, .70, .68), BorderLayout.CENTER);
+
+        JPanel southBar = Layouts.box();
+        southBar.add(statusLabel, BorderLayout.WEST);
+        southBar.add(statusStrip, BorderLayout.CENTER);
+        root.add(southBar, BorderLayout.SOUTH);
+
+        kindCombo.addActionListener(e -> {
+            resetRows();
+            refresh();
+        });
         allCheck.addActionListener(e -> refresh());
-        filterField
-                .getDocument()
-                .addDocumentListener(
-                        new DocumentListener() {
-                            public void insertUpdate(DocumentEvent e) {
-                                filter();
-                            }
-
-                            public void removeUpdate(DocumentEvent e) {
-                                filter();
-                            }
-
-                            public void changedUpdate(DocumentEvent e) {
-                                filter();
-                            }
-                        });
+        filterField.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { filter(); }
+            @Override public void removeUpdate(DocumentEvent e) { filter(); }
+            @Override public void changedUpdate(DocumentEvent e) { filter(); }
+        });
         SshConfigStore.getInstance().addChangeListener(sshChanges);
         refreshSshConfigs();
         resetRows();
@@ -235,6 +239,23 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
 
     private static String t(String key) {
         return I18n.get("docker." + key);
+    }
+
+    private void setStatus(StatusStrip.Level level, String text) {
+        if (statusLabel != null) statusLabel.setText(text);
+        if (statusStrip != null) statusStrip.setStatus(level, text);
+    }
+
+    private static String formatJsonResult(String raw) {
+        if (raw == null || raw.isBlank()) return raw;
+        try {
+            JsonNode json = Json.mapper().readTree(raw);
+            if (json != null) {
+                return Json.mapper().writerWithDefaultPrettyPrinter().writeValueAsString(json);
+            }
+        } catch (Exception ignored) {
+        }
+        return raw;
     }
 
     private JButton button(String key, Runnable action) {
@@ -257,8 +278,7 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
     private void filter() {
         if (table.getRowSorter() instanceof TableRowSorter<?> sorter) {
             String query = filterField.getText().trim();
-            sorter.setRowFilter(
-                    query.isEmpty() ? null : RowFilter.regexFilter("(?iu)" + Pattern.quote(query)));
+            sorter.setRowFilter(query.isEmpty() ? null : RowFilter.regexFilter("(?iu)" + Pattern.quote(query)));
         }
     }
 
@@ -266,37 +286,34 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         if (closed || busy || client != null) return;
         SshConnectionConfig ssh = (SshConnectionConfig) sshCombo.getSelectedItem();
         if (useSshCheck.isSelected() && ssh == null) {
-            UIUtils.error(getView(), t("error.ssh"));
+            setStatus(StatusStrip.Level.WARN, t("error.ssh"));
             return;
         }
         try {
-            boolean tunnel =
-                    useSshCheck.isSelected()
-                            && sshModeCombo.getSelectedItem() == SshMode.TCP_TUNNEL;
-            DockerConnectionOptions options =
-                    new DockerConnectionOptions(
-                            executableField.getText(),
-                            tunnel ? "" : contextField.getText(),
-                            useSshCheck.isSelected() ? ssh.getId() : "",
-                            (SshMode) sshModeCombo.getSelectedItem(),
-                            tunnelHostField.getText(),
-                            (int) tunnelPortSpinner.getValue());
+            boolean tunnel = useSshCheck.isSelected() && sshModeCombo.getSelectedItem() == SshMode.TCP_TUNNEL;
+            DockerConnectionOptions options = new DockerConnectionOptions(
+                    executableField.getText(),
+                    tunnel ? "" : contextField.getText(),
+                    useSshCheck.isSelected() ? ssh.getId() : "",
+                    (SshMode) sshModeCombo.getSelectedItem(),
+                    tunnelHostField.getText(),
+                    (int) tunnelPortSpinner.getValue());
             DockerService service = factory.create(options, (int) timeoutSpinner.getValue());
             client = service;
             submit(
-                    service::info,
+                    () -> formatJsonResult(service.info()),
                     info -> {
                         showOutput(info);
-                        statusLabel.setText(
-                                t("connected")
-                                        + (useSshCheck.isSelected() ? " · " + ssh.getName() : ""));
+                        String text = t("connected") + (useSshCheck.isSelected() ? " · " + ssh.getName() : "");
+                        statusBadge.setBadge(text, Badges.Tone.SUCCESS);
+                        setStatus(StatusStrip.Level.SUCCESS, text);
                         if (connectionCard != null && !connectionCard.isCollapsed()) connectionCard.setCollapsed(true);
                         refresh();
                     },
                     true);
         } catch (Exception error) {
             disconnect();
-            UIUtils.error(getView(), Errors.describeRoot(error));
+            setStatus(StatusStrip.Level.ERROR, Errors.describeRoot(error));
         }
     }
 
@@ -305,7 +322,7 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         long request = epoch;
         busy = true;
         updateActions();
-        statusLabel.setText(t("working"));
+        setStatus(StatusStrip.Level.INFO, t("working"));
         new SwingWorker<T, Void>() {
             @Override
             protected T doInBackground() throws Exception {
@@ -319,13 +336,13 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
                 updateActions();
                 try {
                     T result = get();
-                    statusLabel.setText(t("success"));
+                    setStatus(StatusStrip.Level.SUCCESS, t("success"));
                     success.accept(result);
                 } catch (Exception error) {
                     if (connecting) disconnect();
-                    statusLabel.setText(t("failed"));
-                    showOutput(Errors.describeRoot(error));
-                    UIUtils.error(getView(), Errors.describeRoot(error));
+                    String msg = Errors.describeRoot(error);
+                    setStatus(StatusStrip.Level.ERROR, msg);
+                    showOutput(msg);
                 }
             }
         }.execute();
@@ -342,9 +359,8 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
                     rows = data;
                     model.setRowCount(0);
                     for (JsonNode row : data)
-                        model.addRow(
-                                selected.columns.stream().map(k -> row.path(k).asText()).toArray());
-                    statusLabel.setText(I18n.get("docker.count", data.size()));
+                        model.addRow(selected.columns.stream().map(k -> row.path(k).asText()).toArray());
+                    setStatus(StatusStrip.Level.INFO, I18n.get("docker.count", data.size()));
                     filter();
                     updateActions();
                 },
@@ -376,8 +392,7 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         String id = selectedId();
         if (id == null || busy || client == null) return;
         if (!action.equals("start")
-                && !UIUtils.confirm(
-                        getView(), I18n.get("docker.confirmAction", t(action), id), t("title")))
+                && !UIUtils.confirm(getView(), I18n.get("docker.confirmAction", t(action), id), t("title")))
             return;
         DockerService service = client;
         submit(
@@ -492,13 +507,7 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
     }
 
     private void showOutput(String text) {
-        try {
-            JsonNode json = Json.mapper().readTree(text);
-            if (json != null)
-                text = Json.mapper().writerWithDefaultPrettyPrinter().writeValueAsString(json);
-        } catch (Exception ignored) {
-        }
-        output.setText(text);
+        output.setText(text == null ? "" : text);
         output.setCaretPosition(0);
     }
 
@@ -522,6 +531,10 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
 
     private void updateActions() {
         boolean idle = !closed && !busy, connected = client != null;
+        if (statusBadge != null && !connected) {
+            statusBadge.setBadge(busy ? t("working") : I18n.get("cloud.kit.disconnected"),
+                    busy ? Badges.Tone.WARNING : Badges.Tone.NEUTRAL);
+        }
         boolean tunnel =
                 useSshCheck.isSelected() && sshModeCombo.getSelectedItem() == SshMode.TCP_TUNNEL;
         connectBtn.setEnabled(idle && !connected);
@@ -543,7 +556,6 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         allCheck.setEnabled(idle && kind() == Kind.CONTAINER);
         refreshBtn.setEnabled(idle && connected);
         pullBtn.setEnabled(idle && connected);
-        createBtn.setEnabled(idle && connected);
         createBtn.setEnabled(idle && connected && kind() != Kind.IMAGE);
         createBtn.setText(t(kind() == Kind.CONTAINER ? "create" : "createResource"));
         boolean selected = idle && connected && table.getSelectedRow() >= 0;
@@ -562,14 +574,16 @@ public final class DockerManagerPanel extends ToolPanel implements ManagedResour
         client = null;
         if (service != null) {
             service.cancel();
-            com.aqishi.toolbox.infra.concurrency.DaemonThreads.factory("docker-close")
-                    .newThread(service::close)
-                    .start();
+            DaemonThreads.factory("docker-close").newThread(service::close).start();
         }
         if (table != null) {
             resetRows();
             updateActions();
-            statusLabel.setText(t("disconnected"));
+            if (connectionCard != null && connectionCard.isCollapsed()) {
+                connectionCard.setCollapsed(false);
+            }
+            if (statusBadge != null) statusBadge.setBadge(I18n.get("cloud.kit.disconnected"), Badges.Tone.NEUTRAL);
+            setStatus(StatusStrip.Level.NEUTRAL, t("disconnected"));
         }
     }
 

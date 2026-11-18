@@ -15,18 +15,22 @@ import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
+import javax.swing.DefaultCellEditor;
 import javax.swing.DropMode;
 import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.JFileChooser;
 import javax.swing.JLabel;
+import javax.swing.JMenuItem;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JPasswordField;
+import javax.swing.JPopupMenu;
 import javax.swing.JProgressBar;
 import javax.swing.JScrollPane;
 import javax.swing.JSeparator;
 import javax.swing.JTable;
+import javax.swing.JTextField;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
@@ -118,8 +122,6 @@ public final class PdfMergePanel extends ToolPanel implements ManagedResourceOwn
         this.root = Layouts.page();
 
         Card topCard = Card.titled(I18n.get("tool.pdfmerge.toolbar.title"));
-        JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, Tokens.SPACE_XS));
-        toolbar.setOpaque(false);
 
         JButton addFilesBtn = Buttons.primary(I18n.get("tool.pdfmerge.btn.addFiles"));
         JButton addDirBtn = Buttons.secondary(I18n.get("tool.pdfmerge.btn.addDir"));
@@ -151,40 +153,45 @@ public final class PdfMergePanel extends ToolPanel implements ManagedResourceOwn
         removeBtn.addActionListener(e -> removeSelected());
         clearBtn.addActionListener(e -> clearAll());
 
-        toolbar.add(addFilesBtn);
-        toolbar.add(addDirBtn);
-        toolbar.add(new JSeparator(SwingConstants.VERTICAL));
-        toolbar.add(selectAllBtn);
-        toolbar.add(selectInverseBtn);
-        toolbar.add(new JSeparator(SwingConstants.VERTICAL));
-        toolbar.add(moveUpBtn);
-        toolbar.add(moveDownBtn);
-        toolbar.add(moveTopBtn);
-        toolbar.add(moveBottomBtn);
-        toolbar.add(new JSeparator(SwingConstants.VERTICAL));
-        toolbar.add(sortAscBtn);
-        toolbar.add(sortDescBtn);
-        toolbar.add(new JSeparator(SwingConstants.VERTICAL));
-        toolbar.add(pageEditBtn);
-        toolbar.add(passwordBtn);
-        toolbar.add(new JSeparator(SwingConstants.VERTICAL));
-        toolbar.add(removeBtn);
-        toolbar.add(clearBtn);
+        JPanel toolbar = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS,
+                addFilesBtn, addDirBtn,
+                selectAllBtn, selectInverseBtn,
+                moveUpBtn, moveDownBtn, moveTopBtn, moveBottomBtn,
+                sortAscBtn, sortDescBtn,
+                pageEditBtn, passwordBtn,
+                removeBtn, clearBtn);
 
         topCard.setContent(toolbar);
         root.add(topCard, BorderLayout.NORTH);
 
         table = new JTable(tableModel);
+        com.aqishi.toolbox.ui.kit.Tables.style(table);
         table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
-        table.setRowHeight(26);
+        table.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
         table.getTableHeader().setReorderingAllowed(false);
         installTransferHandler();
+
+        JPopupMenu rowMenu = buildRowPopupMenu();
+        table.setComponentPopupMenu(rowMenu);
         table.addMouseListener(new MouseAdapter() {
             @Override
+            public void mousePressed(MouseEvent e) {
+                selectRowOnPopup(e);
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                selectRowOnPopup(e);
+            }
+
+            @Override
             public void mouseClicked(MouseEvent e) {
-                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)
-                        && table.columnAtPoint(e.getPoint()) != 0) {
-                    openPageEditor(table.rowAtPoint(e.getPoint()));
+                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    int row = table.rowAtPoint(e.getPoint());
+                    int col = table.columnAtPoint(e.getPoint());
+                    if (row >= 0 && col != 0 && col != 4) {
+                        openPageEditor(row);
+                    }
                 }
             }
         });
@@ -196,6 +203,7 @@ public final class PdfMergePanel extends ToolPanel implements ManagedResourceOwn
         table.getColumnModel().getColumn(2).setPreferredWidth(240);
         table.getColumnModel().getColumn(3).setPreferredWidth(70);
         table.getColumnModel().getColumn(4).setPreferredWidth(140);
+        table.getColumnModel().getColumn(4).setCellEditor(createRangeCellEditor());
         table.getColumnModel().getColumn(5).setPreferredWidth(85);
         table.getColumnModel().getColumn(6).setPreferredWidth(260);
 
@@ -244,8 +252,7 @@ public final class PdfMergePanel extends ToolPanel implements ManagedResourceOwn
         progressPanel.add(statusLabel, BorderLayout.SOUTH);
         form.fullRow(progressPanel);
 
-        JPanel actionPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_SM, 0));
-        actionPanel.setOpaque(false);
+        JPanel actionPanel = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS);
         startBtn = Buttons.primary(I18n.get("tool.pdfmerge.btn.start"));
         cancelBtn = Buttons.ghost(I18n.get("tool.pdfmerge.btn.cancel"));
         cancelBtn.setEnabled(false);
@@ -266,9 +273,81 @@ public final class PdfMergePanel extends ToolPanel implements ManagedResourceOwn
         bottomCard.setContent(form);
         root.add(bottomCard, BorderLayout.SOUTH);
 
+        com.aqishi.toolbox.ui.kit.DropZones.installFileDrop(root, this::handleDroppedPaths);
+        com.aqishi.toolbox.ui.kit.DropZones.installFileDrop(topCard, this::handleDroppedPaths);
+        com.aqishi.toolbox.ui.kit.DropZones.installFileDrop(tableCard, this::handleDroppedPaths);
+        com.aqishi.toolbox.ui.kit.DropZones.installFileDrop(bottomCard, this::handleDroppedPaths);
+
         updateButtonStates();
         updateSummary();
         return root;
+    }
+
+    private JPopupMenu buildRowPopupMenu() {
+        JPopupMenu menu = new JPopupMenu();
+        JMenuItem editPagesItem = new JMenuItem(I18n.get("tool.pdfmerge.btn.pageEdit"));
+        editPagesItem.addActionListener(e -> openPageEditor(table.getSelectedRow()));
+        JMenuItem passwordItem = new JMenuItem(I18n.get("tool.pdfmerge.btn.password"));
+        passwordItem.addActionListener(e -> promptPassword(table.getSelectedRow()));
+        JMenuItem moveUpItem = new JMenuItem(I18n.get("tool.pdfmerge.btn.moveUp"));
+        moveUpItem.addActionListener(e -> moveSelected(-1));
+        JMenuItem moveDownItem = new JMenuItem(I18n.get("tool.pdfmerge.btn.moveDown"));
+        moveDownItem.addActionListener(e -> moveSelected(1));
+        JMenuItem removeItem = new JMenuItem(I18n.get("tool.pdfmerge.btn.remove"));
+        removeItem.addActionListener(e -> removeSelected());
+        menu.add(editPagesItem);
+        menu.add(passwordItem);
+        menu.addSeparator();
+        menu.add(moveUpItem);
+        menu.add(moveDownItem);
+        menu.addSeparator();
+        menu.add(removeItem);
+        return menu;
+    }
+
+    private void selectRowOnPopup(MouseEvent e) {
+        if (!e.isPopupTrigger()) {
+            return;
+        }
+        int row = table.rowAtPoint(e.getPoint());
+        if (row >= 0 && !table.isRowSelected(row)) {
+            table.setRowSelectionInterval(row, row);
+        }
+    }
+
+    private DefaultCellEditor createRangeCellEditor() {
+        JTextField editorField = Fields.mono("");
+        DefaultCellEditor editor = new DefaultCellEditor(editorField) {
+            @Override
+            public Component getTableCellEditorComponent(JTable target, Object value, boolean isSelected,
+                                                         int row, int column) {
+                PdfMergeItem item = items.get(row);
+                String text = com.aqishi.toolbox.feature.codec.domain.PageRangeParser.format(item.resolvePages());
+                editorField.setText(text);
+                SwingUtilities.invokeLater(editorField::selectAll);
+                return editorField;
+            }
+        };
+        editor.setClickCountToStart(2);
+        return editor;
+    }
+
+    private void handleDroppedPaths(List<java.nio.file.Path> paths) {
+        if (paths == null || paths.isEmpty()) {
+            return;
+        }
+        List<File> dropped = new ArrayList<>(paths.size());
+        for (java.nio.file.Path path : paths) {
+            if (path != null) {
+                dropped.add(path.toFile());
+            }
+        }
+        List<File> pdfs = collectPdfs(dropped);
+        if (!pdfs.isEmpty()) {
+            addFilesAsync(pdfs, -1);
+        } else {
+            statusLabel.setText(I18n.get("tool.pdfmerge.status.noNewPdf"));
+        }
     }
 
     /** 统一处理"外部文件拖入"与"表格行内拖拽调序"，避免两套 DnD 机制争抢事件。 */
@@ -1097,7 +1176,8 @@ public final class PdfMergePanel extends ToolPanel implements ManagedResourceOwn
 
         @Override
         public boolean isCellEditable(int rowIndex, int columnIndex) {
-            return columnIndex == 0;
+            PdfMergeItem item = items.get(rowIndex);
+            return columnIndex == 0 || (columnIndex == 4 && item.isReadable());
         }
 
         @Override
@@ -1139,6 +1219,26 @@ public final class PdfMergePanel extends ToolPanel implements ManagedResourceOwn
                 fireTableCellUpdated(rowIndex, columnIndex);
                 updateSummary();
                 updateButtonStates();
+            } else if (columnIndex == 4 && aValue != null) {
+                PdfMergeItem item = items.get(rowIndex);
+                String expr = String.valueOf(aValue).trim();
+                try {
+                    List<Integer> parsed = com.aqishi.toolbox.feature.codec.domain.PageRangeParser
+                            .parse(expr, item.getPageCount());
+                    if (parsed.isEmpty()) {
+                        throw new IllegalArgumentException(I18n.get("tool.pdfmerge.page.msg.keepOne"));
+                    }
+                    item.setKeptPages(parsed);
+                    fireTableCellUpdated(rowIndex, columnIndex);
+                    updateSummary();
+                    statusLabel.setForeground(Tokens.mutedForeground());
+                    statusLabel.setText(String.format(
+                            I18n.get("tool.pdfmerge.status.pagesUpdated"),
+                            item.getFileName(), item.getEffectivePageCount()));
+                } catch (IllegalArgumentException ex) {
+                    statusLabel.setForeground(Tokens.danger());
+                    statusLabel.setText(I18n.get("tool.pdfmerge.page.msg.rangeError") + ex.getMessage());
+                }
             }
         }
     }

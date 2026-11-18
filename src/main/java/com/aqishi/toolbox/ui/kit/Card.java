@@ -45,6 +45,8 @@ public class Card extends JPanel {
     private JLabel titleLabel;
     private JLabel subtitleLabel;
     private JPanel titleBox;
+    private JPanel rightBox;
+    private JPanel statusBox;
     private JPanel actionBox;
     private JPanel footer;
     private final JPanel content = new JPanel(new BorderLayout());
@@ -134,10 +136,21 @@ public class Card extends JPanel {
         }
 
         // 用 BoxLayout 而不是 FlowLayout：动作多于两三个时，窄窗口下不会把标题挤没或换行
+        statusBox = new JPanel();
+        statusBox.setLayout(new javax.swing.BoxLayout(statusBox, javax.swing.BoxLayout.X_AXIS));
+        statusBox.setOpaque(false);
+        statusBox.setVisible(false);
+
         actionBox = new JPanel();
         actionBox.setLayout(new javax.swing.BoxLayout(actionBox, javax.swing.BoxLayout.X_AXIS));
         actionBox.setOpaque(false);
         actionBox.setVisible(false);
+
+        rightBox = new JPanel();
+        rightBox.setLayout(new javax.swing.BoxLayout(rightBox, javax.swing.BoxLayout.X_AXIS));
+        rightBox.setOpaque(false);
+        rightBox.add(statusBox);
+        rightBox.add(actionBox);
 
         JPanel leftBox = new JPanel(new BorderLayout(Tokens.SPACE_XS, 0));
         leftBox.setOpaque(false);
@@ -145,7 +158,7 @@ public class Card extends JPanel {
         leftBox.add(titleBox, BorderLayout.CENTER);
 
         header.add(leftBox, BorderLayout.CENTER);
-        header.add(actionBox, BorderLayout.EAST);
+        header.add(rightBox, BorderLayout.EAST);
 
         headerWrapper = new JPanel(new BorderLayout());
         headerWrapper.setOpaque(false);
@@ -233,6 +246,23 @@ public class Card extends JPanel {
         }
         actionBox.add(component);
         actionBox.setVisible(true);
+        return this;
+    }
+
+    /**
+     * 在标题栏动作区左侧挂载状态胶囊徽章（卡片折叠时依然可见）。
+     */
+    public Card addHeaderStatus(Component component) {
+        if (statusBox == null) {
+            throw new IllegalStateException("card has no header");
+        }
+        if (statusBox.getComponentCount() > 0) {
+            statusBox.add(javax.swing.Box.createHorizontalStrut(Tokens.SPACE_SM));
+        } else {
+            statusBox.setBorder(new EmptyBorder(0, 0, 0, Tokens.SPACE_SM));
+        }
+        statusBox.add(component);
+        statusBox.setVisible(true);
         return this;
     }
 

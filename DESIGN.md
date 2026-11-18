@@ -6,18 +6,25 @@
 
 ## Component library
 
-共享组件位于 `com.aqishi.toolbox.ui.kit`。新面板必须基于这些组件装配；历史面板正在按功能批次迁移，迁移期间仍可能看到局部手写 Swing 布局。
+共享组件位于 `com.aqishi.toolbox.ui.kit` 与 `com.aqishi.toolbox.ui.WorkbenchIcons`。全仓 10 大分类、85 个工具均已统一基于 `ui.kit` 2.0 装配，新面板或扩展页签必须继续复用这些组件与约束。
 
 | 组件 | 职责 |
 |---|---|
 | `Tokens` | 间距、圆角、控件尺寸、字体与语义颜色的唯一来源 |
 | `Layouts` | 页面骨架：`page()`、`stack()`、`columns()`、`rows()`、`split*()`、`wrapRow()` |
-| `Card` | 卡片容器：圆角描边 + 标题带 + 内容区 + 可选底部状态条 |
+| `Card` | 卡片容器：圆角描边 + 标题带（支持状态徽章/动作/折叠）+ 内容区 + 可选底部状态条 |
 | `FormGrid` | 表单网格：标签列右对齐、输入列拉伸或紧凑 |
 | `ActionBar` | 一行操作条：左侧说明、右侧按钮，窄窗口下不换行 |
-| `Buttons` | 按钮语义：`primary` / `secondary` / `ghost` / `danger` / `snug` / `compact` / `toggle` |
+| `Buttons` | 按钮语义：`primary` / `secondary` / `ghost` / `danger` / `snug` / `compact` / `toggle`，及无弹窗 `bindCopy()` |
 | `Fields` | 输入控件工厂：统一高度、占位提示、滚动容器变体 |
-| `KitBorders` | 卡片描边、带标题的卡片描边、单侧细线 |
+| `KitBorders` | 卡片描边、带标题的卡片描边、单侧细线、统一内边距 |
+| `Badges` | 语义状态徽章（`NEUTRAL` / `ACCENT` / `SUCCESS` / `WARNING` / `DANGER`），自适应深浅主题 |
+| `StatusStrip` | 内联非阻塞状态反馈条（成功 / 警告 / 错误 / 进行中），取代旧版复制或校验模态弹窗 |
+| `Tables` | 统一 `JTable` 视觉与交互样式、列宽自适应、右键菜单及文本过滤高亮 |
+| `CodeEditor` | 带行号条与文本搜索栏的等宽代码编辑器封装（可选文件拖放接入） |
+| `DropZones` | 文件拖放高亮与路径解析辅助，统一接入导入型工具 |
+| `Timers` | `Debouncer` 防抖调度与 `bindToShowing()` 生命周期绑定 |
+| `WorkbenchIcons` | 主题感知可缩放矢量图标集，取代平台相关 Emoji 字符 |
 
 ## Layout
 
@@ -73,6 +80,14 @@
 - 搜索和导航提供本地化的可访问名称。
 - 简体中文与 English 切换不会改变工具稳定 ID 或清空当前工具状态。
 - 820×520 最小窗口下，全局导航、主题、语言和内容仍可到达，控件不被裁切。
+
+## Lifecycle and Low-Resource Discipline
+
+- **懒构造与延迟装配 (`LazyToolPanel` / `ToolPanel`)**：工具构造器不得提前构建重型 Swing 组件、初始化线程池/数据库连接/网络客户端、`Robot` 实例或绘制默认大型数据模型；所有 UI 构建与默认状态初始化必须延迟至用户首次切入该工具触发 `build()` 时执行。
+- **幂等资源回收 (`ManagedResourceOwner`)**：凡持有 `ExecutorService`、`SwingWorker`、`javax.swing.Timer`、临时文件、`ToolTipManager` 注册或全局 `KeyEventDispatcher` 的面板，必须实现 `ManagedResourceOwner` 并在 `closeResources()` 中提供幂等清理。
+- **可见性自动停表 (`Timers.bindToShowing`)**：所有周期性轮询或动画 `Timer` 必须绑定到宿主组件的显示状态；切出工具标签页或最小化窗口时自动停表，避免后台无效重绘或 CPU 占用。
+- **节流防抖与增量负载**：实时预览/解析类输入使用 `Timers.Debouncer` 防抖；截屏、排序可视化与大文本日志区域分别采用像素采样去重、增量操作帧录制与文档长度上限截断，控制长期运行内存占用。
+- **非阻塞状态反馈**：复制结果、参数校验与后台任务状态统一输出至 `StatusStrip` 或 `Buttons.bindCopy()` 提示，不弹出阻塞式模态确认框。
 
 ## Extension Policy
 

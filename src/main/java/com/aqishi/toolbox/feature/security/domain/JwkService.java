@@ -15,9 +15,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
+import java.security.SecureRandom;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
@@ -529,22 +532,7 @@ public final class JwkService {
                 throw new JwkException("algKeyMismatch", trimmedAlg, kty);
             }
         }
-        String thumbprint = thumbprint(members);
-
-        ObjectNode jwk = Json.mapper().createObjectNode();
-        jwk.put("kty", kty);
-        jwk.put("kid", blankToNull(kid) == null ? thumbprint : kid.trim());
-        if (blankToNull(use) != null) {
-            jwk.put("use", use.trim());
-        }
-        if (trimmedAlg != null) {
-            jwk.put("alg", trimmedAlg);
-        }
-        for (String member : List.of("crv", "x", "y", "n", "e")) {
-            if (members.containsKey(member)) {
-                jwk.put(member, members.get(member));
-            }
-        }
+        ObjectNode jwk = buildJwkObject(members, kid, use, trimmedAlg);
         if (!chain.isEmpty()) {
             ArrayNode x5c = jwk.putArray("x5c");
             try {
@@ -558,6 +546,86 @@ public final class JwkService {
             }
         }
         return pretty(jwk);
+    }
+
+    /**
+     * 生成指定规格的新 JWK JSON（支持 RSA-2048 / RSA-4096 / EC P-256 / EC P-384 / OKP Ed25519 / oct HS256）。
+     */
+    public String generateJwkJson(String spec) {
+        String target = spec == null ? "RSA-2048" : spec.trim();
+        try {
+            if ("oct HS256".equalsIgnoreCase(target) || "oct".equalsIgnoreCase(target)) {
+                byte[] secret = new byte[32];
+                new SecureRandom().nextBytes(secret);
+                Map<String, String> members = new TreeMap<>();
+                members.put("kty", "oct");
+                members.put("k", base64Url(secret));
+                ObjectNode jwk = buildJwkObject(members, null, "sig", "HS256");
+                jwk.put("k", members.get("k"));
+                return pretty(jwk);
+            }
+            KeyPair pair;
+            String alg;
+            switch (target) {
+                case "RSA-4096": {
+                    KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+                    gen.initialize(4096, new SecureRandom());
+                    pair = gen.generateKeyPair();
+                    alg = "RS256";
+                    break;
+                }
+                case "EC P-256": {
+                    KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
+                    gen.initialize(new ECGenParameterSpec("secp256r1"), new SecureRandom());
+                    pair = gen.generateKeyPair();
+                    alg = "ES256";
+                    break;
+                }
+                case "EC P-384": {
+                    KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
+                    gen.initialize(new ECGenParameterSpec("secp384r1"), new SecureRandom());
+                    pair = gen.generateKeyPair();
+                    alg = "ES384";
+                    break;
+                }
+                case "OKP Ed25519": {
+                    KeyPairGenerator gen = KeyPairGenerator.getInstance("Ed25519");
+                    pair = gen.generateKeyPair();
+                    alg = "EdDSA";
+                    break;
+                }
+                default: {
+                    KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
+                    gen.initialize(2048, new SecureRandom());
+                    pair = gen.generateKeyPair();
+                    alg = "RS256";
+                    break;
+                }
+            }
+            Map<String, String> members = publicMembers(pair.getPublic());
+            return pretty(buildJwkObject(members, null, "sig", alg));
+        } catch (GeneralSecurityException error) {
+            throw new JwkException("keyBuildFailed", target);
+        }
+    }
+
+    private ObjectNode buildJwkObject(Map<String, String> members, String kid, String use, String alg) {
+        String thumbprint = thumbprint(members);
+        ObjectNode jwk = Json.mapper().createObjectNode();
+        jwk.put("kty", members.get("kty"));
+        jwk.put("kid", blankToNull(kid) == null ? thumbprint : kid.trim());
+        if (blankToNull(use) != null) {
+            jwk.put("use", use.trim());
+        }
+        if (blankToNull(alg) != null) {
+            jwk.put("alg", alg.trim());
+        }
+        for (String member : List.of("crv", "x", "y", "n", "e")) {
+            if (members.containsKey(member)) {
+                jwk.put(member, members.get(member));
+            }
+        }
+        return jwk;
     }
 
     /** 由 JDK 公钥对象得出 JWK 公开成员（含 kty），值均为规范编码。 */

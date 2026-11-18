@@ -197,8 +197,7 @@ final class BenchResultView {
 
     private static JScrollPane table(DefaultTableModel model) {
         JTable table = new JTable(model);
-        table.setRowHeight(Tokens.TABLE_ROW_HEIGHT);
-        table.setFillsViewportHeight(true);
+        com.aqishi.toolbox.ui.kit.Tables.style(table);
         table.setAutoCreateRowSorter(true);
         return Fields.scroll(table);
     }

@@ -5,6 +5,7 @@ import com.aqishi.toolbox.feature.network.domain.PayloadDisplayMode;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
+import com.aqishi.toolbox.ui.kit.Timers;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
@@ -32,7 +33,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>网络线程只往无锁队列里放记录；EDT 上的 Swing Timer 每 100 ms 批量取出渲染，
  * 每次最多处理 {@link #MAX_PER_FLUSH} 条，同色连续记录合并成一次 insertString。
  * 待渲染队列有上限，洪水般的数据（每秒上万包）超出部分直接丢弃并显示"丢弃 N 条"，
- * 保证界面始终可操作。暂停时记录继续进入同一个有界队列，恢复后再显示。</p>
+ * 保证界面始终可操作。暂停时记录继续进入同一个有界队列，恢复后再显示；视图隐藏时自动停表。</p>
  */
 final class SocketLogView extends JPanel {
 
@@ -51,6 +52,7 @@ final class SocketLogView extends JPanel {
     private final JTextPane pane = new JTextPane();
     private final StyledDocument document = pane.getStyledDocument();
     private final Timer flushTimer;
+    private volatile boolean disposed;
 
     private final JComboBox<String> displayCombo;
     private final JCheckBox hexDumpCheck;
@@ -106,6 +108,7 @@ final class SocketLogView extends JPanel {
 
         flushTimer = new Timer(FLUSH_INTERVAL_MS, e -> flush());
         flushTimer.setCoalesce(true);
+        Timers.bindToShowing(this, flushTimer, () -> !disposed, this::flush);
         flushTimer.start();
     }
 
@@ -302,6 +305,7 @@ final class SocketLogView extends JPanel {
 
     /** 停止刷新定时器；视图关闭时调用。 */
     void dispose() {
+        disposed = true;
         flushTimer.stop();
     }
 

@@ -2,6 +2,8 @@ package com.aqishi.toolbox.domain;
 
 import com.aqishi.toolbox.infra.secrets.SecretBearing;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -14,6 +16,7 @@ import java.util.Map;
  * are the profile's secret: at runtime they are part of the text, in preferences only the
  * public lines are written and the credential lines live in the vault.</p>
  */
+@JsonIgnoreProperties(ignoreUnknown = true)
 public class KafkaProfile implements SecretBearing {
     /** Secret field name holding the credential property lines. */
     public static final String SECRET_PROPERTIES = "properties";
@@ -21,6 +24,9 @@ public class KafkaProfile implements SecretBearing {
     public String name;
     public String bootstrapServers;
     public String customProperties;
+    public boolean useSsh;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String sshServerId;
     /** Stable vault key; assigned on first load and persisted with the profile. */
     public String id;
     /** True when credential lines are kept in the vault. */

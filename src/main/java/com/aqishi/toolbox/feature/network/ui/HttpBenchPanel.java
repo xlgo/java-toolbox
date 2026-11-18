@@ -10,17 +10,18 @@ import com.aqishi.toolbox.feature.network.domain.BenchSnapshot;
 import com.aqishi.toolbox.feature.network.domain.BenchTargetHost;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.ToolPanel;
-import com.aqishi.toolbox.ui.kit.Buttons;
-import com.aqishi.toolbox.ui.kit.Card;
-import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.Layouts;
-import com.aqishi.toolbox.ui.kit.Tokens;
+import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.UIUtils;
 
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Objects;
 
 /**
@@ -42,13 +43,18 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
     private JButton startBtn;
     private JButton stopBtn;
     private JButton copyBtn;
+    private JButton exportBtn;
     private JProgressBar progressBar;
     private JLabel statusLabel;
+    private Badges.BadgeLabel statusBadge;
+    private JLabel baselineLabel;
     private JLabel noteLabel;
+    private StatusStrip statusStrip;
     private Timer pollTimer;
 
     private HttpBenchRunner runner;
     private BenchResult lastResult;
+    private BenchResult prevResult;
     private SwingWorker<BenchTargetHost, Void> preflight;
 
     public HttpBenchPanel() {
@@ -65,32 +71,40 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
         loadForm = new BenchLoadForm();
         resultView = new BenchResultView();
 
-        JPanel left = new JPanel(new BorderLayout(0, Tokens.SPACE_LG));
-        left.setOpaque(false);
-        left.add(requestForm.card(), BorderLayout.CENTER);
-        left.add(loadForm.card(), BorderLayout.SOUTH);
+        JPanel leftContent = Layouts.stack(Tokens.SPACE_LG, requestForm.card(), loadForm.card());
+        JScrollPane leftScroll = Fields.scrollVertical(leftContent);
+        leftScroll.setMinimumSize(new Dimension(280, 0));
 
         startBtn = Buttons.primary(I18n.get("tool.httpbench.btn.start"));
         stopBtn = Buttons.danger(I18n.get("tool.httpbench.btn.stop"));
         copyBtn = Buttons.secondary(I18n.get("tool.httpbench.btn.copyReport"));
+        exportBtn = Buttons.secondary(I18n.get("network.kit.bench.export"));
         startBtn.addActionListener(event -> requestStart());
         stopBtn.addActionListener(event -> stop());
-        copyBtn.addActionListener(event -> copyReport());
+        exportBtn.addActionListener(event -> exportReport());
         stopBtn.setEnabled(false);
         copyBtn.setEnabled(false);
+        exportBtn.setEnabled(false);
+
+        statusStrip = new StatusStrip();
+        Buttons.bindCopy(copyBtn, () -> lastResult == null ? "" : BenchFormat.report(lastResult), statusStrip);
+        copyBtn.addActionListener(event -> {
+            if (lastResult != null) {
+                setStatus(I18n.get("tool.httpbench.status.copied"), Tokens.success());
+            }
+        });
 
         progressBar = new JProgressBar(0, 1000);
         progressBar.setStringPainted(false);
         statusLabel = Fields.caption(I18n.get("tool.httpbench.status.ready"));
+        statusBadge = Badges.neutral(I18n.get("tool.httpbench.status.ready"));
+        baselineLabel = Fields.caption(" ");
         noteLabel = Fields.caption(" ");
 
         JPanel statusRow = Layouts.box(Tokens.SPACE_MD, 0);
         statusRow.add(progressBar, BorderLayout.CENTER);
         statusRow.add(statusLabel, BorderLayout.EAST);
-        JPanel top = new JPanel(new BorderLayout(0, Tokens.SPACE_XS));
-        top.setOpaque(false);
-        top.add(statusRow, BorderLayout.NORTH);
-        top.add(noteLabel, BorderLayout.SOUTH);
+        JPanel top = Layouts.stack(Tokens.SPACE_XS, statusRow, baselineLabel, noteLabel);
 
         JPanel liveContent = Layouts.box(0, Tokens.SPACE_MD);
         liveContent.add(top, BorderLayout.NORTH);
@@ -98,15 +112,29 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
 
         Card liveCard = Card.titled(I18n.get("tool.httpbench.card.results"));
         liveCard.setContent(liveContent);
+        liveCard.addHeaderAction(statusBadge);
+        liveCard.addHeaderAction(exportBtn);
         liveCard.addHeaderAction(copyBtn);
         liveCard.addHeaderAction(stopBtn);
         liveCard.addHeaderAction(startBtn);
 
         pollTimer = new Timer(POLL_MILLIS, event -> poll());
         pollTimer.setRepeats(true);
+        Timers.bindToShowing(liveCard, pollTimer, () -> runner != null && !runner.isFinished(), this::poll);
 
         JPanel root = Layouts.page();
-        root.add(Layouts.splitHorizontal(left, liveCard, 0.4, 0.42), BorderLayout.CENTER);
+        root.add(Layouts.splitHorizontal(leftScroll, liveCard, 0.4, 0.42), BorderLayout.CENTER);
+        root.add(statusStrip, BorderLayout.SOUTH);
+
+        KeyStroke ctrlEnter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER,
+                Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx());
+        root.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(ctrlEnter, "bench.start");
+        root.getActionMap().put("bench.start", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                requestStart();
+            }
+        });
         return root;
     }
 
@@ -122,6 +150,7 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
             plan = loadForm.toPlan(request);
         } catch (IllegalArgumentException invalid) {
             setStatus(I18n.get("tool.httpbench.status.invalid", invalid.getMessage()), Tokens.danger());
+            statusStrip.error(invalid.getMessage());
             return;
         }
         startBtn.setEnabled(false);
@@ -162,23 +191,32 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
 
     /** 真正开跑：包可见，测试可跳过目标确认直接调用。 */
     void launch(BenchPlan plan) {
+        if (lastResult != null && lastResult.snapshot().completed() > 0) {
+            prevResult = lastResult;
+        }
         HttpBenchRunner next = new HttpBenchRunner(plan);
         try {
             next.start();
         } catch (RuntimeException error) {
             startBtn.setEnabled(true);
-            setStatus(I18n.get("tool.httpbench.status.invalid", Errors.describeRoot(error)), Tokens.danger());
+            String msg = Errors.describeRoot(error);
+            setStatus(I18n.get("tool.httpbench.status.invalid", msg), Tokens.danger());
+            statusStrip.error(msg);
             return;
         }
         runner = next;
         lastResult = null;
+        copyBtn.setEnabled(false);
+        exportBtn.setEnabled(false);
         resultView.reset();
         progressBar.setValue(0);
+        updateBaseline(null);
         noteLabel.setText(plan.request().droppedHeaders().isEmpty() ? " "
                 : I18n.get("tool.httpbench.status.droppedHeaders",
                 String.join(", ", plan.request().droppedHeaders())));
         setEditing(false);
         setStatus(I18n.get("tool.httpbench.status.starting"), Tokens.mutedForeground());
+        statusStrip.info(I18n.get("tool.httpbench.status.starting"));
         pollTimer.start();
     }
 
@@ -225,18 +263,68 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
         switch (result.outcome()) {
             case CANCELLED:
                 setStatus(I18n.get("tool.httpbench.status.cancelled"), Tokens.warning());
+                statusStrip.warn(I18n.get("tool.httpbench.status.cancelled"));
                 break;
             case FAILED:
                 setStatus(I18n.get("tool.httpbench.status.failed", result.failure()), Tokens.danger());
+                statusStrip.error(result.failure());
                 break;
             default:
-                setStatus(I18n.get("tool.httpbench.status.completed",
+                String msg = I18n.get("tool.httpbench.status.completed",
                         String.valueOf(result.snapshot().completed()),
-                        BenchFormat.rate(result.snapshot().requestsPerSecond())), Tokens.success());
+                        BenchFormat.rate(result.snapshot().requestsPerSecond()));
+                setStatus(msg, Tokens.success());
+                statusStrip.success(msg);
                 break;
         }
+        updateBaseline(result);
         setEditing(true);
         copyBtn.setEnabled(true);
+        exportBtn.setEnabled(true);
+    }
+
+    private void updateBaseline(BenchResult current) {
+        if (baselineLabel == null) {
+            return;
+        }
+        if (prevResult == null || prevResult.snapshot().completed() == 0) {
+            baselineLabel.setText(" ");
+            return;
+        }
+        BenchSnapshot prev = prevResult.snapshot();
+        double prevQps = prev.requestsPerSecond();
+        long prevP99 = prev.latency().valueAtPercentile(99);
+        if (current == null || current.snapshot().completed() == 0) {
+            baselineLabel.setText(I18n.get("network.kit.bench.baseline")
+                    + ": QPS " + BenchFormat.rate(prevQps)
+                    + " · P99 " + BenchFormat.latency(prevP99));
+            return;
+        }
+        BenchSnapshot cur = current.snapshot();
+        double curQps = cur.requestsPerSecond();
+        long curP99 = cur.latency().valueAtPercentile(99);
+        baselineLabel.setText(I18n.get("network.kit.bench.baseline")
+                + ": QPS " + BenchFormat.rate(prevQps) + " → " + BenchFormat.rate(curQps)
+                + " · P99 " + BenchFormat.latency(prevP99) + " → " + BenchFormat.latency(curP99));
+    }
+
+    private void exportReport() {
+        if (lastResult == null) {
+            return;
+        }
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new File("http-bench-report.txt"));
+        if (chooser.showSaveDialog(getView()) != JFileChooser.APPROVE_OPTION
+                || chooser.getSelectedFile() == null) {
+            return;
+        }
+        try {
+            Files.writeString(chooser.getSelectedFile().toPath(),
+                    BenchFormat.report(lastResult), StandardCharsets.UTF_8);
+            statusStrip.success(chooser.getSelectedFile().getAbsolutePath());
+        } catch (Exception error) {
+            statusStrip.error(Errors.describeRoot(error));
+        }
     }
 
     private void stop() {
@@ -244,13 +332,6 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
         if (current != null && !current.isFinished()) {
             current.cancel();
             setStatus(I18n.get("tool.httpbench.status.stopping"), Tokens.warning());
-        }
-    }
-
-    private void copyReport() {
-        if (lastResult != null) {
-            UIUtils.copyToClipboard(BenchFormat.report(lastResult));
-            setStatus(I18n.get("tool.httpbench.status.copied"), Tokens.success());
         }
     }
 
@@ -264,6 +345,19 @@ public class HttpBenchPanel extends ToolPanel implements ManagedResourceOwner {
     private void setStatus(String text, Color color) {
         statusLabel.setText(text);
         statusLabel.setForeground(color);
+        if (statusBadge != null) {
+            Badges.Tone tone = Badges.Tone.NEUTRAL;
+            if (color.equals(Tokens.danger())) {
+                tone = Badges.Tone.DANGER;
+            } else if (color.equals(Tokens.warning())) {
+                tone = Badges.Tone.WARNING;
+            } else if (color.equals(Tokens.success())) {
+                tone = Badges.Tone.SUCCESS;
+            } else if (color.equals(Tokens.accent())) {
+                tone = Badges.Tone.ACCENT;
+            }
+            statusBadge.setBadge(text, tone);
+        }
     }
 
     // ------------------------------------------------------------------ 测试可见

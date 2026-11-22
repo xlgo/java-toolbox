@@ -35,6 +35,7 @@
         <logback.version>1.5.18</logback.version>
         <!-- log4j-to-slf4j 桥接包必须与传递进来的 log4j-api 同版本 -->
         <log4j.version>2.18.0</log4j.version>
+        <grpc.version>1.62.2</grpc.version>
     </properties>
 
     <!--
@@ -344,6 +345,22 @@
             <artifactId>jcl-over-slf4j</artifactId>
             <version>${slf4j.version}</version>
             <scope>runtime</scope>
+        </dependency>
+        <!-- gRPC Client: 动态 RPC 调用与流式通讯 -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-api</artifactId>
+            <version>${grpc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-stub</artifactId>
+            <version>${grpc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-okhttp</artifactId>
+            <version>${grpc.version}</version>
         </dependency>
     </dependencies>
 

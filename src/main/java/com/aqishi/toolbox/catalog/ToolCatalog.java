@@ -214,11 +214,13 @@ public final class ToolCatalog {
     public static final ToolDescriptor SSE_CLIENT = tool("sse.client", "network", "SSE Server Sent Events EventSource text/event-stream streaming");
     public static final ToolDescriptor GRAPHQL_CLIENT = tool("graphql.client", "network",
             "GraphQL", "Query", "Mutation", "Schema", "Introspection", "GraphiQL", "Apollo", "API");
+    public static final ToolDescriptor GRPC_CLIENT = tool("grpc.client", "network",
+            "gRPC", "RPC", "Proto", "Protobuf", "Microservice", "API", "Unary", "Streaming", "BloomRPC");
 
     private static final List<ToolCategory> CATEGORIES = Collections.unmodifiableList(Arrays.asList(
             SECURITY, CODEC, NETWORK, DATA, CLOUD, SYSTEM, GENERATION, COMPUTE, DIAGRAM, MONITOR));
     private static final List<ToolDescriptor> DESCRIPTORS = Collections.unmodifiableList(Arrays.asList(
-            STRUCTURED_DIFF, PDF_MERGE, PROTOBUF_DECODE, TABLE_SQL, JSON_DTO, MYBATIS_SQL, MAVEN_TREE, SSE_CLIENT, GRAPHQL_CLIENT,
+            STRUCTURED_DIFF, PDF_MERGE, PROTOBUF_DECODE, TABLE_SQL, JSON_DTO, MYBATIS_SQL, MAVEN_TREE, SSE_CLIENT, GRAPHQL_CLIENT, GRPC_CLIENT,
             HASH_CODEC, SYMMETRIC_CRYPTO, ASYMMETRIC_CRYPTO, CERT_MANAGEMENT, ACCOUNT_MANAGER,
             TOTP_AUTHENTICATOR, JWT_CODEC, FILE_BATCH_DIGEST, CERT_INSPECTOR, WEBHOOK_SIGNATURE,
             JWK_TOOL,

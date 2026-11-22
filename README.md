@@ -59,6 +59,7 @@
 | 运维 | Maven 依赖来源分析 | 离线导入 dependency:tree 的文本/JSON 输出，查看引入路径、scope、被省略版本和多版本提示，可复制排除片段 |
 | 网络 | SSE 流式调试 | GET/POST 流式事件接收，自定义请求头和 POST Body；显示事件类型、ID、时间和数据，GET 可用 Last-Event-ID 重连，支持停止和清空 |
 | 网络 | GraphQL 客户端 | 原生 GraphQL 查询语句与 JSON 变量分离编辑，支持自定义 Headers 与 GET/POST 请求；提供一键 Schema 内省（Introspection），自动解析 Query/Mutation 操作清单与类型定义；支持响应格式化与耗时统计 |
+| 网络 | gRPC 客户端 | 离线解析 .proto 文件（支持导入或在线编辑），自动识别 Package、Service、RPC 方法定义及入参/出参 Message；一键生成请求 JSON 样例，支持一元调用 (Unary) 与服务端流式 (Server Streaming)、自定义 Metadata 请求头注入、实时流帧展示与响应 Trailers 耗时诊断 |
 | 网络 | 端口扫描与网络诊断 | IPv4/IPv6 范围和 CIDR、多目标与末尾通配符；组合预设与自定义端口、目标文件导入、命名方案、超时/并发/速率和预算、主机汇总、分页、CSV/JSON 导出及所选端点 DNS/TLS/HTTP 诊断，详见 [扫描指南](docs/port_scanner_guide.md) |
 | 开发工具 | 回调 Mock | 启动临时 HTTP 服务器接收回调请求，自定义响应状态码与内容，实时回显请求详情 |
 | 开发工具 | 颜色转换 | HEX / RGB / HSL 互转，集成 **JColorChooser 调色板** 与 **一键复制** |

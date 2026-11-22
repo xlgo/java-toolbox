@@ -138,6 +138,7 @@ public final class ToolRegistry {
         factories.put("maven.tree", context -> new com.aqishi.toolbox.feature.system.ui.MavenDependencyPanel());
         factories.put("sse.client", context -> new com.aqishi.toolbox.feature.network.ui.SsePanel());
         factories.put("graphql.client", context -> new com.aqishi.toolbox.feature.network.ui.GraphQLPanel());
+        factories.put("grpc.client", context -> new com.aqishi.toolbox.feature.network.ui.GrpcPanel());
         factories.put("stacktrace.analyzer", context -> new com.aqishi.toolbox.feature.system.ui.StackTracePanel());
         factories.put("jvm.options", context -> new com.aqishi.toolbox.feature.system.ui.JvmOptionsPanel());
         factories.put("cron.conflict", context -> new com.aqishi.toolbox.feature.system.ui.CronConflictPanel());

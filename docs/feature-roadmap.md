@@ -44,7 +44,7 @@
 | 功能 | 目标分类 | 依赖与首个交付切片 |
 |---|---|---|
 | GraphQL 客户端 | 网络与接口 | [已完成] 稳定 ID `graphql.client`；支持原生 GraphQL Query 与 JSON 变量分离编辑、自定义 Headers、GET/POST 模式、一键 Schema 内省解析可用 Query/Mutation 清单，以及响应美化与耗时统计 |
-| gRPC 客户端 | 网络与接口 | 依赖协议资源层；先支持 proto 导入、Unary 调用和元数据配置 |
+| gRPC 客户端 | 网络与接口 | [已完成] 稳定 ID `grpc.client`；支持 .proto 模式解析、服务与方法识别、入参 JSON 默认模板生成、Unary 与 Server Streaming 调用、自定义 Metadata 及响应 Trailers 与耗时统计 |
 | etcd 管理 | 数据与消息 | [已完成] 稳定 ID `etcd.management`；v2 HTTP / v3 JSON 网关键值浏览、并发保护编辑、TTL、认证、TLS 和 SSH 隧道；连接凭据仅保留在当前会话，关闭时取消请求并释放临时隧道 |
 | 批量端口扫描与网络诊断 | 网络与接口 | [第一批及检查补充已完成] `port.scanner` 支持 IPv4/IPv6 段/CIDR、多目标、末尾通配符、组合端口组、限速与任务预算、SQLite 分页和导出；已补 TXT 导入、命名方案、所选端点诊断和停止时已完成结果保留。批量协议识别、结果对比与失败项重试待做；见 [使用指南](port_scanner_guide.md) |
 | SSE 流式调试 | 网络与接口 | [已完成] GET/POST 流式接收，解析 event/data/id/retry，GET 断线续传、状态显示与取消；有界显示队列 |

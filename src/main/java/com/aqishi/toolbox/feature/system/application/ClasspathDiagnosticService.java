@@ -13,6 +13,7 @@ import com.aqishi.toolbox.util.Hex;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -77,10 +78,11 @@ public final class ClasspathDiagnosticService {
                     Collections.emptyList(), 0, 0);
         }
 
-        List<ClasspathSource> sources = resolveSources(rawPaths, cancelled);
+        List<Path> skippedInputs = new ArrayList<>();
+        List<ClasspathSource> sources = resolveSources(rawPaths, cancelled, skippedInputs);
         if (sources.isEmpty() || isCancelled(cancelled)) {
             return new ClasspathDiagnosticReport(sources, Collections.emptyList(),
-                    Collections.emptyList(), 0, System.currentTimeMillis() - startTime);
+                    Collections.emptyList(), 0, System.currentTimeMillis() - startTime, skippedInputs);
         }
 
         // 1. 并发扫描每一个 Source 中的类并构建索引
@@ -173,7 +175,7 @@ public final class ClasspathDiagnosticService {
         List<KnownConflictDetector.Match> knownMatches = knownConflictDetector.detect(sources);
 
         long elapsed = System.currentTimeMillis() - startTime;
-        return new ClasspathDiagnosticReport(sources, conflicts, knownMatches, totalClassesCount, elapsed);
+        return new ClasspathDiagnosticReport(sources, conflicts, knownMatches, totalClassesCount, elapsed, skippedInputs);
     }
 
     private static int rankRisk(ClassConflict.RiskLevel level) {
@@ -188,7 +190,8 @@ public final class ClasspathDiagnosticService {
         return cancelled != null && cancelled.getAsBoolean();
     }
 
-    private List<ClasspathSource> resolveSources(List<Path> rawPaths, BooleanSupplier cancelled) {
+    private List<ClasspathSource> resolveSources(List<Path> rawPaths, BooleanSupplier cancelled,
+                                                List<Path> skippedInputs) {
         List<ClasspathSource> list = new ArrayList<>();
         int currentOrder = 1;
 
@@ -197,17 +200,19 @@ public final class ClasspathDiagnosticService {
                 break;
             }
             if (!Files.exists(path)) {
+                skippedInputs.add(path);
                 continue;
             }
 
             if (Files.isDirectory(path)) {
-                // 判断是否是类根目录（含有 .class 文件或子目录不含 jar）还是包含一堆 jar 的目录
-                if (looksLikeClassDirectory(path)) {
+                DirectoryContents contents = inspectDirectory(path, cancelled);
+                if (contents.hasClasses()) {
                     list.add(new ClasspathSource(currentOrder++, ClasspathSource.Kind.DIRECTORY,
                             path, null, null, null));
+                } else if (contents.archives().isEmpty()) {
+                    skippedInputs.add(path);
                 } else {
-                    List<Path> jarsInDir = scanJarsInDirectory(path);
-                    for (Path j : jarsInDir) {
+                    for (Path j : contents.archives()) {
                         MavenCoordinates coords = MavenCoordinates.guessFromFileName(j.getFileName().toString());
                         list.add(new ClasspathSource(currentOrder++, ClasspathSource.Kind.JAR,
                                 j, null, coords, coords != null ? coords.version() : null));
@@ -217,42 +222,37 @@ public final class ClasspathDiagnosticService {
                 MavenCoordinates coords = inspectArchiveCoordinates(path);
                 list.add(new ClasspathSource(currentOrder++, ClasspathSource.Kind.JAR,
                         path, null, coords, coords != null ? coords.version() : null));
+            } else {
+                skippedInputs.add(path);
             }
         }
 
         return list;
     }
 
-    private static boolean looksLikeClassDirectory(Path dir) {
-        try (var stream = Files.newDirectoryStream(dir)) {
-            for (Path entry : stream) {
-                String name = entry.getFileName().toString().toLowerCase(Locale.ROOT);
-                if (name.endsWith(".class")) {
-                    return true;
+    private static DirectoryContents inspectDirectory(Path dir, BooleanSupplier cancelled) {
+        List<Path> jars = new ArrayList<>();
+        try (var paths = Files.walk(dir)) {
+            var entries = paths.iterator();
+            while (!isCancelled(cancelled) && entries.hasNext()) {
+                Path path = entries.next();
+                if (Files.isRegularFile(path)) {
+                    if (path.getFileName().toString().endsWith(".class")) {
+                        // Classpath roots usually contain packages, with no class at the top level.
+                        return new DirectoryContents(true, List.of());
+                    }
+                    if (isArchive(path)) {
+                        jars.add(path);
+                    }
                 }
             }
-        } catch (IOException ignored) {
-        }
-        return false;
-    }
-
-    private static List<Path> scanJarsInDirectory(Path dir) {
-        List<Path> jars = new ArrayList<>();
-        try {
-            Files.walkFileTree(dir, new SimpleFileVisitor<>() {
-                @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    if (isArchive(file)) {
-                        jars.add(file);
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
-            });
-        } catch (IOException ignored) {
+        } catch (IOException | UncheckedIOException ignored) {
         }
         jars.sort(Path::compareTo);
-        return jars;
+        return new DirectoryContents(false, jars);
     }
+
+    private record DirectoryContents(boolean hasClasses, List<Path> archives) {}
 
     private static boolean isArchive(Path path) {
         String name = path.getFileName().toString().toLowerCase(Locale.ROOT);

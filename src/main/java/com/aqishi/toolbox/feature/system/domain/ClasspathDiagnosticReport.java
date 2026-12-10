@@ -1,8 +1,8 @@
 package com.aqishi.toolbox.feature.system.domain;
 
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
 
 /**
  * Classpath 诊断全量报告模型。
@@ -12,13 +12,21 @@ public record ClasspathDiagnosticReport(
         List<ClassConflict> conflicts,
         List<KnownConflictDetector.Match> knownMatches,
         int totalClassesScanned,
-        long elapsedMillis
+        long elapsedMillis,
+        List<Path> skippedInputs
 ) {
 
     public ClasspathDiagnosticReport {
         sources = (sources == null) ? Collections.emptyList() : List.copyOf(sources);
         conflicts = (conflicts == null) ? Collections.emptyList() : List.copyOf(conflicts);
         knownMatches = (knownMatches == null) ? Collections.emptyList() : List.copyOf(knownMatches);
+        skippedInputs = List.copyOf(skippedInputs);
+    }
+
+    public ClasspathDiagnosticReport(List<ClasspathSource> sources, List<ClassConflict> conflicts,
+                                     List<KnownConflictDetector.Match> knownMatches,
+                                     int totalClassesScanned, long elapsedMillis) {
+        this(sources, conflicts, knownMatches, totalClassesScanned, elapsedMillis, List.of());
     }
 
     public int breakingCount() {
@@ -69,6 +77,14 @@ public record ClasspathDiagnosticReport(
         sb.append("- Low Risk (Safe / API Compatible): ").append(safeCount()).append("\n");
         sb.append("- Known Dependency Clashes: ").append(knownCount()).append("\n");
         sb.append("- Time Elapsed: ").append(elapsedMillis).append(" ms\n\n");
+
+        if (!skippedInputs.isEmpty()) {
+            sb.append("## Skipped Inputs\n");
+            for (Path path : skippedInputs) {
+                sb.append("- ").append(path).append('\n');
+            }
+            sb.append('\n');
+        }
 
         if (!knownMatches.isEmpty()) {
             sb.append("## Known Conflicting Artifacts\n");

@@ -13,7 +13,9 @@ import java.util.regex.Pattern;
 public final class ProtoParser {
 
     private static final Pattern TOKEN_PATTERN = Pattern.compile(
-            "//[^\n\r]*|/\\*.*?\\*/|([a-zA-Z_][a-zA-Z0-9_.]*)|(\"[^\"]*\")|('[^']*')|([0-9]+)|([{}();=,<>])",
+            "//[^\n\r]*|/\\*.*?\\*/|\\.?[a-zA-Z_][a-zA-Z0-9_.]*"
+                    + "|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'"
+                    + "|[+-]?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[{}();=,<>\\[\\]]",
             Pattern.DOTALL
     );
 
@@ -54,7 +56,11 @@ public final class ProtoParser {
                 expect(tokens, pos, ";");
             } else if ("import".equals(token)) {
                 pos[0]++;
-                expectToken(tokens, pos); // 导入路径
+                String path = expectToken(tokens, pos);
+                if ("public".equals(path) || "weak".equals(path)) {
+                    path = expectToken(tokens, pos);
+                }
+                schema.addImport(unquote(path));
                 expect(tokens, pos, ";");
             } else if ("option".equals(token)) {
                 skipOption(tokens, pos);
@@ -168,17 +174,18 @@ public final class ProtoParser {
                 String fieldName = expectToken(tokens, pos);
                 expect(tokens, pos, "=");
                 int fieldNum = Integer.parseInt(expectToken(tokens, pos));
-                skipFieldOptions(tokens, pos);
+                Map<String, String> options = readFieldOptions(tokens, pos);
                 expect(tokens, pos, ";");
 
                 fields.add(new ProtoSchema.ProtoField(
                         fieldName, fieldNum, "map<" + keyType + "," + valType + ">",
-                        false, false, true, keyType, valType
+                        false, false, true, keyType, valType, false, null, options.get("json_name"), null
                 ));
             } else {
                 // 普通字段，可能带 repeated, optional, required 修饰符
                 boolean repeated = false;
                 boolean optional = false;
+                boolean required = false;
 
                 if ("repeated".equals(token)) {
                     repeated = true;
@@ -189,6 +196,7 @@ public final class ProtoParser {
                     pos[0]++;
                     token = tokens.get(pos[0]);
                 } else if ("required".equals(token)) {
+                    required = true;
                     pos[0]++;
                     token = tokens.get(pos[0]);
                 }
@@ -198,11 +206,13 @@ public final class ProtoParser {
                 String fieldName = expectToken(tokens, pos);
                 expect(tokens, pos, "=");
                 int fieldNum = Integer.parseInt(expectToken(tokens, pos));
-                skipFieldOptions(tokens, pos);
+                Map<String, String> options = readFieldOptions(tokens, pos);
                 expect(tokens, pos, ";");
 
                 fields.add(new ProtoSchema.ProtoField(
-                        fieldName, fieldNum, fieldType, repeated, optional, false, null, null
+                        fieldName, fieldNum, fieldType, repeated, optional, false, null, null,
+                        required, options.containsKey("packed") ? Boolean.valueOf(options.get("packed")) : null,
+                        options.get("json_name"), options.get("default")
                 ));
             }
         }
@@ -228,7 +238,7 @@ public final class ProtoParser {
                 pos[0]++;
                 expect(tokens, pos, "=");
                 int valNum = Integer.parseInt(expectToken(tokens, pos));
-                skipFieldOptions(tokens, pos);
+                readFieldOptions(tokens, pos);
                 expect(tokens, pos, ";");
                 values.put(valName, valNum);
             }
@@ -253,13 +263,25 @@ public final class ProtoParser {
         }
     }
 
-    private static void skipFieldOptions(List<String> tokens, int[] pos) {
-        if (pos[0] < tokens.size() && "[".equals(tokens.get(pos[0]))) {
-            while (pos[0] < tokens.size() && !"]".equals(tokens.get(pos[0]))) {
-                pos[0]++;
+    private static Map<String, String> readFieldOptions(List<String> tokens, int[] pos) {
+        if (pos[0] >= tokens.size() || !"[".equals(tokens.get(pos[0]))) {
+            return Map.of();
+        }
+        pos[0]++;
+        Map<String, String> options = new HashMap<>();
+        int nesting = 0;
+        while (true) {
+            String token = expectToken(tokens, pos);
+            if (nesting == 0 && "]".equals(token)) {
+                return options;
             }
-            if (pos[0] < tokens.size() && "]".equals(tokens.get(pos[0]))) {
-                pos[0]++;
+            if (nesting == 0 && Set.of("packed", "default", "json_name").contains(token)) {
+                expect(tokens, pos, "=");
+                options.put(token, unquote(expectToken(tokens, pos)));
+            } else if ("(".equals(token) || "[".equals(token) || "{".equals(token)) {
+                nesting++;
+            } else if (")".equals(token) || "]".equals(token) || "}".equals(token)) {
+                nesting--;
             }
         }
     }

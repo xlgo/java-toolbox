@@ -1,5 +1,6 @@
 package com.aqishi.toolbox.util;
 
+import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.vault.ApplicationPaths;
 import com.aqishi.toolbox.vault.AtomicFiles;
 
@@ -7,13 +8,21 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 非敏感本地配置门面。
  */
 public final class ConfigManager {
+    private static final Object IO_LOCK = new Object();
+    private static final ScheduledExecutorService SAVE_EXECUTOR = DaemonThreads.scheduled("preferences");
+    private static final long SAVE_DELAY_MS = 350;
+
     private static IOException lastSaveError;
     private static Initialization currentInitialization;
+    private static ScheduledFuture<?> deferredSave;
 
     private ConfigManager() {
     }
@@ -45,43 +54,82 @@ public final class ConfigManager {
         return currentInitialization;
     }
 
-    static synchronized Initialization install(Initialization replacement) {
-        Initialization previous = currentInitialization;
-        currentInitialization = replacement;
-        lastSaveError = null;
-        return previous;
+    static Initialization install(Initialization replacement) {
+        synchronized (IO_LOCK) {
+            synchronized (ConfigManager.class) {
+                cancelDeferredSave();
+                Initialization previous = currentInitialization;
+                currentInitialization = replacement;
+                lastSaveError = null;
+                return previous;
+            }
+        }
     }
 
-    static synchronized void restore(Initialization previous) {
-        currentInitialization = previous;
-        lastSaveError = null;
+    static void restore(Initialization previous) {
+        install(previous);
     }
 
     static synchronized boolean hasInitialization() {
         return currentInitialization != null;
     }
 
-    public static synchronized void load() {
-        try {
-            initialization().store.load();
-        } catch (IOException ignored) {
-            // Keep the last valid in-memory preferences. Saves report their errors explicitly.
+    public static void load() {
+        synchronized (IO_LOCK) {
+            Initialization state;
+            synchronized (ConfigManager.class) {
+                state = initialization();
+            }
+            try {
+                state.store.load();
+            } catch (IOException ignored) {
+                // Keep the last valid in-memory preferences. Saves report their errors explicitly.
+            }
         }
     }
 
-    public static synchronized boolean save() {
+    public static boolean save() {
+        return save(null);
+    }
+
+    /** Coalesces frequent, non-critical preference changes into one background write. */
+    public static synchronized void saveSoon() {
         Initialization state = initialization();
-        if (state.directoryError != null) {
-            lastSaveError = state.directoryError;
-            return false;
+        cancelDeferredSave();
+        deferredSave = SAVE_EXECUTOR.schedule(() -> save(state), SAVE_DELAY_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private static boolean save(Initialization expected) {
+        synchronized (IO_LOCK) {
+            Initialization state;
+            synchronized (ConfigManager.class) {
+                if (expected != null && expected != currentInitialization) {
+                    return false;
+                }
+                if (expected == null) {
+                    cancelDeferredSave();
+                }
+                state = initialization();
+            }
+            IOException failure = state.directoryError;
+            if (failure == null) {
+                try {
+                    state.store.save();
+                } catch (IOException error) {
+                    failure = error;
+                }
+            }
+            synchronized (ConfigManager.class) {
+                lastSaveError = failure;
+            }
+            return failure == null;
         }
-        try {
-            state.store.save();
-            lastSaveError = null;
-            return true;
-        } catch (IOException error) {
-            lastSaveError = error;
-            return false;
+    }
+
+    private static void cancelDeferredSave() {
+        if (deferredSave != null) {
+            deferredSave.cancel(false);
+            deferredSave = null;
         }
     }
 

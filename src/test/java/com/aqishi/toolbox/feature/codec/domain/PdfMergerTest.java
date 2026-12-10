@@ -1,16 +1,21 @@
 package com.aqishi.toolbox.feature.codec.domain;
 
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.PDPageContentStream;
 import org.apache.pdfbox.pdmodel.encryption.AccessPermission;
 import org.apache.pdfbox.pdmodel.encryption.StandardProtectionPolicy;
 import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.graphics.image.LosslessFactory;
 import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline;
 import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem;
+import org.apache.pdfbox.rendering.PDFRenderer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.awt.Color;
+import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -43,6 +48,34 @@ class PdfMergerTest {
             doc.save(file);
         }
         return file;
+    }
+
+    @Test
+    void mergesAndRendersRepeatedPagesWithInheritedImageResources() throws Exception {
+        File source = tempDir.resolve("image.pdf").toFile();
+        try (PDDocument doc = new PDDocument()) {
+            PDPage page = new PDPage();
+            doc.addPage(page);
+            BufferedImage image = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB);
+            image.setRGB(0, 0, Color.RED.getRGB());
+            try (PDPageContentStream content = new PDPageContentStream(doc, page)) {
+                content.drawImage(LosslessFactory.createFromImage(doc, image), 20, 20, 100, 100);
+            }
+            doc.getPages().getCOSObject().setItem(COSName.RESOURCES, page.getResources());
+            page.getCOSObject().removeItem(COSName.RESOURCES);
+            doc.save(source);
+        }
+
+        PdfMergeItem item = new PdfMergeItem(source, source.length(), 1, "");
+        item.setKeptPages(List.of(1, 1));
+        File output = tempDir.resolve("image-merged.pdf").toFile();
+        PdfMerger.merge(List.of(item), output, null, null);
+        try (PDDocument merged = PDDocument.load(output)) {
+            assertEquals(2, merged.getNumberOfPages());
+            PDFRenderer renderer = new PDFRenderer(merged);
+            assertEquals(Color.RED.getRGB(), renderer.renderImage(0).getRGB(30, 762));
+            assertEquals(Color.RED.getRGB(), renderer.renderImage(1).getRGB(30, 762));
+        }
     }
 
     @Test

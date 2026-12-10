@@ -12,6 +12,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 import java.util.Collections;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -177,6 +180,52 @@ class ConfigStoreTest {
         }
 
         assertEquals(hadPreviousInitialization, ConfigManager.hasInitialization());
+    }
+
+    @Test
+    void preferenceEditsStayResponsiveDuringDeferredWriteAndFlushInOrder() throws Exception {
+        ApplicationPaths paths = ApplicationPaths.resolve(
+                System.getProperty("os.name"), temp.toString(), Collections.emptyMap(), temp);
+        CountDownLatch writing = new CountDownLatch(1);
+        CountDownLatch continueWrite = new CountDownLatch(1);
+        AtomicFiles slowFiles = new AtomicFiles() {
+            @Override
+            public void write(Path target, byte[] bytes) throws IOException {
+                writing.countDown();
+                try {
+                    if (!continueWrite.await(8, TimeUnit.SECONDS)) {
+                        throw new IOException("test write timed out");
+                    }
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(error);
+                }
+                super.write(target, bytes);
+            }
+        };
+        ConfigManager.Initialization previous = ConfigManager.install(ConfigManager.initialize(paths, slowFiles));
+        try {
+            ConfigManager.set("recent", "first");
+            ConfigManager.saveSoon();
+            assertTrue(writing.await(5, TimeUnit.SECONDS));
+            var update = CompletableFuture.supplyAsync(() -> {
+                ConfigManager.set("recent", "latest");
+                ConfigManager.saveSoon();
+                return ConfigManager.get("recent", "");
+            });
+            assertEquals("latest", update.get(3, TimeUnit.SECONDS));
+
+            continueWrite.countDown();
+            assertTrue(ConfigManager.save());
+            Properties written = new Properties();
+            try (InputStream input = Files.newInputStream(paths.getConfigFile())) {
+                written.load(input);
+            }
+            assertEquals("latest", written.getProperty("recent"));
+        } finally {
+            continueWrite.countDown();
+            ConfigManager.restore(previous);
+        }
     }
 
     @Test

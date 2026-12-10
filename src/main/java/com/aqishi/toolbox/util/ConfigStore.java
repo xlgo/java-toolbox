@@ -17,6 +17,7 @@ public final class ConfigStore {
     private final Path configFile;
     private final Path legacyConfigFile;
     private final AtomicFiles atomicFiles;
+    private final Object fileLock = new Object();
     private final Properties properties = new Properties();
 
     public ConfigStore(Path configFile, Path legacyConfigFile, AtomicFiles atomicFiles) {
@@ -25,24 +26,34 @@ public final class ConfigStore {
         this.atomicFiles = Objects.requireNonNull(atomicFiles, "atomicFiles");
     }
 
-    public synchronized void load() throws IOException {
-        Properties loaded = new Properties();
-        Path source = Files.exists(configFile) ? configFile : legacyConfigFile;
-        if (Files.exists(source)) {
-            try (InputStream input = Files.newInputStream(source)) {
-                loaded.load(input);
+    public void load() throws IOException {
+        synchronized (fileLock) {
+            Properties loaded = new Properties();
+            Path source = Files.exists(configFile) ? configFile : legacyConfigFile;
+            if (Files.exists(source)) {
+                try (InputStream input = Files.newInputStream(source)) {
+                    loaded.load(input);
+                }
+            }
+            loaded.remove(SENSITIVE_TOTP_KEY);
+            synchronized (this) {
+                properties.clear();
+                properties.putAll(loaded);
             }
         }
-        loaded.remove(SENSITIVE_TOTP_KEY);
-        properties.clear();
-        properties.putAll(loaded);
     }
 
-    public synchronized void save() throws IOException {
-        properties.remove(SENSITIVE_TOTP_KEY);
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        properties.store(output, "Java Toolbox Configuration");
-        atomicFiles.write(configFile, output.toByteArray());
+    public void save() throws IOException {
+        synchronized (fileLock) {
+            Properties snapshot = new Properties();
+            synchronized (this) {
+                snapshot.putAll(properties);
+            }
+            snapshot.remove(SENSITIVE_TOTP_KEY);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            snapshot.store(output, "Java Toolbox Configuration");
+            atomicFiles.write(configFile, output.toByteArray());
+        }
     }
 
     public synchronized String get(String key, String defaultValue) {

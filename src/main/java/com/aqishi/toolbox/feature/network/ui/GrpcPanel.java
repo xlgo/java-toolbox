@@ -16,6 +16,7 @@ import com.aqishi.toolbox.util.FormatUtils;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.Json;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.protobuf.Descriptors.Descriptor;
 
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
@@ -23,13 +24,13 @@ import java.awt.*;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * gRPC 调试客户端与工作台。
@@ -67,8 +68,9 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
             """;
 
     private final GrpcInvoker invoker = new GrpcInvoker();
-    private final AtomicReference<Runnable> activeCallCanceller = new AtomicReference<>();
+    private Runnable activeCallCanceller;
     private CompletableFuture<GrpcResponse> activeFuture;
+    private long invocationId;
 
     private ProtoSchema currentSchema;
 
@@ -320,6 +322,8 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
                         currentSchema.getServices().size(), currentSchema.getMessages().size()));
             }
         } catch (Exception ex) {
+            currentSchema = null;
+            updateServiceDropdown();
             statusStrip.warn(I18n.get("tool.grpc.proto.parseFailed", ex.getMessage()));
         }
     }
@@ -381,9 +385,12 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
             statusStrip.warn(I18n.get("tool.grpc.warn.noMethod"));
             return;
         }
-        String sampleJson = ProtoJsonConverter.generateSampleJson(currentSchema, method.inputType());
-        requestJsonArea.setText(sampleJson);
-        statusStrip.info(I18n.get("tool.grpc.json.genSuccess", method.inputType()));
+        try {
+            requestJsonArea.setText(ProtoJsonConverter.generateSampleJson(currentSchema, method.inputType()));
+            statusStrip.info(I18n.get("tool.grpc.json.genSuccess", method.inputType()));
+        } catch (IllegalArgumentException | IOException error) {
+            statusStrip.error(I18n.get("tool.grpc.warn.encodeFailed", Errors.describeRoot(error)));
+        }
     }
 
     private void formatRequestJson() {
@@ -415,6 +422,9 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
     }
 
     private void executeRpcCall() {
+        if (activeFuture != null) {
+            return;
+        }
         String host = hostField.getText().trim();
         if (host.isEmpty()) {
             statusStrip.warn(I18n.get("tool.grpc.warn.noHost"));
@@ -429,18 +439,27 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
             statusStrip.warn(I18n.get("tool.grpc.warn.noMethod"));
             return;
         }
+        if (method.clientStreaming()) {
+            statusStrip.warn(I18n.get("tool.grpc.warn.clientStreaming"));
+            return;
+        }
         ProtoSchema.ProtoService service = currentSchema.getServices().get((String) serviceCombo.getSelectedItem());
         if (service == null) return;
 
         byte[] requestBytes;
+        Descriptor responseType;
         try {
             requestBytes = ProtoJsonConverter.jsonToProtobuf(currentSchema, method.inputType(), requestJsonArea.getText().trim());
+            responseType = currentSchema.messageDescriptor(method.outputType());
         } catch (Exception e) {
             statusStrip.error(I18n.get("tool.grpc.warn.encodeFailed", e.getMessage()));
             return;
         }
 
         Map<String, String> metadata = new LinkedHashMap<>();
+        if (headersTable.isEditing() && !headersTable.getCellEditor().stopCellEditing()) {
+            return;
+        }
         for (int i = 0; i < headersTableModel.getRowCount(); i++) {
             String k = Objects.toString(headersTableModel.getValueAt(i, 0), "").trim();
             String v = Objects.toString(headersTableModel.getValueAt(i, 1), "");
@@ -454,31 +473,41 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
                 timeout, metadata, requestBytes, method.serverStreaming()
         );
 
-        // UI 状态切为调用中
         clearResults();
+        long id = ++invocationId;
+        CompletableFuture<GrpcResponse> future;
+        try {
+            future = invoker.invoke(
+                    request,
+                    (index, msgBytes) -> {
+                        String preview = decodeResponse(responseType, msgBytes).replace('\n', ' ').trim();
+                        SwingUtilities.invokeLater(() -> {
+                            if (invocationId == id && activeFuture != null) {
+                                streamTableModel.addRow(new Object[]{index, LocalTime.now().format(TIME_FMT), preview});
+                            }
+                        });
+                    },
+                    canceller -> activeCallCanceller = canceller
+            );
+        } catch (RuntimeException error) {
+            activeCallCanceller = null;
+            showCallError(error);
+            return;
+        }
+
+        activeFuture = future;
         invokeBtn.setEnabled(false);
         cancelBtn.setEnabled(true);
         statusBadge.setText(I18n.get("tool.grpc.status.invoking"));
         statusStrip.info(I18n.get("tool.grpc.status.invoking"));
 
-        activeFuture = invoker.invoke(
-                request,
-                (index, msgBytes) -> SwingUtilities.invokeLater(() -> {
-                    String preview = ProtoJsonConverter.protobufToJson(currentSchema, method.outputType(), msgBytes);
-                    streamTableModel.addRow(new Object[]{index, LocalTime.now().format(TIME_FMT), preview.replace("\n", " ").trim()});
-                }),
-                activeCallCanceller::set
-        );
-
-        activeFuture.whenComplete((resp, err) -> SwingUtilities.invokeLater(() -> {
-            invokeBtn.setEnabled(true);
-            cancelBtn.setEnabled(false);
-            statusBadge.setText(I18n.get("tool.grpc.status.idle"));
-
+        future.whenComplete((resp, err) -> SwingUtilities.invokeLater(() -> {
+            if (activeFuture != future) {
+                return;
+            }
+            resetCallControls();
             if (err != null) {
-                resultStatusBadge.setBadge("ERROR", Badges.Tone.DANGER);
-                responseJsonArea.setText(Errors.describe(err));
-                statusStrip.error(I18n.get("tool.grpc.call.failed", err.getMessage()));
+                showCallError(err);
                 return;
             }
 
@@ -492,8 +521,9 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
             }
 
             // 展示响应 JSON
-            String decodedResponse = ProtoJsonConverter.protobufToJson(currentSchema, method.outputType(), resp.responseBytes());
-            responseJsonArea.setText(decodedResponse);
+            if (resp.isSuccess() || resp.responseBytes().length > 0) {
+                responseJsonArea.setText(decodeResponse(responseType, resp.responseBytes()));
+            }
 
             // 展示 Trailers
             trailersTableModel.setRowCount(0);
@@ -503,15 +533,38 @@ public final class GrpcPanel extends ToolPanel implements ManagedResourceOwner {
         }));
     }
 
+    private static String decodeResponse(Descriptor responseType, byte[] bytes) {
+        try {
+            return ProtoJsonConverter.protobufToJson(responseType, bytes);
+        } catch (IOException error) {
+            return I18n.get("tool.grpc.warn.decodeFailed", Errors.describeRoot(error));
+        }
+    }
+
+    private void showCallError(Throwable error) {
+        resultStatusBadge.setBadge("ERROR", Badges.Tone.DANGER);
+        String detail = Errors.describeRoot(error);
+        responseJsonArea.setText(detail);
+        statusStrip.error(I18n.get("tool.grpc.call.failed", detail));
+    }
+
     private void cancelActiveCall() {
-        Runnable canceller = activeCallCanceller.getAndSet(null);
+        Runnable canceller = activeCallCanceller;
+        CompletableFuture<GrpcResponse> future = activeFuture;
+        if (future == null) {
+            return;
+        }
+        resetCallControls();
         if (canceller != null) {
             canceller.run();
-            statusStrip.info(I18n.get("tool.grpc.call.cancelled"));
         }
-        if (activeFuture != null && !activeFuture.isDone()) {
-            activeFuture.cancel(true);
-        }
+        future.cancel(true);
+        statusStrip.info(I18n.get("tool.grpc.call.cancelled"));
+    }
+
+    private void resetCallControls() {
+        activeFuture = null;
+        activeCallCanceller = null;
         invokeBtn.setEnabled(true);
         cancelBtn.setEnabled(false);
         statusBadge.setText(I18n.get("tool.grpc.status.idle"));

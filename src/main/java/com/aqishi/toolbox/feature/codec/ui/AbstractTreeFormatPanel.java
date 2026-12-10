@@ -61,6 +61,8 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
     private String returnToolId = null;
     private SwingWorker<?, ?> formatWorker;
     private int formatGeneration;
+    private int initialFormatGeneration;
+    private String initialInput;
 
     protected AbstractTreeFormatPanel(ToolDescriptor descriptor) {
         super(descriptor);
@@ -130,6 +132,7 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
 
         inputArea = Fields.area(8, 40);
         inputArea.setText(defaultInput());
+        initialInput = inputArea.getText();
         inputEditor = CodeEditor.wrap(inputArea, true)
                 .enableFileDrop(2_000_000, statusStrip::error);
 
@@ -236,6 +239,7 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         });
 
         runFormatAsync(false);
+        initialFormatGeneration = formatGeneration;
         return root;
     }
 
@@ -399,6 +403,20 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         if (running != null && !running.isDone()) {
             running.cancel(true);
         }
+    }
+
+    @Override
+    public boolean hasActiveSession() {
+        return formatWorker != null && !formatWorker.isDone();
+    }
+
+    @Override
+    protected boolean hasModifiedDraft() {
+        return formatGeneration != initialFormatGeneration
+                || !initialInput.equals(inputArea.getText())
+                || returnToolId != null
+                || selectedOutputIndex != 0
+                || !treeSearchField.getText().isEmpty();
     }
 
     @Override

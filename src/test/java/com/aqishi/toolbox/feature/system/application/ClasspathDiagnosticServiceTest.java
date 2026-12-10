@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +85,30 @@ class ClasspathDiagnosticServiceTest {
         assertEquals(0, maskedB.missingMethods().size());
         assertEquals(0, maskedB.missingFields().size());
         assertEquals(1, maskedB.winnerExclusiveMethods().size());
+    }
+
+    @Test
+    void scansClassesInPackagesBeforeAnArchiveDirectory() throws IOException {
+        Path source = tempDir.resolve("classes");
+        Map<String, byte[]> classes = ClassFixtures.compile(tempDir, 17, Map.of(
+                "com/example/Worker.java", "package com.example; public class Worker {}"));
+        for (Map.Entry<String, byte[]> entry : classes.entrySet()) {
+            Path file = source.resolve(entry.getKey());
+            Files.createDirectories(file.getParent());
+            Files.write(file, entry.getValue());
+        }
+        Path library = Files.createDirectories(tempDir.resolve("lib/sub"));
+        Path jar = ClassFixtures.writeJar(library.resolve("worker.jar"), null, classes);
+
+        Path missing = tempDir.resolve("missing");
+        ClasspathDiagnosticReport report = new ClasspathDiagnosticService().diagnose(
+                List.of(source, library.getParent(), missing), null, () -> false);
+
+        assertEquals(List.of(source, jar), report.sources().stream().map(s -> s.path()).toList());
+        assertEquals(2, report.totalClassesScanned());
+        assertEquals("com.example.Worker", report.conflicts().get(0).className());
+        assertEquals(List.of(missing), report.skippedInputs());
+        assertTrue(report.toMarkdown().contains(missing.toString()));
     }
 
     @Test

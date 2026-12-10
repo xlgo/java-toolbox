@@ -90,14 +90,14 @@ public abstract class ToolPanel implements ToolLifecycle {
 
     /**
      * 视图在久未访问时是否可安全驱逐回收；
-     * 默认仅在无活跃会话且当前未修改核心输入时允许回收，避免丢失用户草稿。
+     * 面板确认没有未保存的输入或结果后才参与回收。
      */
     @Override
     public boolean canEvictView() {
         return !hasActiveSession() && view != null && !hasModifiedDraft();
     }
 
-    /** 子类可覆写以声明当前是否存在用户手动编辑中的未保存草稿 */
+    /** 默认保留视图，由能够检查未保存状态的面板选择参与回收。 */
     protected boolean hasModifiedDraft() {
         return true;
     }

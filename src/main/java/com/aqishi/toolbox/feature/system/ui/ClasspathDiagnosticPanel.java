@@ -485,8 +485,14 @@ public final class ClasspathDiagnosticPanel extends ToolPanel implements Managed
 
         exportBtn.setEnabled(true);
         copyReportBtn.setEnabled(true);
-        statusStrip.success(I18n.get("tool.classpath.diagnostic.status.done",
-                report.sources().size(), report.totalClassesScanned(), report.conflicts().size(), report.elapsedMillis()));
+        String summary = I18n.get("tool.classpath.diagnostic.status.done",
+                report.sources().size(), report.totalClassesScanned(), report.conflicts().size(), report.elapsedMillis());
+        if (report.skippedInputs().isEmpty()) {
+            statusStrip.success(summary);
+        } else {
+            statusStrip.warn(summary + " " + I18n.get("tool.classpath.diagnostic.status.skippedInputs",
+                    report.skippedInputs().size()));
+        }
 
         renderKnownClashes(report.knownMatches());
         applyFilter();

@@ -1,5 +1,8 @@
 package com.aqishi.toolbox.feature.network.domain.grpc;
 
+import com.google.protobuf.Descriptors.Descriptor;
+import com.google.protobuf.Descriptors.FileDescriptor;
+
 import java.util.*;
 
 /**
@@ -13,6 +16,8 @@ public final class ProtoSchema {
     private final Map<String, ProtoService> services = new LinkedHashMap<>();
     private final Map<String, ProtoMessage> messages = new LinkedHashMap<>();
     private final Map<String, ProtoEnum> enums = new LinkedHashMap<>();
+    private final Set<String> imports = new LinkedHashSet<>();
+    private FileDescriptor descriptor;
 
     public ProtoSchema(String syntax, String packageName) {
         this.syntax = syntax == null || syntax.isBlank() ? "proto3" : syntax.trim();
@@ -21,10 +26,12 @@ public final class ProtoSchema {
 
     public void setSyntax(String syntax) {
         this.syntax = syntax == null || syntax.isBlank() ? "proto3" : syntax.trim();
+        descriptor = null;
     }
 
     public void setPackageName(String packageName) {
         this.packageName = packageName == null ? "" : packageName.trim();
+        descriptor = null;
     }
 
     public String getSyntax() {
@@ -53,10 +60,32 @@ public final class ProtoSchema {
 
     public void addMessage(ProtoMessage message) {
         messages.put(message.name(), message);
+        descriptor = null;
     }
 
     public void addEnum(ProtoEnum protoEnum) {
         enums.put(protoEnum.name(), protoEnum);
+        descriptor = null;
+    }
+
+    void addImport(String path) {
+        imports.add(path);
+        descriptor = null;
+    }
+
+    Set<String> imports() {
+        return Collections.unmodifiableSet(imports);
+    }
+
+    synchronized FileDescriptor descriptor() {
+        if (descriptor == null) {
+            descriptor = ProtoDescriptors.build(this);
+        }
+        return descriptor;
+    }
+
+    public Descriptor messageDescriptor(String name) {
+        return ProtoDescriptors.findMessage(descriptor(), name);
     }
 
     public ProtoMessage findMessage(String name) {
@@ -117,6 +146,12 @@ public final class ProtoSchema {
             Map<String, ProtoMessage> nestedMessages,
             Map<String, ProtoEnum> nestedEnums
     ) {
+        public ProtoMessage {
+            fields = List.copyOf(fields);
+            nestedMessages = Collections.unmodifiableMap(new LinkedHashMap<>(nestedMessages));
+            nestedEnums = Collections.unmodifiableMap(new LinkedHashMap<>(nestedEnums));
+        }
+
         public ProtoField findFieldByName(String fieldName) {
             for (ProtoField f : fields) {
                 if (f.name().equals(fieldName)) return f;
@@ -143,13 +178,21 @@ public final class ProtoSchema {
             boolean optional,
             boolean isMap,
             String mapKeyType,
-            String mapValueType
+            String mapValueType,
+            boolean required,
+            Boolean packed,
+            String jsonName,
+            String defaultValue
     ) {}
 
     /**
      * Protobuf Enum 描述。
      */
     public record ProtoEnum(String name, Map<String, Integer> values) {
+        public ProtoEnum {
+            values = Collections.unmodifiableMap(new LinkedHashMap<>(values));
+        }
+
         public String findNameByNumber(int number) {
             for (Map.Entry<String, Integer> entry : values.entrySet()) {
                 if (entry.getValue() == number) return entry.getKey();

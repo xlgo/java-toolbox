@@ -40,6 +40,7 @@ public final class GrpcInvoker implements AutoCloseable {
             StreamCallback streamCallback,
             Consumer<Runnable> activeCallHolder
     ) {
+        Metadata headers = requestHeaders(request.metadata());
         CompletableFuture<GrpcResponse> future = new CompletableFuture<>();
         long startTime = System.currentTimeMillis();
 
@@ -90,23 +91,11 @@ public final class GrpcInvoker implements AutoCloseable {
         CallOptions callOptions = CallOptions.DEFAULT.withDeadlineAfter(timeoutSec, TimeUnit.SECONDS);
 
         ClientCall<byte[], byte[]> call = channel.newCall(methodDescriptor, callOptions);
-        if (activeCallHolder != null) {
-            activeCallHolder.accept(() -> call.cancel(I18n.get("tool.grpc.call.cancelReason"), null));
-        }
-
-        Metadata headers = new Metadata();
-        for (Map.Entry<String, String> entry : request.metadata().entrySet()) {
-            if (entry.getKey() != null && !entry.getKey().isBlank()) {
-                Metadata.Key<String> key = Metadata.Key.of(entry.getKey().trim(), Metadata.ASCII_STRING_MARSHALLER);
-                headers.put(key, entry.getValue() != null ? entry.getValue() : "");
-            }
-        }
-
         List<byte[]> receivedMessages = Collections.synchronizedList(new ArrayList<>());
         Map<String, String> receivedTrailers = new ConcurrentHashMap<>();
         AtomicBoolean completed = new AtomicBoolean(false);
 
-        call.start(new ClientCall.Listener<>() {
+        ClientCall.Listener<byte[]> listener = new ClientCall.Listener<>() {
             @Override
             public void onHeaders(Metadata responseHeaders) {
                 extractMetadata(responseHeaders, receivedTrailers);
@@ -141,14 +130,33 @@ public final class GrpcInvoker implements AutoCloseable {
                     ));
                 }
             }
-        }, headers);
+        };
 
-        // 发送请求消息并半关闭发送端
-        call.sendMessage(request.requestBytes());
-        call.halfClose();
-        call.request(request.serverStreaming() ? 1 : 2);
+        try {
+            call.start(listener, headers);
+            call.sendMessage(request.requestBytes());
+            call.halfClose();
+            call.request(request.serverStreaming() ? 1 : 2);
+            if (activeCallHolder != null) {
+                activeCallHolder.accept(() -> call.cancel(I18n.get("tool.grpc.call.cancelReason"), null));
+            }
+        } catch (RuntimeException error) {
+            call.cancel(null, error);
+            throw error;
+        }
 
         return future;
+    }
+
+    private static Metadata requestHeaders(Map<String, String> values) {
+        Metadata headers = new Metadata();
+        for (Map.Entry<String, String> entry : values.entrySet()) {
+            if (entry.getKey() != null && !entry.getKey().isBlank()) {
+                Metadata.Key<String> key = Metadata.Key.of(entry.getKey().trim(), Metadata.ASCII_STRING_MARSHALLER);
+                headers.put(key, Objects.toString(entry.getValue(), ""));
+            }
+        }
+        return headers;
     }
 
     private static void extractMetadata(Metadata metadata, Map<String, String> target) {

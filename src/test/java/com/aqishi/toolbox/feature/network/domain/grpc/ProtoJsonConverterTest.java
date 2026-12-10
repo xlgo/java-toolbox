@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 
+import java.util.HexFormat;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class ProtoJsonConverterTest {
@@ -75,6 +77,58 @@ class ProtoJsonConverterTest {
         assertEquals(2, node.get("hobbies").size());
         assertEquals("reading", node.get("hobbies").get(0).asText());
         assertEquals("coding", node.get("hobbies").get(1).asText());
+    }
+
+    @Test
+    void decodesPackedScalarsAndZigZagFromStandardWireBytes() throws Exception {
+        ProtoSchema schema = ProtoParser.parse("""
+                syntax = "proto3";
+                message Numbers { repeated int32 values = 1; sint32 delta = 2; }
+                """);
+        byte[] wire = HexFormat.of().parseHex("0a030196011001");
+        JsonNode decoded = new ObjectMapper().readTree(ProtoJsonConverter.protobufToJson(schema, "Numbers", wire));
+        assertEquals(1, decoded.path("values").get(0).asInt());
+        assertEquals(150, decoded.path("values").get(1).asInt());
+        assertEquals(-1, decoded.path("delta").asInt());
+    }
+
+    @Test
+    void encodesBase64AsBytesAndKeepsNumericFieldAliases() throws Exception {
+        ProtoSchema schema = ProtoParser.parse("""
+                syntax = "proto3";
+                message Payload { bytes data = 1; }
+                """);
+        byte[] expected = HexFormat.of().parseHex("0a03010203");
+        assertArrayEquals(expected, ProtoJsonConverter.jsonToProtobuf(schema, "Payload", """
+                {"data":"AQID"}
+                """));
+        assertArrayEquals(expected, ProtoJsonConverter.jsonToProtobuf(schema, "Payload", """
+                {"1":"AQID"}
+                """));
+    }
+
+    @Test
+    void preservesFieldOptionsAndNestedTypes() throws Exception {
+        ProtoSchema schema = ProtoParser.parse("""
+                syntax = "proto3";
+                package test;
+                import "google/protobuf/empty.proto";
+                message Container {
+                  message Entry { uint64 id = 1; }
+                  map<string, Entry> entries = 1;
+                  repeated int32 history = 2 [packed = false];
+                  optional int32 count = 3 [json_name = "itemCount"];
+                  .google.protobuf.Empty empty = 4;
+                }
+                """);
+        byte[] wire = ProtoJsonConverter.jsonToProtobuf(schema, ".test.Container", """
+                {"entries":{"main":{"id":"18446744073709551615"}},"history":[1,2],"itemCount":0,"empty":{}}
+                """);
+        JsonNode json = new ObjectMapper().readTree(ProtoJsonConverter.protobufToJson(schema, "Container", wire));
+        assertEquals("18446744073709551615", json.path("entries").path("main").path("id").asText());
+        assertTrue(json.has("count"));
+        assertTrue(json.has("empty"));
+        assertTrue(HexFormat.of().formatHex(wire).contains("10011002"), "history must use unpacked encoding");
     }
 
     @Test

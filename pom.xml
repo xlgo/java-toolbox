@@ -36,6 +36,7 @@
         <!-- log4j-to-slf4j 桥接包必须与传递进来的 log4j-api 同版本 -->
         <log4j.version>2.18.0</log4j.version>
         <grpc.version>1.62.2</grpc.version>
+        <protobuf.version>4.36.2</protobuf.version>
     </properties>
 
     <!--
@@ -85,6 +86,12 @@
                 <groupId>org.bouncycastle</groupId>
                 <artifactId>bcpkix-jdk18on</artifactId>
                 <version>${bouncycastle.version}</version>
+            </dependency>
+            <!-- protobuf-java-util 引入较旧的 Gson，统一使用原有 gRPC 运行时版本。 -->
+            <dependency>
+                <groupId>com.google.code.gson</groupId>
+                <artifactId>gson</artifactId>
+                <version>2.10.1</version>
             </dependency>
         </dependencies>
     </dependencyManagement>
@@ -354,13 +361,18 @@
         </dependency>
         <dependency>
             <groupId>io.grpc</groupId>
-            <artifactId>grpc-stub</artifactId>
+            <artifactId>grpc-okhttp</artifactId>
             <version>${grpc.version}</version>
         </dependency>
         <dependency>
-            <groupId>io.grpc</groupId>
-            <artifactId>grpc-okhttp</artifactId>
-            <version>${grpc.version}</version>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+            <version>${protobuf.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java-util</artifactId>
+            <version>${protobuf.version}</version>
         </dependency>
     </dependencies>
 

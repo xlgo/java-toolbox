@@ -215,8 +215,11 @@ public final class QuickOpenService {
                 break;
             }
         }
-        ConfigManager.set(KEY_RECENTS, String.join(",", set));
-        ConfigManager.save();
+        String recents = String.join(",", set);
+        if (!recents.equals(ConfigManager.get(KEY_RECENTS, ""))) {
+            ConfigManager.set(KEY_RECENTS, recents);
+            ConfigManager.saveSoon();
+        }
     }
 
     // ---------------------------------------------------------------- 检索打分

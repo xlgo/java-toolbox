@@ -1,6 +1,9 @@
 package com.aqishi.toolbox.feature.codec.domain;
 
+import org.apache.pdfbox.cos.COSDictionary;
+import org.apache.pdfbox.cos.COSName;
 import org.apache.pdfbox.io.MemoryUsageSetting;
+import org.apache.pdfbox.multipdf.PDFCloneUtility;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDDocumentInformation;
 import org.apache.pdfbox.pdmodel.PDPage;
@@ -196,13 +199,15 @@ public final class PdfMerger {
                             firstInfo = snapshotInformation(source);
                         }
                         int pageCount = source.getNumberOfPages();
+                        PDFCloneUtility cloner = new PDFCloneUtility(target);
                         for (int pageNumber : item.resolvePages()) {
                             checkCancelled(cancellation);
                             if (pageNumber < 1 || pageNumber > pageCount) {
                                 throw new IOException("Page " + pageNumber + " out of range (1 ~ " + pageCount + "): "
                                         + item.getFileName());
                             }
-                            PDPage imported = target.importPage(source.getPage(pageNumber - 1));
+                            PDPage imported = copyPage(source.getPage(pageNumber - 1), cloner);
+                            target.addPage(imported);
                             if (firstImportedPage == null) {
                                 firstImportedPage = imported;
                             }
@@ -222,6 +227,7 @@ public final class PdfMerger {
                 // 新文档从未设置加密字典：无论源文件是否加密，输出恒为不加密 PDF
                 target.save(temp.toFile());
             }
+            checkCancelled(cancellation);
             replaceOutput(temp, outputFile.toPath());
             published = true;
         } catch (InterruptedException e) {
@@ -239,6 +245,19 @@ public final class PdfMerger {
                 }
             }
         }
+    }
+
+    private static PDPage copyPage(PDPage source, PDFCloneUtility cloner) throws IOException {
+        COSDictionary page = new COSDictionary(source.getCOSObject());
+        page.removeItem(COSName.PARENT);
+        page.setItem(COSName.RESOURCES, source.getResources());
+
+        // Give the target its own streams and resolve inherited attributes before source closes.
+        PDPage copied = new PDPage((COSDictionary) cloner.cloneForNewDocument(page));
+        copied.setMediaBox(source.getMediaBox());
+        copied.setCropBox(source.getCropBox());
+        copied.setRotation(source.getRotation());
+        return copied;
     }
 
     private static void ensureOutputIsNotInput(File output, List<PdfMergeItem> items) throws IOException {

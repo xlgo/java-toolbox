@@ -2,7 +2,7 @@
 # 重新生成（注意引号，PowerShell 下不加会被拆参）：
 #   mvn "-Dtest=I18nHardcodedTextTest" "-Di18n.baseline.write=true" test
 # 这些数字只应随国际化推进而下降。
-# 当前：114 个文件，待迁移 2779 条，另有数据语料 421 条（不需要国际化）。
+# 当前：114 个文件，待迁移 2778 条，另有数据语料 421 条（不需要国际化）。
 com/aqishi/toolbox/catalog/ToolCatalog.java=316
 com/aqishi/toolbox/feature/cloud/application/KubernetesResourceApplyService.java=10
 com/aqishi/toolbox/feature/cloud/ui/K8sExecTerminal.java=9
@@ -52,7 +52,7 @@ com/aqishi/toolbox/feature/generation/ui/ColorPanel.java=3
 com/aqishi/toolbox/feature/generation/ui/PasswordPanel.java=2
 com/aqishi/toolbox/feature/generation/ui/QrCodePanel.java=22
 com/aqishi/toolbox/feature/generation/ui/RandomNumberPanel.java=421
-com/aqishi/toolbox/feature/monitor/infra/DesktopSignalClient.java=11
+com/aqishi/toolbox/feature/monitor/infra/DesktopSignalClient.java=10
 com/aqishi/toolbox/feature/monitor/infra/DesktopSignalServer.java=12
 com/aqishi/toolbox/feature/monitor/infra/Ice4jDirectConnector.java=19
 com/aqishi/toolbox/feature/monitor/infra/NatPmpPortMapper.java=9

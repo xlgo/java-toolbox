@@ -1,6 +1,8 @@
 package com.aqishi.toolbox.feature.monitor.infra;
 
+import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import com.aqishi.toolbox.util.Errors;
+import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.Json;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -12,9 +14,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import com.aqishi.toolbox.infra.concurrency.DaemonThreads;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -23,16 +25,82 @@ import java.util.function.Consumer;
  * 远程桌面信令中转客户端。
  * 兼容标准 WebRTC 信令交互 (Offer, Answer, ICE Candidate)。
  */
-public class DesktopSignalClient extends WebSocketClient {
+public class DesktopSignalClient {
+    interface Transport {
+        void connect();
+        void close();
+        boolean isOpen();
+        void send(String message);
+        void ping();
+    }
 
     private final ObjectMapper mapper = Json.mapper();
-    private String clientId;
+    private final URI serverUri;
+    private final Transport transport;
+    private volatile String clientId;
     private DesktopSignalListener listener;
     private Consumer<String> logListener;
     private ScheduledExecutorService heartbeatScheduler;
 
     public DesktopSignalClient(URI serverUri) {
-        super(serverUri);
+        String scheme = serverUri.getScheme();
+        if (scheme == null || serverUri.getHost() == null || serverUri.getPort() == 0 || serverUri.getPort() > 65535) {
+            throw new IllegalArgumentException(I18n.get("remote_desktop.signal_url_hint"));
+        }
+        String protocol = scheme.toLowerCase(Locale.ROOT);
+        this.serverUri = URI.create(protocol + serverUri.toString().substring(scheme.length()));
+        this.transport = switch (protocol) {
+            case "ws", "wss" -> new WebSocketTransport(this.serverUri);
+            case "tcp", "tls" -> new DesktopSignalTcpTransport(this.serverUri, this);
+            default -> throw new IllegalArgumentException(I18n.get("remote_desktop.signal_url_hint"));
+        };
+    }
+
+    public void connect() {
+        transport.connect();
+    }
+
+    public boolean isOpen() {
+        return transport.isOpen();
+    }
+
+    public void close() {
+        transport.close();
+        stopHeartbeat();
+    }
+
+    private void send(String message) {
+        transport.send(message);
+    }
+
+    private final class WebSocketTransport extends WebSocketClient implements Transport {
+        private WebSocketTransport(URI uri) {
+            super(uri);
+        }
+
+        @Override public void onOpen(ServerHandshake handshake) {
+            connected();
+        }
+
+        @Override public void onMessage(String message) {
+            receiveMessage(message);
+        }
+
+        @Override public void onMessage(ByteBuffer bytes) {
+            receiveBinary(bytes);
+        }
+
+        @Override public void onClose(int code, String reason, boolean remote) {
+            disconnected(code, reason, remote);
+        }
+
+        @Override public void onError(Exception error) {
+            connectionError(error);
+        }
+
+        @Override public void ping() {
+            sendPing();
+        }
     }
 
     public void setListener(DesktopSignalListener listener) {
@@ -55,14 +123,13 @@ public class DesktopSignalClient extends WebSocketClient {
         }
     }
 
-    @Override
-    public void onOpen(ServerHandshake handshakedata) {
-        log("已成功连接到信令服务器: " + getURI());
+    void connected() {
+        log("已成功连接到信令服务器: " + serverUri);
         startHeartbeat();
     }
 
-    @Override
-    public void onMessage(String message) {
+    void receiveMessage(String message) {
+        if ("{\"type\":\"pong\"}".equals(message)) return;
         log("收到服务器原始信令: " + message);
         try {
             Map<String, Object> json = mapper.readValue(message, Map.class);
@@ -70,6 +137,10 @@ public class DesktopSignalClient extends WebSocketClient {
             if (type == null) return;
 
             switch (type) {
+                case "error": {
+                    log(I18n.get("remote_desktop.signal_rejected", json.get("reason")));
+                    break;
+                }
                 case "joined": {
                     this.clientId = (String) json.get("id");
                     if (listener != null) {
@@ -141,8 +212,7 @@ public class DesktopSignalClient extends WebSocketClient {
         }
     }
 
-    @Override
-    public void onMessage(ByteBuffer bytes) {
+    private void receiveBinary(ByteBuffer bytes) {
         // 收到纯二进制消息，交由上层处理
         if (listener != null && bytes != null) {
             byte[] data = bytes.array();
@@ -156,8 +226,7 @@ public class DesktopSignalClient extends WebSocketClient {
         }
     }
 
-    @Override
-    public void onClose(int code, String reason, boolean remote) {
+    void disconnected(int code, String reason, boolean remote) {
         log("信令服务器连接断开: code=" + code + ", reason=" + reason + ", remote=" + remote);
         stopHeartbeat();
         if (listener != null) {
@@ -165,9 +234,8 @@ public class DesktopSignalClient extends WebSocketClient {
         }
     }
 
-    @Override
-    public void onError(Exception ex) {
-        log("WebSocket 连接异常: " + ex.getMessage());
+    void connectionError(Exception ex) {
+        log(I18n.get("remote_desktop.signal_failed", ex.getMessage()));
     }
 
     /**
@@ -247,17 +315,22 @@ public class DesktopSignalClient extends WebSocketClient {
         }
     }
 
-    private void startHeartbeat() {
+    private synchronized void startHeartbeat() {
         stopHeartbeat();
+        if (!isOpen()) return;
         heartbeatScheduler = DaemonThreads.scheduled("desktop-signal-heartbeat");
         heartbeatScheduler.scheduleAtFixedRate(() -> {
             if (isOpen()) {
-                sendPing();
+                try {
+                    transport.ping();
+                } catch (RuntimeException error) {
+                    if (isOpen()) connectionError(error);
+                }
             }
         }, 15, 15, TimeUnit.SECONDS);
     }
 
-    private void stopHeartbeat() {
+    private synchronized void stopHeartbeat() {
         if (heartbeatScheduler != null) {
             heartbeatScheduler.shutdownNow();
             heartbeatScheduler = null;

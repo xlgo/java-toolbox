@@ -24,6 +24,10 @@ import com.aqishi.toolbox.feature.monitor.domain.RemoteSessionIds;
  * 支持同组广播与转发的信令中转服务器。
  */
 public class DesktopSignalServer extends WebSocketServer {
+    private static final int DEFAULT_PORT = 21701;
+    private static final String DEFAULT_BIND_ADDRESS = "127.0.0.1";
+    private static final String USAGE = "Usage: DesktopSignalServer [port] [bind-address]"
+            + " (defaults: " + DEFAULT_PORT + " " + DEFAULT_BIND_ADDRESS + ")";
 
     private final Map<String, WebSocket> idToWs = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> wsToId = new ConcurrentHashMap<>();
@@ -32,9 +36,55 @@ public class DesktopSignalServer extends WebSocketServer {
 
     private final ObjectMapper mapper = Json.mapper();
     private Consumer<String> logListener;
+    private boolean started;
 
     public DesktopSignalServer(int port) {
-        super(new InetSocketAddress(port));
+        this(new InetSocketAddress(port));
+    }
+
+    private DesktopSignalServer(InetSocketAddress address) {
+        super(address);
+    }
+
+    public static void main(String[] args) {
+        if (args.length == 1 && ("--help".equals(args[0]) || "-h".equals(args[0]))) {
+            System.out.println(USAGE);
+            return;
+        }
+
+        InetSocketAddress address;
+        try {
+            if (args.length > 2) {
+                throw new IllegalArgumentException("Expected a port and an optional bind address");
+            }
+            int port = args.length > 0 ? Integer.parseInt(args[0]) : DEFAULT_PORT;
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("Port must be between 1 and 65535");
+            }
+            String host = args.length == 2 ? args[1] : DEFAULT_BIND_ADDRESS;
+            address = new InetSocketAddress(host, port);
+            if (host.isBlank() || address.isUnresolved()) {
+                throw new IllegalArgumentException("Invalid bind address: " + host);
+            }
+        } catch (IllegalArgumentException ex) {
+            System.err.println(ex.getMessage());
+            System.err.println(USAGE);
+            System.exit(2);
+            return;
+        }
+
+        DesktopSignalServer server = new DesktopSignalServer(address);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try {
+                server.stop(1000);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        }, "desktop-signal-shutdown"));
+        server.run();
+        if (!server.started) {
+            System.exit(1);
+        }
     }
 
     public void setLogListener(Consumer<String> logListener) {
@@ -224,6 +274,7 @@ public class DesktopSignalServer extends WebSocketServer {
 
     @Override
     public void onStart() {
+        started = true;
         log("信令中转服务器启动成功，监听端口: " + getPort());
     }
 }

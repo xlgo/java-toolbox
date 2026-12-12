@@ -290,6 +290,7 @@ public class RemoteDesktopPanel extends ToolPanel implements ManagedResourceOwne
      */
     private Card buildSignalConfigCard() {
         serverUrlField = Fields.text("ws://127.0.0.1:21701");
+        serverUrlField.setToolTipText(I18n.get("remote_desktop.signal_url_hint"));
         groupField = Fields.text("room-" + java.util.UUID.randomUUID().toString().substring(0, 8));
         nameField = Fields.text(System.getProperty("user.name"));
 

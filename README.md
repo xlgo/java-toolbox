@@ -296,7 +296,7 @@ tools/wechat_send_store.py            # 联系人解析和新发送记录核验
 
 - [文档索引](docs/INDEX.md)：路线图、优化清单、专题指南和设计/实施记录的入口。
 
-- 📡 [远程桌面 (Remote Desktop) 技术与使用指南](docs/remote_desktop_guide.md)：包含 ICE/STUN 打洞机制、TCP 回退原理及自建信令服务器指导。
+- 📡 [远程桌面 (Remote Desktop) 技术与使用指南](docs/remote_desktop_guide.md) 包含 ICE/STUN 打洞、TCP 直连回退、Python 双协议及 Java 信令服务器部署。
 - ☸️ [K8s 集群管理 (K8s Manager) 指南](docs/k8s_manager_guide.md)：涵盖多集群配置导入、Web Terminal、日志流追踪与容器文件传输说明。
 - [常用工作流指南](docs/common-workflows-guide.md)：HTTP 请求集合与环境变量、查询结果导出、TCP 长度分帧和 K8s 端口转发。
 - [开发工具使用指南](docs/developer-utilities-guide.md)：结构化对比、表格转 SQL、JSON 转 DTO、HTTP 上传、MyBatis 日志、Maven 依赖和 SSE 调试。

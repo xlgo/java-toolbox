@@ -38,6 +38,9 @@ public final class CodeEditor extends JPanel {
     private final JScrollPane scrollPane;
     private final LineNumberGutter gutter;
     private final JLabel statsLabel;
+    private final JPanel statsBar;
+    private JCheckBox wrapControl;
+    private int byteCount = -1;
     private final UndoManager undoManager = new UndoManager();
     private final Timers.Debouncer statsDebouncer;
     private Object errorHighlightTag;
@@ -54,13 +57,17 @@ public final class CodeEditor extends JPanel {
         this.gutter = new LineNumberGutter(area);
         this.scrollPane.setRowHeaderView(gutter);
         this.statsLabel = Fields.caption(" ");
-        this.statsLabel.setBorder(BorderFactory.createCompoundBorder(
-                KitBorders.lineSubtle(1, 0, 0, 0),
-                new EmptyBorder(3, Tokens.SPACE_SM, 3, Tokens.SPACE_SM)));
 
         add(scrollPane, BorderLayout.CENTER);
         if (showStats) {
-            add(statsLabel, BorderLayout.SOUTH);
+            statsBar = Layouts.box(Tokens.SPACE_SM, 0);
+            statsBar.setBorder(BorderFactory.createCompoundBorder(
+                    KitBorders.lineSubtle(1, 0, 0, 0),
+                    new EmptyBorder(3, Tokens.SPACE_SM, 3, Tokens.SPACE_SM)));
+            statsBar.add(statsLabel, BorderLayout.CENTER);
+            add(statsBar, BorderLayout.SOUTH);
+        } else {
+            statsBar = null;
         }
 
         this.statsDebouncer = new Timers.Debouncer(120, this::updateStats);
@@ -99,6 +106,31 @@ public final class CodeEditor extends JPanel {
 
     public void setLineNumbersVisible(boolean visible) {
         scrollPane.setRowHeaderView(visible ? gutter : null);
+    }
+
+    /** 启用统计栏时，在栏中加入自动换行开关，不改动实际文本。 */
+    public CodeEditor withWrapControl() {
+        if (statsBar == null || wrapControl != null) return this;
+        wrapControl = Fields.check(I18n.get("log.viewer.wrap"), area.getLineWrap());
+        wrapControl.setFont(Tokens.fontCaption());
+        wrapControl.getAccessibleContext().setAccessibleDescription(area.getAccessibleContext().getAccessibleName());
+        wrapControl.addActionListener(e -> {
+            area.setLineWrap(wrapControl.isSelected());
+            area.requestFocusInWindow();
+        });
+        area.addPropertyChangeListener("lineWrap", e -> wrapControl.setSelected(area.getLineWrap()));
+        statsBar.add(wrapControl, BorderLayout.EAST);
+        return this;
+    }
+
+    static CodeEditor workbenchEditor(JTextArea area) {
+        CodeEditor editor = wrap(area, true).withWrapControl();
+        // 保证至少三行正文，由上层按标题和操作栏的实际换行高度分配剩余空间。
+        Insets pad = area.getInsets();
+        int lines = area.getFontMetrics(area.getFont()).getHeight() * 3;
+        int height = editor.statsBar.getPreferredSize().height + lines + pad.top + pad.bottom;
+        editor.setMinimumSize(new Dimension(308, height));
+        return editor;
     }
 
     /** 支持拖拽文本文件直接加载到可编辑编辑器中 */
@@ -152,7 +184,8 @@ public final class CodeEditor extends JPanel {
     }
 
     public void refreshLabels() {
-        if (statsLabel.isShowing() || statsLabel.getParent() != null) {
+        if (wrapControl != null) wrapControl.setText(I18n.get("log.viewer.wrap"));
+        if (statsBar != null) {
             updateStats();
         }
     }
@@ -161,7 +194,8 @@ public final class CodeEditor extends JPanel {
         clearErrorHighlight();
         gutter.syncWidth();
         gutter.repaint();
-        if (statsLabel.getParent() != null) {
+        if (statsBar != null) {
+            byteCount = -1;
             statsDebouncer.trigger();
         }
     }
@@ -172,12 +206,13 @@ public final class CodeEditor extends JPanel {
             Element root = area.getDocument().getDefaultRootElement();
             int lineIdx = root.getElementIndex(caret);
             int col = caret - root.getElement(lineIdx).getStartOffset() + 1;
-            String text = area.getText();
-            int chars = text.length();
-            int utf8Bytes = utf8ByteLength(text);
-            statsLabel.setText(MessageFormat.format(
+            // 光标移动只影响行列号，不必重新扫描整篇文档。
+            if (byteCount < 0) byteCount = utf8ByteLength(area.getText());
+            String stats = MessageFormat.format(
                     I18n.get("kit.editor.stats"),
-                    lineIdx + 1, col, chars, utf8Bytes));
+                    lineIdx + 1, col, area.getDocument().getLength(), byteCount);
+            statsLabel.setText(stats);
+            statsLabel.setToolTipText(stats);
         } catch (Exception ignored) {
         }
     }
@@ -217,7 +252,8 @@ public final class CodeEditor extends JPanel {
             }
             manager.addEdit(e.getEdit());
         });
-        int mask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        int mask = GraphicsEnvironment.isHeadless()
+                ? KeyEvent.CTRL_DOWN_MASK : Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
         target.getInputMap(JComponent.WHEN_FOCUSED).put(
                 KeyStroke.getKeyStroke(KeyEvent.VK_Z, mask), "toolbox.undo");
         target.getActionMap().put("toolbox.undo", new AbstractAction() {

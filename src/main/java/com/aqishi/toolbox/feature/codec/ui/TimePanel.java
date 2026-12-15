@@ -58,22 +58,24 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
         topSecValueLabel.setFont(Tokens.fontMono().deriveFont(Font.BOLD, 22f));
         topSecValueLabel.setForeground(Tokens.foreground());
 
-        JButton refreshBtn = Buttons.secondary("↻ 刷新当前");
+        JButton refreshBtn = Buttons.snug(I18n.get("codec.kit.time.refresh"), WorkbenchIcons.refresh());
         JButton copyTopBtn = Buttons.secondary(I18n.get("codec.kit.time.copy"), WorkbenchIcons.copy());
         refreshBtn.addActionListener(e -> updateCurrentTimeLabels());
         Buttons.bindCopy(copyTopBtn, topMsValueLabel::getText, statusStrip);
 
-        Card currentCard = Card.titled("当前时间 (CURRENT TIME)");
+        Card currentCard = Card.collapsible(I18n.get("codec.kit.time.current"));
         currentCard.setContent(Layouts.columns(Tokens.SPACE_XL,
-                valueBlock("Unix 毫秒 (ms)", topMsValueLabel),
-                valueBlock("Unix 秒 (s)", topSecValueLabel)));
+                valueBlock(I18n.get("codec.kit.time.millis"), topMsValueLabel),
+                valueBlock(I18n.get("codec.kit.time.seconds"), topSecValueLabel)));
         currentCard.addHeaderAction(refreshBtn);
         currentCard.addHeaderAction(copyTopBtn);
 
         // 2. 时间戳 → 时间（不破坏用户输入：切换单位仅重算结果）
         JTextField tsInput = Fields.mono(String.valueOf(System.currentTimeMillis() / 1000));
         tsInput.setToolTipText(I18n.get("codec.kit.time.autoTip"));
-        JComboBox<String> unitCombo = Fields.combo(new String[]{"自动", "秒 (s)", "毫秒 (ms)", "微秒 (μs)"});
+        JComboBox<String> unitCombo = Fields.combo(new String[]{
+                I18n.get("codec.kit.time.auto"), "s", "ms", "μs"}, 100);
+        unitCombo.getAccessibleContext().setAccessibleName(I18n.get("codec.kit.time.unit"));
         JComboBox<String> fmtCombo = Fields.combo(new String[]{
                 "yyyy-MM-dd HH:mm:ss",
                 "yyyy-MM-dd HH:mm:ss.SSS",
@@ -115,7 +117,7 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
             }
         };
 
-        JButton leftConvertBtn = Buttons.primary("⇄ 立即转换");
+        JButton leftConvertBtn = Buttons.primary(I18n.get("codec.kit.format.convert"), WorkbenchIcons.swap());
         leftConvertBtn.addActionListener(e -> convertTsNow.run());
         unitCombo.addActionListener(e -> convertTsNow.run());
         fmtCombo.addActionListener(e -> convertTsNow.run());
@@ -127,14 +129,13 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
         });
 
         FormGrid tsForm = new FormGrid();
-        tsForm.row("Unix 时间戳", tsInput);
-        tsForm.row("单位", unitCombo);
-        tsForm.row("格式", fmtCombo);
-        tsForm.row("时区", tzCombo);
-        tsForm.row("转换结果", leftResultField, copyLeftResultBtn);
+        tsForm.row(I18n.get("codec.kit.time.timestamp"), tsInput, unitCombo);
+        tsForm.row(I18n.get("codec.kit.time.pattern"), fmtCombo);
+        tsForm.row(I18n.get("codec.kit.time.zone"), tzCombo);
+        tsForm.row(I18n.get("devtools.output"), leftResultField, copyLeftResultBtn);
         tsForm.row("ISO-8601 UTC", isoResultField, copyIsoBtn);
 
-        Card tsCard = Card.titled("时间戳 ➔ 时间", I18n.get("codec.kit.time.autoTip"));
+        Card tsCard = Card.titled(I18n.get("codec.kit.time.toDate"));
         tsCard.setContent(tsForm);
         tsCard.addHeaderAction(leftConvertBtn);
 
@@ -144,11 +145,8 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
         JComboBox<String> rightTzCombo = Fields.combo(buildTimeZones());
         rightTzCombo.setEditable(true);
 
-        JButton setNowBtn = Buttons.secondary("设为当前");
+        JButton setNowBtn = Buttons.snug(I18n.get("codec.kit.time.now"));
         JButton clearDateBtn = Buttons.ghost(I18n.get("devtools.clear"), WorkbenchIcons.clear());
-        JPanel dateStrActions = Layouts.box(Tokens.SPACE_XS, 0);
-        dateStrActions.add(setNowBtn, BorderLayout.CENTER);
-        dateStrActions.add(clearDateBtn, BorderLayout.EAST);
 
         JTextField secResultField = Fields.mono("");
         secResultField.setEditable(false);
@@ -156,10 +154,6 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
         JTextField msResultField = Fields.mono("");
         msResultField.setEditable(false);
         msResultField.setFont(Tokens.fontMono().deriveFont(Font.BOLD, 13f));
-
-        JPanel doubleResultPanel = Layouts.columns(Tokens.SPACE_SM,
-                resultBox(secResultField, "S"),
-                resultBox(msResultField, "MS"));
 
         Runnable convertHumanNow = () -> {
             String inputStr = dateStrInput.getText().trim();
@@ -193,8 +187,9 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
         });
         clearDateBtn.addActionListener(e -> dateStrInput.setText(""));
 
-        JButton rightConvertBtn = Buttons.primary("⇄ 立即转换");
+        JButton rightConvertBtn = Buttons.primary(I18n.get("codec.kit.format.convert"), WorkbenchIcons.swap());
         rightConvertBtn.addActionListener(e -> convertHumanNow.run());
+        rightTzCombo.addActionListener(e -> convertHumanNow.run());
         dateStrInput.getDocument().addDocumentListener(new DocumentListener() {
             @Override public void insertUpdate(DocumentEvent e) { convertHumanNow.run(); }
             @Override public void removeUpdate(DocumentEvent e) { convertHumanNow.run(); }
@@ -202,17 +197,30 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
         });
 
         FormGrid humanForm = new FormGrid();
-        humanForm.row("时间字符串", dateStrInput, dateStrActions);
-        humanForm.row("指定时区", rightTzCombo);
-        humanForm.row("转换结果 (Unix)", doubleResultPanel);
+        humanForm.row(I18n.get("codec.kit.time.date"), dateStrInput, setNowBtn);
+        humanForm.row(I18n.get("codec.kit.time.zone"), rightTzCombo);
+        humanForm.row(I18n.get("codec.kit.time.seconds"), secResultField, copyButton(secResultField));
+        humanForm.row(I18n.get("codec.kit.time.millis"), msResultField, copyButton(msResultField));
 
-        Card humanCard = Card.titled("时间 ➔ 时间戳", "HUMAN TO UNIX");
+        Card humanCard = Card.titled(I18n.get("codec.kit.time.toEpoch"));
         humanCard.setContent(humanForm);
-        humanCard.addHeaderAction(rightConvertBtn);
+        humanCard.addHeaderAction(clearDateBtn).addHeaderAction(rightConvertBtn);
 
-        JScrollPane scroll = Fields.scroll(Layouts.stack(Tokens.SPACE_LG, currentCard, tsCard, humanCard));
-        scroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
-        root.add(scroll, BorderLayout.CENTER);
+        JPanel conversions = new JPanel(new GridLayout(0, 2, Tokens.SPACE_MD, Tokens.SPACE_MD));
+        conversions.setOpaque(false);
+        conversions.add(tsCard);
+        conversions.add(humanCard);
+        conversions.addComponentListener(new java.awt.event.ComponentAdapter() {
+            @Override public void componentResized(java.awt.event.ComponentEvent event) {
+                GridLayout grid = (GridLayout) conversions.getLayout();
+                int columns = conversions.getWidth() >= 900 ? 2 : 1;
+                if (grid.getColumns() != columns) {
+                    grid.setColumns(columns);
+                    conversions.revalidate();
+                }
+            }
+        });
+        root.add(Layouts.stack(Tokens.SPACE_MD, currentCard, conversions), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         convertTsNow.run();
@@ -255,16 +263,10 @@ public class TimePanel extends ToolPanel implements ManagedResourceOwner {
         return block;
     }
 
-    private JPanel resultBox(JTextField field, String suffixText) {
-        JPanel box = Layouts.box(Tokens.SPACE_XS, 0);
-        if (suffixText != null && !suffixText.isEmpty()) {
-            box.add(Fields.caption(suffixText), BorderLayout.WEST);
-        }
-        box.add(field, BorderLayout.CENTER);
+    private JButton copyButton(JTextField field) {
         JButton copyBtn = Buttons.ghost(I18n.get("codec.kit.time.copy"), WorkbenchIcons.copy());
         Buttons.bindCopy(copyBtn, field::getText, statusStrip);
-        box.add(copyBtn, BorderLayout.EAST);
-        return box;
+        return copyBtn;
     }
 
     private void updateCurrentTimeLabels() {

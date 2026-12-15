@@ -32,11 +32,10 @@ public final class Buttons {
     }
 
     public static JButton primary(String text, Icon icon) {
-        JButton button = new JButton(text, icon);
+        JButton button = new TextButton(text, icon, 72);
         button.putClientProperty("FlatLaf.styleClass", "primary");
         button.setFont(Tokens.fontBodyStrong());
         button.setFocusPainted(true);
-        applyHeight(button);
         return button;
     }
 
@@ -46,7 +45,7 @@ public final class Buttons {
     }
 
     public static JButton secondary(String text, Icon icon) {
-        return base(new JButton(text, icon));
+        return base(new TextButton(text, icon, 72));
     }
 
     /** 文字按钮：低优先级操作，无边框 */
@@ -55,7 +54,8 @@ public final class Buttons {
     }
 
     public static JButton ghost(String text, Icon icon) {
-        JButton button = base(new JButton(text, icon));
+        JButton button = base(new TextButton(text, icon, 0));
+        button.setMargin(new java.awt.Insets(2, Tokens.SPACE_SM, 2, Tokens.SPACE_SM));
         button.putClientProperty("JButton.buttonType", "borderless");
         return button;
     }
@@ -66,13 +66,13 @@ public final class Buttons {
     }
 
     public static JButton danger(String text, Icon icon) {
-        JButton button = base(new JButton(text, icon));
+        JButton button = base(new TextButton(text, icon, 72));
         button.putClientProperty("FlatLaf.styleClass", "danger");
         return button;
     }
 
     /**
-     * 紧凑按钮：保留完整文字，但不套用 84px 的最小宽度。
+     * 紧凑按钮：保留完整文字，按文案和图标宽度排版。
      *
      * <p>用于密集按钮组（缩放档位、表单行尾的「自定义」之类），
      * 那些地方统一最小宽度会把整列撑宽。</p>
@@ -82,14 +82,10 @@ public final class Buttons {
     }
 
     public static JButton snug(String text, Icon icon) {
-        JButton button = new JButton(text, icon);
+        JButton button = new TextButton(text, icon, 0);
         button.setFont(Tokens.fontBody());
         button.setFocusPainted(true);
         button.setMargin(new java.awt.Insets(2, Tokens.SPACE_SM, 2, Tokens.SPACE_SM));
-        Dimension preferred = button.getPreferredSize();
-        Dimension size = new Dimension(preferred.width, Tokens.CONTROL_HEIGHT);
-        button.setPreferredSize(size);
-        button.setMinimumSize(size);
         return button;
     }
 
@@ -116,7 +112,8 @@ public final class Buttons {
         JToggleButton button = new JToggleButton(text, selected);
         button.setFont(Tokens.fontBody());
         button.setFocusPainted(true);
-        applyHeight(button);
+        button.putClientProperty("JComponent.minimumWidth", 64);
+        button.putClientProperty("JComponent.minimumHeight", Tokens.CONTROL_HEIGHT);
         return button;
     }
 
@@ -125,6 +122,18 @@ public final class Buttons {
      */
     public static void bindCopy(AbstractButton button, Supplier<String> textSupplier, StatusStrip statusStrip) {
         button.addActionListener(e -> copyWithFeedback(button, textSupplier.get(), statusStrip));
+    }
+
+    /** 绑定结果编辑器的复制操作。空结果不允许覆写系统剪贴板。 */
+    public static void bindCopyText(AbstractButton button, javax.swing.text.JTextComponent text, StatusStrip status) {
+        bindCopy(button, text::getText, status);
+        Runnable update = () -> button.setEnabled(text.getDocument().getLength() > 0);
+        update.run();
+        text.getDocument().addDocumentListener(new javax.swing.event.DocumentListener() {
+            @Override public void insertUpdate(javax.swing.event.DocumentEvent e) { update.run(); }
+            @Override public void removeUpdate(javax.swing.event.DocumentEvent e) { update.run(); }
+            @Override public void changedUpdate(javax.swing.event.DocumentEvent e) { update.run(); }
+        });
     }
 
     public static void copyWithFeedback(AbstractButton button, String text, StatusStrip statusStrip) {
@@ -159,20 +168,29 @@ public final class Buttons {
     private static JButton base(JButton button) {
         button.setFont(Tokens.fontBody());
         button.setFocusPainted(true);
-        applyHeight(button);
         return button;
     }
 
-    /**
-     * 统一按钮高度，宽度按文本自适应。
-     *
-     * <p>最小宽度等于首选宽度：布局退化到最小尺寸时，宁可布局紧一点，也不要把
-     * 「测试连接」压成「测…」——按钮文字被截断是比拥挤更严重的可用性问题。</p>
-     */
-    private static void applyHeight(AbstractButton button) {
-        Dimension preferred = button.getPreferredSize();
-        int width = Math.max(preferred.width + Tokens.SPACE_MD, 84);
-        button.setPreferredSize(new Dimension(width, Tokens.CONTROL_HEIGHT));
-        button.setMinimumSize(new Dimension(width, Tokens.CONTROL_HEIGHT));
+    /** 切换语言、更新状态、补充图标后仍按当前内容量宽，保留调用方显式指定的尺寸。 */
+    private static final class TextButton extends JButton {
+        private final int minWidth;
+
+        TextButton(String text, Icon icon, int minWidth) {
+            super(text, icon);
+            this.minWidth = minWidth;
+            putClientProperty("JComponent.minimumWidth", minWidth);
+        }
+
+        @Override
+        public Dimension getPreferredSize() {
+            Dimension size = super.getPreferredSize();
+            if (isPreferredSizeSet()) return size;
+            return new Dimension(Math.max(minWidth, size.width), Tokens.CONTROL_HEIGHT);
+        }
+
+        @Override
+        public Dimension getMinimumSize() {
+            return isMinimumSizeSet() ? super.getMinimumSize() : getPreferredSize();
+        }
     }
 }

@@ -15,7 +15,6 @@ import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Timers;
-import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.Errors;
 import com.aqishi.toolbox.util.I18n;
 import com.aqishi.toolbox.util.JsonFormatter;
@@ -73,7 +72,7 @@ public class JsonPathPanel extends ToolPanel implements ManagedResourceOwner {
         statusStrip = new StatusStrip();
 
         JTextField pathField = Fields.mono("$.store.book[*].author");
-        pathField.putClientProperty("JTextField.placeholderText", "输入 JSONPath 表达式，如 $.store.book[*].author");
+        pathField.putClientProperty("JTextField.placeholderText", "$.store.book[*].author");
 
         Map<String, String> commonExprMap = JsonPathService.getCommonExpressions();
         String[] exprItems = new String[commonExprMap.size() + 1];
@@ -86,25 +85,25 @@ public class JsonPathPanel extends ToolPanel implements ManagedResourceOwner {
             exprKeys[idx] = entry.getKey();
             idx++;
         }
-        JComboBox<String> commonCombo = Fields.combo(exprItems);
+        JComboBox<String> commonCombo = Fields.combo(exprItems, 208);
+        commonCombo.getAccessibleContext().setAccessibleName(exprItems[0]);
 
         JCheckBox prettyCheck = Fields.check(I18n.get("tool.jsonpath.opt.pretty"), true);
         JCheckBox asPathCheck = Fields.check(I18n.get("tool.jsonpath.opt.as_path"), false);
         JButton executeBtn = Buttons.primary(I18n.get("tool.jsonpath.btn.execute"), WorkbenchIcons.play());
 
-        JPanel optionsBar = Layouts.wrapRow(Tokens.SPACE_MD, 0, prettyCheck, asPathCheck, executeBtn);
-
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.jsonpath.label.expression"), pathField, commonCombo);
-        form.row(I18n.get("tool.jsonpath.label.options"), optionsBar);
 
         Card configCard = Card.collapsible(I18n.get("tool.jsonpath.card.config"));
+        configCard.addHeaderAction(prettyCheck).addHeaderAction(asPathCheck).addHeaderAction(executeBtn);
         configCard.setContent(form);
 
         JTextArea jsonArea = Fields.area(12, 30);
         jsonArea.setText(JsonPathService.SAMPLE_JSON);
+        jsonArea.setCaretPosition(0);
         Card jsonCard = Card.flush(I18n.get("tool.jsonpath.card.input"));
-        jsonCard.setContent(CodeEditor.wrap(jsonArea, true).enableFileDrop(2_000_000, statusStrip::error));
+        jsonCard.setContent(CodeEditor.wrap(jsonArea, true).withWrapControl().enableFileDrop(2_000_000, statusStrip::error));
 
         JButton sampleBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.sample"));
         JButton formatBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.format"));
@@ -115,16 +114,18 @@ public class JsonPathPanel extends ToolPanel implements ManagedResourceOwner {
 
         JTextArea resultArea = Fields.output(12, 30);
         Card resultCard = Card.flush(I18n.get("tool.jsonpath.card.output"));
-        resultCard.setContent(CodeEditor.wrap(resultArea, true));
+        resultCard.setContent(CodeEditor.wrap(resultArea, true).withWrapControl());
 
         Badges.BadgeLabel countBadge = Badges.neutral("0");
         JButton copyBtn = Buttons.snug(I18n.get("tool.jsonpath.btn.copy"), WorkbenchIcons.copy());
-        Buttons.bindCopy(copyBtn, resultArea::getText, statusStrip);
+        Buttons.bindCopyText(copyBtn, resultArea, statusStrip);
         resultCard.addHeaderStatus(countBadge);
         resultCard.addHeaderAction(copyBtn);
 
         root.add(configCard, BorderLayout.NORTH);
-        root.add(Layouts.splitHorizontal(jsonCard, resultCard, 0.5, 0.5), BorderLayout.CENTER);
+        jsonCard.setMinimumSize(new Dimension(340, 144));
+        resultCard.setMinimumSize(new Dimension(290, 132));
+        root.add(Layouts.adaptiveSplit(jsonCard, resultCard, 720, 0.53, 0.52), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         Runnable runAsync = () -> {
@@ -190,6 +191,7 @@ public class JsonPathPanel extends ToolPanel implements ManagedResourceOwner {
         });
         sampleBtn.addActionListener(e -> {
             jsonArea.setText(JsonPathService.SAMPLE_JSON);
+            jsonArea.setCaretPosition(0);
             pathField.setText("$.store.book[*].author");
             runAsync.run();
         });
@@ -198,6 +200,7 @@ public class JsonPathPanel extends ToolPanel implements ManagedResourceOwner {
             if (text != null && !text.trim().isEmpty()) {
                 try {
                     jsonArea.setText(JsonFormatter.pretty(text));
+                    jsonArea.setCaretPosition(0);
                     statusStrip.clear();
                 } catch (Exception ex) {
                     statusStrip.error(I18n.get("tool.jsonpath.status.invalid_json"));
@@ -208,6 +211,7 @@ public class JsonPathPanel extends ToolPanel implements ManagedResourceOwner {
             generation.incrementAndGet();
             if (worker != null) worker.cancel(true);
             jsonArea.setText("");
+            debouncer.cancel();
             resultArea.setText("");
             countBadge.setBadge("0", Badges.Tone.NEUTRAL);
             statusStrip.info(I18n.get("tool.jsonpath.status.cleared"));

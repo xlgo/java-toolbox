@@ -11,7 +11,6 @@ import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.StatusStrip;
-import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.I18n;
 
 import javax.swing.JButton;
@@ -20,6 +19,7 @@ import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.JTextArea;
 import java.awt.BorderLayout;
+import java.awt.Dimension;
 
 /**
  * JSON, XML, YAML, CSV, Properties, INI 与 TOML 多格式互转工作台：
@@ -55,42 +55,48 @@ public class FormatConvertPanel extends ToolPanel {
         JPanel root = Layouts.page();
         statusStrip = new StatusStrip();
 
-        JComboBox<String> fromCombo = Fields.combo(FORMATS, 130);
+        JComboBox<String> fromCombo = Fields.combo(FORMATS, 116);
         JComboBox<String> toCombo = Fields.combo(
-                new String[]{"YAML", "JSON", "XML", "CSV", "Properties", "INI", "TOML"}, 130);
+                new String[]{"YAML", "JSON", "XML", "CSV", "Properties", "INI", "TOML"}, 116);
 
         JButton detectBtn = Buttons.snug(I18n.get("codec.kit.format.autoDetect"));
         JButton swapBtn = Buttons.snug(I18n.get("codec.kit.format.swap"), WorkbenchIcons.swap());
-        JButton validate = Buttons.secondary("校验语法");
-        JButton convert = Buttons.primary("转换", WorkbenchIcons.play());
-        JButton clear = Buttons.ghost("清空", WorkbenchIcons.clear());
+        JButton validate = Buttons.secondary(I18n.get("codec.kit.format.validate"));
+        JButton convert = Buttons.primary(I18n.get("codec.kit.format.convert"), WorkbenchIcons.play());
+        JButton clear = Buttons.ghost(I18n.get("devtools.clear"), WorkbenchIcons.clear());
 
         ActionBar topBar = new ActionBar();
-        topBar.left(Layouts.wrapRow(Tokens.SPACE_SM, 0,
-                Fields.label("源格式:"), fromCombo, swapBtn, Fields.label("目标格式:"), toCombo, detectBtn));
-        topBar.right(clear);
+        fromCombo.getAccessibleContext().setAccessibleName(I18n.get("codec.kit.format.from"));
+        toCombo.getAccessibleContext().setAccessibleName(I18n.get("codec.kit.format.to"));
+        fromCombo.setToolTipText(fromCombo.getAccessibleContext().getAccessibleName());
+        toCombo.setToolTipText(toCombo.getAccessibleContext().getAccessibleName());
+        topBar.left(fromCombo).left(swapBtn).left(toCombo);
         topBar.right(validate);
         topBar.right(convert);
 
-        Card config = Card.titled("格式互转");
+        Card config = Card.plain();
         config.setContent(topBar);
 
         JTextArea input = Fields.area(8, 40);
         input.setText("{\n  \"name\": \"java-toolbox\",\n  \"version\": \"1.2.0\",\n  \"author\": {\n    \"name\": \"aqishi\"\n  }\n}");
         JTextArea output = Fields.output(10, 40);
 
-        JButton copy = Buttons.snug("复制结果", WorkbenchIcons.copy());
-        Buttons.bindCopy(copy, output::getText, statusStrip);
+        input.setCaretPosition(0);
+        JButton copy = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        Buttons.bindCopyText(copy, output, statusStrip);
 
-        Card inputCard = Card.flush("输入");
-        inputCard.setContent(CodeEditor.wrap(input, true).enableFileDrop(2_000_000, statusStrip::error));
+        Card inputCard = Card.flush(I18n.get("devtools.input"));
+        inputCard.addHeaderAction(detectBtn).addHeaderAction(clear);
+        inputCard.setContent(CodeEditor.wrap(input, true).withWrapControl().enableFileDrop(2_000_000, statusStrip::error));
 
-        Card outputCard = Card.flush("输出");
-        outputCard.setContent(CodeEditor.wrap(output, true));
+        Card outputCard = Card.flush(I18n.get("devtools.output"));
+        outputCard.setContent(CodeEditor.wrap(output, true).withWrapControl());
         outputCard.addHeaderAction(copy);
 
         root.add(config, BorderLayout.NORTH);
-        root.add(Layouts.splitHorizontal(inputCard, outputCard, 0.5, 0.5), BorderLayout.CENTER);
+        inputCard.setMinimumSize(new Dimension(300, 140));
+        outputCard.setMinimumSize(new Dimension(280, 140));
+        root.add(Layouts.adaptiveSplit(inputCard, outputCard, 680, 0.5, 0.5), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         detectBtn.addActionListener(e -> {
@@ -157,9 +163,9 @@ public class FormatConvertPanel extends ToolPanel {
         FormatConversionService.ValidationResult result = getService().validate(input.getText(),
                 (String) source.getSelectedItem());
         if (result.isValid()) {
-            statusStrip.success("语法校验通过");
+            statusStrip.success(I18n.get("codec.kit.format.valid"));
         } else {
-            statusStrip.error("语法校验失败: " + result.getErrorMessage());
+            statusStrip.error(I18n.get("codec.kit.format.invalid", result.getErrorMessage()));
         }
     }
 }

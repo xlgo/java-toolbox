@@ -87,7 +87,8 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
         JCheckBox multiline = Fields.check("多行", false);
         JCheckBox caseIns = Fields.check("忽略大小写", false);
 
-        JComboBox<String> templateCombo = Fields.combo(templateLabels(), 150);
+        JComboBox<String> templateCombo = Fields.combo(templateLabels(), 156);
+        templateCombo.getAccessibleContext().setAccessibleName(I18n.get("codec.kit.regex.templates"));
         templateCombo.addActionListener(e -> {
             int idx = templateCombo.getSelectedIndex();
             if (idx > 0 && idx < TEMPLATES.length) {
@@ -95,36 +96,30 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
             }
         });
 
-        JPanel flags = new JPanel(new FlowLayout(FlowLayout.LEFT, Tokens.SPACE_MD, 0));
-        flags.setOpaque(false);
-        flags.add(global);
-        flags.add(multiline);
-        flags.add(caseIns);
-
-        JPanel suffixControls = Layouts.wrapRow(Tokens.SPACE_SM, 0,
-                flags, Fields.label(I18n.get("codec.kit.regex.templates")), templateCombo);
+        JPanel flags = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS, global, multiline, caseIns);
 
         JTextField replaceField = Fields.mono("");
 
         FormGrid form = new FormGrid();
-        form.row("正则", pattern, suffixControls);
+        form.row("正则", pattern, templateCombo);
         form.row(I18n.get("codec.kit.regex.replaceWith"), replaceField);
 
         Badges.BadgeLabel countBadge = Badges.neutral("0 matches");
-        Card config = Card.titled("正则表达式");
-        config.addHeaderStatus(countBadge);
+        Card config = Card.collapsible("正则表达式");
+        config.addHeaderStatus(countBadge).addHeaderAction(flags);
         config.setContent(form);
 
         // areas.get(0) 待匹配源文本（叠加 Highlighter 背景高亮）
         JTextArea input = Fields.area(4, 40);
         input.setText("订单A123，金额45.6元，日期2024-01-01；订单B456，金额78.9元。");
         Card inputCard = Card.flush("待匹配文本");
-        inputCard.setContent(CodeEditor.wrap(input, true).enableFileDrop(1_000_000, statusStrip::error));
+        input.setCaretPosition(0);
+        inputCard.setContent(CodeEditor.wrap(input, true).withWrapControl().enableFileDrop(1_000_000, statusStrip::error));
 
         // areas.get(1) 必须保持结果输出框（含 【...】 与超时提示文本契约）
         JTextArea out = Fields.output(6, 40);
         JButton copyMatchBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
-        Buttons.bindCopy(copyMatchBtn, out::getText, statusStrip);
+        Buttons.bindCopyText(copyMatchBtn, out, statusStrip);
         Card outCard = Card.flush("匹配结果（高亮用【】标记）");
         outCard.addHeaderAction(copyMatchBtn);
         outCard.setContent(Fields.scroll(out));
@@ -132,7 +127,7 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
         // areas.get(2) 替换预览区
         JTextArea replaceOut = Fields.output(6, 40);
         JButton copyReplaceBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
-        Buttons.bindCopy(copyReplaceBtn, replaceOut::getText, statusStrip);
+        Buttons.bindCopyText(copyReplaceBtn, replaceOut, statusStrip);
         Card replaceCard = Card.flush(I18n.get("codec.kit.regex.tabReplace"));
         replaceCard.addHeaderAction(copyReplaceBtn);
         replaceCard.setContent(Fields.scroll(replaceOut));
@@ -146,13 +141,15 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
         Card groupCard = Card.flush(I18n.get("codec.kit.regex.tabGroups"));
         groupCard.setContent(Fields.scroll(groupTable));
 
-        JTabbedPane resultTabs = new JTabbedPane();
+        JTabbedPane resultTabs = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
         resultTabs.setBorder(null);
         resultTabs.addTab(I18n.get("codec.kit.regex.tabMatch"), outCard);
         resultTabs.addTab(I18n.get("codec.kit.regex.tabReplace"), replaceCard);
         resultTabs.addTab(I18n.get("codec.kit.regex.tabGroups"), groupCard);
 
-        JSplitPane split = Layouts.splitVertical(inputCard, resultTabs, 0.38);
+        inputCard.setMinimumSize(new Dimension(300, 144));
+        resultTabs.setMinimumSize(new Dimension(330, 174));
+        JSplitPane split = Layouts.adaptiveSplit(inputCard, resultTabs, 740, 0.45, 0.45);
         root.add(config, BorderLayout.NORTH);
         root.add(split, BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
@@ -211,6 +208,8 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
                     if (closed || ticket != generation.get()) return;
                     out.setText(finalOut);
                     replaceOut.setText(finalRep);
+                    out.setCaretPosition(0);
+                    replaceOut.setCaretPosition(0);
                     groupModel.setRowCount(0);
                     for (Object[] r : rows) groupModel.addRow(r);
                     countBadge.setBadge(rows.size() + " matches",
@@ -243,7 +242,7 @@ public class RegexPanel extends ToolPanel implements ManagedResourceOwner {
     private static String[] templateLabels() {
         String[] labels = new String[TEMPLATES.length];
         for (int i = 0; i < TEMPLATES.length; i++) {
-            labels[i] = TEMPLATES[i][0];
+            labels[i] = i == 0 ? I18n.get("codec.kit.regex.templates") : TEMPLATES[i][0];
         }
         return labels;
     }

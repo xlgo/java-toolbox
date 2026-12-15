@@ -87,13 +87,12 @@ public final class ToolSidebar extends JPanel {
         setBorder(javax.swing.BorderFactory.createCompoundBorder(
                 com.aqishi.toolbox.ui.kit.KitBorders.line(0, 0, 0, 1),
                 new javax.swing.border.EmptyBorder(
-                        UIUtils.SPACE_MD, UIUtils.SPACE_MD,
-                        UIUtils.SPACE_MD, UIUtils.SPACE_MD)));
+                        0, 0, UIUtils.SPACE_SM, 0)));
 
         JPanel header = new JPanel(new BorderLayout(UIUtils.SPACE_SM, 0));
         header.setOpaque(false);
-        brandIconLabel.setIcon(WorkbenchIcons.brand(24));
-        brandIconLabel.setPreferredSize(new Dimension(24, 24));
+        brandIconLabel.setIcon(WorkbenchIcons.brand(28));
+        brandIconLabel.setPreferredSize(new Dimension(28, 28));
         brandIconLabel.setVerticalAlignment(SwingConstants.CENTER);
         JPanel brandCopy = new JPanel();
         brandCopy.setOpaque(false);
@@ -101,13 +100,15 @@ public final class ToolSidebar extends JPanel {
         titleLabel.setFont(Tokens.fontTitle());
         titleLabel.setForeground(Tokens.foreground());
         titleLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        titleLabel.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
+        titleLabel.setMaximumSize(new Dimension(Integer.MAX_VALUE, titleLabel.getFontMetrics(titleLabel.getFont()).getHeight()));
         subtitleLabel.setFont(Tokens.fontCaption());
         subtitleLabel.setForeground(Tokens.mutedForeground());
         subtitleLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        subtitleLabel.setMaximumSize(new Dimension(Integer.MAX_VALUE, Integer.MAX_VALUE));
+        subtitleLabel.setMaximumSize(new Dimension(Integer.MAX_VALUE, subtitleLabel.getFontMetrics(subtitleLabel.getFont()).getHeight()));
+        brandCopy.add(Box.createVerticalGlue());
         brandCopy.add(titleLabel);
         brandCopy.add(subtitleLabel);
+        brandCopy.add(Box.createVerticalGlue());
         collapseButton.setPreferredSize(
                 new Dimension(Tokens.CONTROL_HEIGHT_SM, Tokens.CONTROL_HEIGHT_SM));
         collapseButton.setMargin(new Insets(2, 4, 2, 4));
@@ -121,8 +122,10 @@ public final class ToolSidebar extends JPanel {
         header.add(brandCopy, BorderLayout.CENTER);
         header.add(collapseButton, BorderLayout.EAST);
 
-        header.setBorder(javax.swing.BorderFactory.createEmptyBorder(
-                0, 0, UIUtils.SPACE_MD, 0));
+        header.setBorder(BorderFactory.createCompoundBorder(
+                com.aqishi.toolbox.ui.kit.KitBorders.lineSubtle(0, 0, 1, 0),
+                BorderFactory.createEmptyBorder(0, UIUtils.SPACE_LG, 0, UIUtils.SPACE_MD)));
+        header.setPreferredSize(new Dimension(0, Tokens.CONTROL_HEIGHT + 2 * Tokens.SPACE_MD + 1));
         add(header, BorderLayout.NORTH);
 
         tree.setRootVisible(false);
@@ -178,7 +181,14 @@ public final class ToolSidebar extends JPanel {
         });
         treeScrollPane = new JScrollPane(tree);
         treeScrollPane.setBorder(BorderFactory.createEmptyBorder());
+        treeScrollPane.setViewportBorder(BorderFactory.createEmptyBorder(0, UIUtils.SPACE_SM, 0, UIUtils.SPACE_XS));
         treeScrollPane.getVerticalScrollBar().setUnitIncrement(16);
+        treeScrollPane.getViewport().addComponentListener(new java.awt.event.ComponentAdapter() {
+            @Override public void componentResized(java.awt.event.ComponentEvent event) {
+                TreePath path = tree.getSelectionPath();
+                if (path != null) tree.scrollPathToVisible(path);
+            }
+        });
         treeScrollPane.setHorizontalScrollBarPolicy(
                 ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
         add(treeScrollPane, BorderLayout.CENTER);
@@ -208,7 +218,13 @@ public final class ToolSidebar extends JPanel {
             try {
                 tree.expandPath(path.getParentPath());
                 tree.setSelectionPath(path);
-                tree.scrollPathToVisible(path);
+                if (tree.getVisibleRect().height > 0) {
+                    tree.scrollPathToVisible(path);
+                } else {
+                    SwingUtilities.invokeLater(() -> {
+                        if (tree.isPathSelected(path)) tree.scrollPathToVisible(path);
+                    });
+                }
             } finally {
                 settingSelection = false;
             }
@@ -251,7 +267,7 @@ public final class ToolSidebar extends JPanel {
         titleLabel.setForeground(Tokens.foreground());
         subtitleLabel.setFont(Tokens.fontCaption());
         subtitleLabel.setForeground(Tokens.mutedForeground());
-        brandIconLabel.setIcon(WorkbenchIcons.brand(24));
+        brandIconLabel.setIcon(WorkbenchIcons.brand(28));
         tree.setRowHeight(UIUtils.NAV_ROW_HEIGHT);
         applyNavigationColors();
         rebuildTree();
@@ -515,11 +531,11 @@ public final class ToolSidebar extends JPanel {
             Color muted = selected ? Tokens.selectionForeground() : Tokens.mutedForeground();
             text.setForeground(fg);
             count.setForeground(muted);
-            text.setFont(group ? Tokens.fontBodyStrong() : Tokens.fontBody());
+            text.setFont(group || selected ? Tokens.fontBodyStrong() : Tokens.fontBody());
             count.setFont(Tokens.fontCaption());
             icon.setVisible(group);
             icon.setIcon(group ? WorkbenchIcons.category(node.id) : null);
-            icon.setForeground(selected ? Tokens.selectionForeground() : Tokens.mutedForeground());
+            icon.setForeground(selected || expanded ? Tokens.selectionForeground() : Tokens.mutedForeground());
             text.setText(node == null ? "" : node.label);
             count.setText(group && node.toolCount > 0 ? Integer.toString(node.toolCount) : "");
             count.setVisible(group);

@@ -61,7 +61,7 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
     private JTextArea reqHeadersArea;
     private JTextArea reqBodyArea;
 
-    private JLabel statusLabel;
+    private JTabbedPane respTabs;
     private Badges.BadgeLabel httpStatusBadge;
     private StatusStrip statusStrip;
     private JTextArea respBodyArea;
@@ -91,6 +91,7 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
             copyRespBtn.setEnabled(false);
             if (saveRespBtn != null) saveRespBtn.setEnabled(false);
             if (httpStatusBadge != null) httpStatusBadge.setBadge(I18n.get("ui.http.ready"), Badges.Tone.NEUTRAL);
+            statusStrip.neutral(I18n.get("ui.http.ready"));
             if (bodyEditor != null) bodyEditor.apply(com.aqishi.toolbox.feature.network.domain.HttpBody.raw());
         });
     };
@@ -132,8 +133,10 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         statusStrip = new StatusStrip();
         statusStrip.neutral(I18n.get("ui.http.ready"));
 
-        methodBox = Fields.combo(new String[]{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}, 96);
+        methodBox = Fields.combo(new String[]{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}, 104);
+        methodBox.getAccessibleContext().setAccessibleName(I18n.get("callback.mock.requestMethod"));
         urlField = Fields.mono("https://httpbin.org/get");
+        urlField.getAccessibleContext().setAccessibleName(I18n.get("tool.netdiag.label.url"));
         urlField.addActionListener(e -> {
             if (sendBtn.isEnabled()) sendBtn.doClick();
         });
@@ -141,7 +144,8 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         sendBtn = Buttons.primary(I18n.get("ui.http.send"), WorkbenchIcons.play());
         sendBtn.setToolTipText(I18n.get("ui.http.sendHint"));
         sendBtn.addActionListener(e -> sendRequest());
-        cancelBtn = Buttons.secondary(I18n.get("tool.openapi.btn.cancel"), WorkbenchIcons.stop());
+        cancelBtn = Buttons.snug(I18n.get("devtools.cancel"), WorkbenchIcons.stop());
+        cancelBtn.setToolTipText(I18n.get("tool.openapi.btn.cancel"));
         cancelBtn.setEnabled(false);
         cancelBtn.addActionListener(e -> {
             if (requestWorker != null) requestWorker.cancel(true);
@@ -169,25 +173,21 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         urlRow.add(urlField, BorderLayout.CENTER);
 
         useSshCheck = Fields.check(I18n.get("ui.http.ssh"), false);
+        urlRow.add(useSshCheck, BorderLayout.EAST);
         List<SshConnectionConfig> sshList = SshConfigStore.getInstance().getAll();
         sshCombo = Fields.combo(sshList.toArray(new SshConnectionConfig[0]));
+        sshCombo.getAccessibleContext().setAccessibleName(useSshCheck.getText());
         sshCombo.setEnabled(false);
-        useSshCheck.addActionListener(e -> {
-            sshCombo.setEnabled(useSshCheck.isSelected());
-            if (!useSshCheck.isSelected()) releaseSshBridge();
-        });
+        sshCombo.setVisible(false);
         SshConfigStore.getInstance().addChangeListener(sshConfigListener);
-        JPanel sshRow = Layouts.box(Tokens.SPACE_MD, 0);
-        sshRow.add(useSshCheck, BorderLayout.WEST);
-        sshRow.add(sshCombo, BorderLayout.CENTER);
 
-        workspace = new HttpWorkspaceBar(workspaceSecrets, this::captureRequest, this::applyRequest);
         JPanel requestTop = Layouts.box(0, Tokens.SPACE_SM);
-        requestTop.add(urlRow, BorderLayout.NORTH);
-        requestTop.add(workspace, BorderLayout.CENTER);
+        requestTop.setBorder(KitBorders.padding(
+                Tokens.SPACE_SM, Tokens.CARD_PADDING, 0, Tokens.CARD_PADDING));
+        requestTop.add(urlRow, BorderLayout.CENTER);
+        requestTop.add(sshCombo, BorderLayout.SOUTH);
 
-        JTabbedPane reqTabs = new JTabbedPane();
-        reqTabs.setBorder(null);
+        JTabbedPane reqTabs = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
 
         reqHeadersArea = Fields.area(4, 40);
         reqHeadersArea.setText("Content-Type: application/json\nUser-Agent: JavaToolbox/1.2\nAccept: */*");
@@ -200,18 +200,22 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         reqTabs.addTab(I18n.get("ui.http.requestBody"), bodyEditor);
 
         reqTabs.addTab(I18n.get("network.kit.queryParams"), buildQueryTab());
+        workspace = new HttpWorkspaceBar(workspaceSecrets, this::captureRequest, this::applyRequest);
+        reqTabs.addTab(I18n.get("ui.http.collection") + " / " + I18n.get("ui.http.environment"),
+                Fields.scrollVertical(workspace));
 
-        JPanel reqBody = Layouts.box(0, Tokens.SPACE_SM);
+        JPanel reqBody = Layouts.box(0, Tokens.SPACE_XS);
         reqBody.add(requestTop, BorderLayout.NORTH);
         reqBody.add(reqTabs, BorderLayout.CENTER);
-        reqBody.add(sshRow, BorderLayout.SOUTH);
 
-        Card requestCard = Card.collapsible(I18n.get("ui.http.request"));
+        String requestTitle = I18n.get("ui.http.request");
+        Card requestCard = Card.flush(requestTitle).setCollapsible(true);
+        workspace.onEnvironmentChange(name ->
+                requestCard.setTitle(name.isEmpty() ? requestTitle : requestTitle + " · " + name));
         requestCard.setContent(reqBody);
         requestCard.addHeaderAction(more);
         requestCard.addHeaderAction(cancelBtn);
         requestCard.addHeaderAction(sendBtn);
-        requestCard.setMinimumSize(new Dimension(0, 210));
 
         methodBox.addActionListener(e -> {
             String method = (String) methodBox.getSelectedItem();
@@ -227,38 +231,31 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
 
         // ===== 响应卡片 =====
         httpStatusBadge = Badges.neutral(I18n.get("ui.http.ready"));
-        statusLabel = new JLabel(I18n.get("ui.http.ready"));
-        statusLabel.setFont(Tokens.fontCaption());
 
-        copyRespBtn = Buttons.ghost(I18n.get("ui.http.copyResponse"), WorkbenchIcons.copy());
+        copyRespBtn = Buttons.snug(I18n.get("kit.editor.copy"), WorkbenchIcons.copy());
+        copyRespBtn.setToolTipText(I18n.get("ui.http.copyResponse"));
         copyRespBtn.setEnabled(false);
 
-        saveRespBtn = Buttons.ghost(I18n.get("network.kit.saveResponse"), WorkbenchIcons.download());
+        saveRespBtn = Buttons.snug(I18n.get("tool.socketdebug.log.save"), WorkbenchIcons.download());
+        saveRespBtn.setToolTipText(I18n.get("network.kit.saveResponse"));
         saveRespBtn.setEnabled(false);
-        saveRespBtn.addActionListener(e -> saveResponseBody());
+        saveRespBtn.addActionListener(e -> saveResponse());
 
-        JTabbedPane respTabs = new JTabbedPane();
-        respTabs.setBorder(null);
+        respTabs = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
         respBodyArea = Fields.output(10, 40);
         respTabs.addTab(I18n.get("ui.http.responseBody"), CodeEditor.wrap(respBodyArea, true));
 
         respHeadersArea = Fields.output(10, 40);
         respTabs.addTab(I18n.get("ui.http.responseHeaders"), CodeEditor.wrap(respHeadersArea, false));
 
-        Buttons.bindCopy(copyRespBtn, respBodyArea::getText, statusStrip);
-
-        JPanel respBody = Layouts.box(0, Tokens.SPACE_XS);
-        respBody.add(statusLabel, BorderLayout.NORTH);
-        respBody.add(respTabs, BorderLayout.CENTER);
-
-        Card responseCard = Card.collapsible(I18n.get("ui.http.response"));
+        Buttons.bindCopy(copyRespBtn, () -> selectedResponse().getText(), statusStrip);
+        respTabs.addChangeListener(e -> updateResponseActions());
+        Card responseCard = Card.flush(I18n.get("ui.http.response")).setCollapsible(true);
         responseCard.addHeaderStatus(httpStatusBadge);
         responseCard.addHeaderAction(saveRespBtn);
         responseCard.addHeaderAction(copyRespBtn);
-        responseCard.setContent(respBody);
-        responseCard.setMinimumSize(new Dimension(0, 160));
-
-        root.add(Layouts.splitVertical(requestCard, responseCard, 0.50, 0.50), BorderLayout.CENTER);
+        responseCard.setContent(respTabs);
+        root.add(requestAndResponse(requestCard, responseCard), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         root.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
@@ -271,6 +268,46 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         });
         workspaceSecrets.addListener(workspaceLockListener);
         return root;
+    }
+
+    private JPanel requestAndResponse(Card request, Card response) {
+        // Keep both action bars accessible. Collapsing a card gives its space to the other editor
+        // even in a horizontal split, where a collapsed full-height column would waste half the view.
+        JPanel holder = Layouts.box(0, Tokens.SPACE_MD);
+        JSplitPane split = Layouts.adaptiveSplit(request, response, 880, 0.54, 0.59);
+        holder.add(split);
+        Runnable sizeCards = () -> {
+            int sshHeight = useSshCheck.isSelected() ? Tokens.CONTROL_HEIGHT + Tokens.SPACE_SM : 0;
+            request.setMinimumSize(request.isCollapsed() ? null : new Dimension(390, 250 + sshHeight));
+            response.setMinimumSize(response.isCollapsed() ? null : new Dimension(360, 154));
+        };
+        sizeCards.run();
+        useSshCheck.addItemListener(e -> {
+            boolean enabled = useSshCheck.isSelected();
+            sshCombo.setEnabled(enabled);
+            sshCombo.setVisible(enabled);
+            sizeCards.run();
+            if (!enabled) releaseSshBridge();
+        });
+        Runnable arrange = () -> {
+            holder.removeAll();
+            sizeCards.run();
+            if (request.isCollapsed() || response.isCollapsed()) {
+                holder.add(request, request.isCollapsed() ? BorderLayout.NORTH : BorderLayout.CENTER);
+                holder.add(response, response.isCollapsed() ? BorderLayout.SOUTH : BorderLayout.CENTER);
+                // Ask the adaptive split to restore its last ratio when it is mounted again.
+                split.setSize(0, 0);
+            } else {
+                split.setLeftComponent(request);
+                split.setRightComponent(response);
+                holder.add(split);
+            }
+            holder.revalidate();
+            holder.repaint();
+        };
+        request.addCollapseListener(collapsed -> arrange.run());
+        response.addCollapseListener(collapsed -> arrange.run());
+        return holder;
     }
 
     private JComponent buildQueryTab() {
@@ -286,6 +323,7 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         };
         queryTable = new JTable(queryTableModel);
         Tables.style(queryTable);
+        queryTable.putClientProperty("terminateEditOnFocusLost", true);
         queryTable.getColumnModel().getColumn(0).setMaxWidth(60);
 
         queryTableModel.addTableModelListener(e -> {
@@ -297,20 +335,35 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         });
 
         JButton addParamBtn = Buttons.snug(I18n.get("codec.kit.url.addParam"));
-        addParamBtn.addActionListener(e -> queryTableModel.addRow(new Object[]{Boolean.TRUE, "key", "value"}));
+        addParamBtn.addActionListener(e -> {
+            queryTableModel.addRow(new Object[]{Boolean.TRUE, "key", "value"});
+            int row = queryTable.convertRowIndexToView(queryTableModel.getRowCount() - 1);
+            queryTable.changeSelection(row, 1, false, false);
+            if (queryTable.editCellAt(row, 1)) {
+                Component editor = queryTable.getEditorComponent();
+                editor.requestFocusInWindow();
+                if (editor instanceof JTextField text) text.selectAll();
+            }
+        });
         JButton removeParamBtn = Buttons.snug(I18n.get("codec.kit.url.removeParam"));
+        removeParamBtn.setEnabled(false);
+        queryTable.getSelectionModel().addListSelectionListener(
+                e -> removeParamBtn.setEnabled(queryTable.getSelectedRow() >= 0));
         removeParamBtn.addActionListener(e -> {
             int row = queryTable.getSelectedRow();
             if (row >= 0) {
                 if (queryTable.isEditing() && queryTable.getCellEditor() != null) {
                     queryTable.getCellEditor().stopCellEditing();
                 }
-                queryTableModel.removeRow(row);
+                queryTableModel.removeRow(queryTable.convertRowIndexToModel(row));
             }
         });
 
         JPanel panel = Layouts.box(0, Tokens.SPACE_XS);
-        panel.add(Layouts.wrapRow(Tokens.SPACE_XS, 0, addParamBtn, removeParamBtn), BorderLayout.NORTH);
+        JPanel actions = Layouts.wrapRow(Tokens.SPACE_XS, Tokens.SPACE_XS, addParamBtn, removeParamBtn);
+        actions.setBorder(KitBorders.padding(
+                Tokens.SPACE_XS, Tokens.CARD_PADDING, 0, Tokens.CARD_PADDING));
+        panel.add(actions, BorderLayout.NORTH);
         panel.add(Fields.scroll(queryTable), BorderLayout.CENTER);
         return panel;
     }
@@ -446,7 +499,6 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         copyRespBtn.setEnabled(false);
         saveRespBtn.setEnabled(false);
         httpStatusBadge.setBadge("...", Badges.Tone.WARNING);
-        statusLabel.setText(I18n.get("devtools.working"));
         statusStrip.info(I18n.get("devtools.working"));
         respBodyArea.setText("");
         respHeadersArea.setText("");
@@ -458,7 +510,6 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         uploadTimer = new javax.swing.Timer(200, e -> {
             if (uploadedBytes.get() > 0) {
                 String p = I18n.get("upload.progress", FormatUtils.bytes(uploadedBytes.get()));
-                statusLabel.setText(p);
                 statusStrip.info(p);
             }
         });
@@ -523,15 +574,14 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
                 try {
                     if (isCancelled()) {
                         httpStatusBadge.setBadge(I18n.get("tool.openapi.status.cancelled"), Badges.Tone.NEUTRAL);
-                        statusLabel.setText(I18n.get("tool.openapi.status.cancelled"));
                         statusStrip.neutral(I18n.get("tool.openapi.status.cancelled"));
                         return;
                     }
                     ResponseData resp = get();
                     if (resp.error != null) {
                         httpStatusBadge.setBadge("ERROR", Badges.Tone.DANGER);
-                        statusLabel.setText(resp.error);
                         statusStrip.error(resp.error);
+                        respTabs.setSelectedIndex(0);
                         respBodyArea.setText(resp.error);
                     } else {
                         Badges.Tone tone = resp.code >= 200 && resp.code < 300 ? Badges.Tone.SUCCESS
@@ -541,11 +591,11 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
                         httpStatusBadge.setBadge("HTTP " + resp.code, tone);
                         String statusStr = String.format("Status: %d  |  Time: %d ms  |  Size: %s",
                                 resp.code, resp.timeMs, FormatUtils.bytes(resp.sizeBytes));
-                        statusLabel.setText(statusStr);
                         statusStrip.setStatus(tone == Badges.Tone.DANGER ? StatusStrip.Level.ERROR
                                 : tone == Badges.Tone.WARNING ? StatusStrip.Level.WARN
                                 : StatusStrip.Level.SUCCESS, statusStr);
                         respHeadersArea.setText(resp.headers);
+                        respHeadersArea.setCaretPosition(0);
 
                         String rawBody = resp.body.trim();
                         if ((resp.headers != null && resp.headers.toLowerCase().contains("application/json"))
@@ -566,15 +616,14 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
                             respBodyArea.setText(rawBody);
                         }
                         respBodyArea.setCaretPosition(0);
-                        copyRespBtn.setEnabled(true);
-                        saveRespBtn.setEnabled(true);
                     }
                 } catch (Exception ex) {
                     httpStatusBadge.setBadge("ERROR", Badges.Tone.DANGER);
-                    statusLabel.setText(Errors.describeRoot(ex));
                     statusStrip.error(Errors.describeRoot(ex));
+                    respTabs.setSelectedIndex(0);
                     respBodyArea.setText(ex.getMessage());
                 } finally {
+                    updateResponseActions();
                     sendBtn.setEnabled(true);
                     cancelBtn.setEnabled(false);
                     requestWorker = null;
@@ -586,13 +635,23 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
         requestWorker.execute();
     }
 
-    private void saveResponseBody() {
-        String content = respBodyArea.getText();
+    private JTextArea selectedResponse() {
+        return respTabs.getSelectedIndex() == 1 ? respHeadersArea : respBodyArea;
+    }
+
+    private void updateResponseActions() {
+        boolean hasContent = selectedResponse().getDocument().getLength() > 0;
+        copyRespBtn.setEnabled(hasContent);
+        saveRespBtn.setEnabled(hasContent);
+    }
+
+    private void saveResponse() {
+        String content = selectedResponse().getText();
         if (content == null || content.isEmpty()) {
             return;
         }
         JFileChooser chooser = new JFileChooser();
-        chooser.setSelectedFile(new File("response.txt"));
+        chooser.setSelectedFile(new File(selectedResponse() == respHeadersArea ? "headers.txt" : "response.txt"));
         if (chooser.showSaveDialog(getView()) == JFileChooser.APPROVE_OPTION) {
             try {
                 Files.writeString(chooser.getSelectedFile().toPath(), content, StandardCharsets.UTF_8);
@@ -629,11 +688,8 @@ public class HttpTestPanel extends ToolPanel implements ManagedResourceOwner {
             }
             if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
                 Desktop.getDesktop().browse(browserUrl.toURI());
-                statusLabel.setText(browserUrl.toString());
-                statusStrip.info(browserUrl.toString());
-            } else {
-                statusLabel.setText(browserUrl.toString());
             }
+            statusStrip.info(browserUrl.toString());
         } catch (Exception error) {
             if (bridge != null) bridge.close();
             UIUtils.error(getView(), "打开浏览器失败:\n" + error.getMessage());

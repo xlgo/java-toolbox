@@ -38,6 +38,7 @@ public class StringToolPanel extends ToolPanel {
     private JTextArea inputArea;
     private JTextArea outputArea;
     private JLabel statsLabel;
+    private JLabel wordStatsLabel;
     private JComboBox<String> encodingCombo;
     private StatusStrip statusStrip;
     private Timers.Debouncer statsDebouncer;
@@ -54,39 +55,52 @@ public class StringToolPanel extends ToolPanel {
         JPanel root = Layouts.page();
         statusStrip = new StatusStrip();
 
-        inputArea = Fields.area(8, 40);
-        outputArea = Fields.area(8, 40);
+        inputArea = Fields.area(0, 40);
+        outputArea = Fields.area(0, 40);
 
-        statsLabel = Fields.caption("字符数: 0 | 字节数: 0 | 行数: 0 | 单词数: 0 | 空白字符数: 0");
+        statsLabel = Fields.caption("");
+        wordStatsLabel = Fields.caption("");
         encodingCombo = Fields.combo(new String[]{"UTF-8", "GBK", "ISO-8859-1", "UTF-16"}, 110);
         encodingCombo.addActionListener(e -> updateStats());
-
-        ActionBar statsBar = new ActionBar();
-        statsBar.left(statsLabel);
-        statsBar.gap(Tokens.SPACE_MD);
-        statsBar.right(Fields.label("编码:"));
-        statsBar.right(encodingCombo);
-        JPanel statsWrapper = Layouts.box();
-        statsWrapper.add(statsBar, BorderLayout.CENTER);
-        statsWrapper.setBorder(BorderFactory.createCompoundBorder(
-                KitBorders.lineSubtle(1, 0, 0, 0),
-                KitBorders.padding(Tokens.SPACE_SM, Tokens.CARD_PADDING,
-                        Tokens.SPACE_SM, Tokens.CARD_PADDING)));
+        JLabel encodingLabel = Fields.label("编码:");
+        encodingLabel.setLabelFor(encodingCombo);
+        updateStats();
 
         Card inputCard = Card.flush("输入文本 (Input)");
-        JPanel inputBody = Layouts.box();
-        inputBody.add(CodeEditor.wrap(inputArea, false).enableFileDrop(2_000_000, statusStrip::error), BorderLayout.CENTER);
-        inputBody.add(statsWrapper, BorderLayout.SOUTH);
-        inputCard.setContent(inputBody);
+        CodeEditor inputEditor = CodeEditor.wrap(inputArea).enableFileDrop(2_000_000, statusStrip::error);
+        inputEditor.setMinimumSize(new Dimension(300, 72));
+        inputCard.addHeaderAction(encodingLabel).addHeaderAction(encodingCombo);
+        inputCard.setContent(inputEditor);
+        inputCard.setFooter(new ActionBar().left(statsLabel).right(wordStatsLabel));
 
         Card outputCard = Card.flush("输出文本 (Output)");
-        outputCard.setContent(CodeEditor.wrap(outputArea, false));
+        CodeEditor outputEditor = CodeEditor.wrap(outputArea);
+        outputEditor.setMinimumSize(new Dimension(300, 72));
+        outputCard.setContent(outputEditor);
 
-        JButton btnApply = Buttons.secondary("覆盖输入", WorkbenchIcons.swap());
-        btnApply.addActionListener(e -> inputArea.setText(outputArea.getText()));
-        JButton btnCopy = Buttons.secondary("复制输出", WorkbenchIcons.copy());
+        JButton btnApply = Buttons.snug("覆盖输入", WorkbenchIcons.swap());
+        btnApply.addActionListener(e -> {
+            inputArea.setText(outputArea.getText());
+            inputArea.setCaretPosition(0);
+            inputArea.requestFocusInWindow();
+        });
+        JButton btnCopy = Buttons.snug("复制输出", WorkbenchIcons.copy());
         Buttons.bindCopy(btnCopy, outputArea::getText, statusStrip);
-        JButton btnClear = Buttons.danger("清空", WorkbenchIcons.clear());
+        btnApply.setEnabled(false);
+        btnCopy.setEnabled(false);
+        outputArea.getDocument().addDocumentListener(new DocumentListener() {
+            private void syncActions() {
+                boolean hasOutput = outputArea.getDocument().getLength() > 0;
+                btnApply.setEnabled(hasOutput);
+                btnCopy.setEnabled(hasOutput);
+            }
+            @Override public void insertUpdate(DocumentEvent event) { syncActions(); }
+            @Override public void removeUpdate(DocumentEvent event) { syncActions(); }
+            @Override public void changedUpdate(DocumentEvent event) { syncActions(); }
+        });
+        JButton btnClear = Buttons.compact("", WorkbenchIcons.clear());
+        btnClear.setToolTipText("清空");
+        btnClear.getAccessibleContext().setAccessibleName(btnClear.getToolTipText());
         btnClear.addActionListener(e -> {
             inputArea.setText("");
             outputArea.setText("");
@@ -97,17 +111,22 @@ public class StringToolPanel extends ToolPanel {
         outputCard.addHeaderAction(btnCopy);
         outputCard.addHeaderAction(btnClear);
 
-        JSplitPane splitPane = Layouts.splitVertical(inputCard, outputCard, 0.5);
+        JSplitPane splitPane = Layouts.adaptiveSplit(inputCard, outputCard, 760, 0.5, 0.55);
 
-        // 右侧操作卡片组
+        // 将操作放在编辑器上方，避免窄窗口内工具栏和编辑区竞争宽度。
         deleteField = Fields.text("", "输入要过滤的字符/字串");
-        deleteModeCombo = Fields.combo(new String[]{"匹配任一字符", "精确匹配子串", "正则表达式"});
+        deleteModeCombo = Fields.combo(new String[]{"匹配任一字符", "精确匹配子串", "正则表达式"}, 126);
         JButton deleteBtn = Buttons.primary("执行删除");
         deleteBtn.addActionListener(e -> performDelete());
 
         JTextField findField = Fields.text("", I18n.get("codec.kit.string.findPlaceholder"));
         JTextField replaceField = Fields.text("", I18n.get("codec.kit.string.replacePlaceholder"));
-        JButton replaceBtn = Buttons.secondary(I18n.get("codec.kit.string.replaceAll"));
+        for (JTextField field : List.of(deleteField, findField, replaceField)) {
+            String hint = (String) field.getClientProperty("JTextField.placeholderText");
+            field.setToolTipText(hint);
+            field.getAccessibleContext().setAccessibleName(hint);
+        }
+        JButton replaceBtn = Buttons.snug(I18n.get("codec.kit.string.replaceAll"));
         replaceBtn.addActionListener(e -> {
             String src = inputArea.getText();
             String f = findField.getText();
@@ -118,9 +137,13 @@ public class StringToolPanel extends ToolPanel {
         JButton wrapPrefixSuffixBtn = Buttons.snug(I18n.get("codec.kit.string.prefixSuffix"));
         wrapPrefixSuffixBtn.addActionListener(e -> transformLines(line -> findField.getText() + line + replaceField.getText()));
 
-        Card filterCard = Card.titled("字符过滤与替换");
-        filterCard.setContent(Layouts.stack(Tokens.SPACE_SM, deleteField, deleteModeCombo, deleteBtn,
-                findField, replaceField, Layouts.columns(Tokens.SPACE_SM, replaceBtn, wrapPrefixSuffixBtn)));
+        ActionBar deleteBar = new ActionBar().left(deleteField).right(deleteModeCombo).right(deleteBtn);
+        ActionBar replaceBar = new ActionBar().left(findField).left(replaceField)
+                .right(replaceBtn).right(wrapPrefixSuffixBtn);
+        deleteField.addActionListener(e -> deleteBtn.doClick(0));
+        replaceField.addActionListener(e -> replaceBtn.doClick(0));
+        JTabbedPane tools = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
+        tools.addTab("字符过滤与替换", toolPage(Layouts.stack(Tokens.SPACE_SM, deleteBar, replaceBar)));
 
         JButton btnNoSpace = Buttons.secondary("清除空白");
         btnNoSpace.addActionListener(e -> outputArea.setText(inputArea.getText().replaceAll("\\s+", "")));
@@ -141,20 +164,9 @@ public class StringToolPanel extends ToolPanel {
         JButton btnSortDesc = Buttons.secondary(I18n.get("codec.kit.string.sortDesc"));
         btnSortDesc.addActionListener(e -> sortLines(false));
 
-        JPanel quickGrid = new JPanel(new GridLayout(5, 2, Tokens.SPACE_SM, Tokens.SPACE_SM));
-        quickGrid.setOpaque(false);
-        quickGrid.add(btnNoSpace);
-        quickGrid.add(btnNoNewline);
-        quickGrid.add(btnNoDigit);
-        quickGrid.add(btnNoAlpha);
-        quickGrid.add(btnTrim);
-        quickGrid.add(btnNoEmptyLines);
-        quickGrid.add(btnDedupe);
-        quickGrid.add(btnSortAsc);
-        quickGrid.add(btnSortDesc);
-
-        Card quickCard = Card.titled("快捷过滤与行处理");
-        quickCard.setContent(quickGrid);
+        tools.addTab("快捷过滤与行处理", toolPage(Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_SM,
+                btnNoSpace, btnNoNewline, btnNoDigit, btnNoAlpha, btnTrim, btnNoEmptyLines,
+                btnDedupe, btnSortAsc, btnSortDesc)));
 
         JButton btnUpper = Buttons.secondary("转换为大写");
         btnUpper.addActionListener(e -> outputArea.setText(inputArea.getText().toUpperCase()));
@@ -163,18 +175,11 @@ public class StringToolPanel extends ToolPanel {
         JButton btnReverse = Buttons.secondary("反转文本");
         btnReverse.addActionListener(e -> outputArea.setText(new StringBuilder(inputArea.getText()).reverse().toString()));
 
-        Card convertCard = Card.titled("大小写与转换");
-        convertCard.setContent(Layouts.rows(Tokens.SPACE_SM, btnUpper, btnLower, btnReverse));
+        tools.addTab("大小写与转换", toolPage(Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_SM,
+                btnUpper, btnLower, btnReverse)));
 
-        JScrollPane railScroll = Fields.scroll(Layouts.stack(Tokens.SPACE_MD, filterCard, quickCard, convertCard));
-        railScroll.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
-        railScroll.setPreferredSize(new Dimension(280, 0));
-
-        JPanel content = Layouts.box();
-        content.add(splitPane, BorderLayout.CENTER);
-        content.add(railScroll, BorderLayout.EAST);
-
-        root.add(content, BorderLayout.CENTER);
+        root.add(Card.plain().setFlush(true).setContent(tools), BorderLayout.NORTH);
+        root.add(splitPane, BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         statsDebouncer = new Timers.Debouncer(150, this::updateStats);
@@ -185,6 +190,22 @@ public class StringToolPanel extends ToolPanel {
         });
 
         return root;
+    }
+
+    private static JPanel toolPage(JComponent controls) {
+        // 仅当前页参与高度计算，避免其他页折行时挤占文本区。
+        JPanel page = new JPanel(new BorderLayout()) {
+            @Override public Dimension getPreferredSize() {
+                return isVisible() ? super.getPreferredSize() : new Dimension();
+            }
+            @Override public Dimension getMinimumSize() {
+                return isVisible() ? super.getMinimumSize() : new Dimension();
+            }
+        };
+        page.setOpaque(false);
+        page.setBorder(KitBorders.padding(Tokens.SPACE_SM, Tokens.SPACE_MD, Tokens.SPACE_SM, Tokens.SPACE_MD));
+        page.add(controls, BorderLayout.NORTH);
+        return page;
     }
 
     private void updateStats() {
@@ -217,8 +238,8 @@ public class StringToolPanel extends ToolPanel {
                 inWord = true;
             }
         }
-        statsLabel.setText(String.format("字符数: %d | 字节数: %d | 行数: %d | 单词数: %d | 空白字符数: %d",
-                charCount, byteCount, lineCount, wordCount, whitespaceCount));
+        statsLabel.setText(String.format("字符数 %d  ·  字节数 %d  ·  行数 %d", charCount, byteCount, lineCount));
+        wordStatsLabel.setText(String.format("单词数 %d  ·  空白字符数 %d", wordCount, whitespaceCount));
     }
 
     private void transformLines(Function<String, String> mapper) {

@@ -69,9 +69,9 @@ class CodeTreeCellRenderer extends DefaultTreeCellRenderer {
                     .replace(C_B2, selFg)
                     .replace(C_B3, selFg);
         }
-        return raw.replace(C_KEY, dark ? "#e06c75" : "#cf222e")
-                .replace(C_STR, dark ? "#98c379" : "#116329")
-                .replace(C_NUM, dark ? "#d19a66" : "#953800")
+        return raw.replace(C_KEY, dark ? "#a9c9ff" : "#234f98")
+                .replace(C_STR, dark ? "#85d8ba" : "#08765b")
+                .replace(C_NUM, dark ? "#f0af81" : "#99430b")
                 .replace(C_MUTED, dark ? "#abb2bf" : "#6e7781")
                 .replace(C_B0, dark ? "#c678dd" : "#8250df")
                 .replace(C_B1, dark ? "#61afef" : "#0969da")

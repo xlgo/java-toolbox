@@ -31,7 +31,7 @@ public class SqlPanel extends AbstractFormatPanel {
         JCheckBox upperCheck = Fields.check(I18n.get("codec.kit.sql.upperCase"), true);
         JComboBox<Integer> indentCombo = Fields.combo(new Integer[]{2, 4}, 64);
 
-        JComponent root = buildCommonFormatUI("SQL 工具",
+        JComponent root = buildCommonFormatUI(
                 "select id, name, age from users left join roles on users.role_id = roles.id where age > 18 and status = 'active' order by age desc limit 10",
                 bar -> {
                     Runnable runFormat = () -> {
@@ -40,8 +40,9 @@ public class SqlPanel extends AbstractFormatPanel {
                         out.setCaretPosition(0);
                     };
 
-                    JButton pretty = Buttons.primary("格式化", WorkbenchIcons.play());
-                    JButton compress = Buttons.secondary("压缩 SQL");
+                    JButton pretty = Buttons.primary(I18n.get("codec.kit.format.pretty"), WorkbenchIcons.play());
+                    pretty.setToolTipText(pretty.getText() + " (Ctrl+Enter)");
+                    JButton compress = Buttons.secondary(I18n.get("codec.kit.format.minify"));
                     JButton inListBtn = Buttons.snug(I18n.get("codec.kit.sql.toInList"));
 
                     pretty.addActionListener(e -> runFormat.run());
@@ -76,6 +77,7 @@ public class SqlPanel extends AbstractFormatPanel {
 
         addOutputView(I18n.get("devtools.output"), out);
         out.setText(SqlFormatter.format(inputArea.getText()));
+        out.setCaretPosition(0);
         return root;
     }
 

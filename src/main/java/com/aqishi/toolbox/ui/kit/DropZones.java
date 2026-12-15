@@ -48,6 +48,7 @@ public final class DropZones {
 
     /** 为任意组件挂载文件/目录拖放处理 */
     public static void installFileDrop(JComponent target, Consumer<List<Path>> handler) {
+        if (java.awt.GraphicsEnvironment.isHeadless()) return;
         Objects.requireNonNull(target, "target");
         Objects.requireNonNull(handler, "handler");
         new DropTarget(target, DnDConstants.ACTION_COPY, new DropTargetAdapter() {

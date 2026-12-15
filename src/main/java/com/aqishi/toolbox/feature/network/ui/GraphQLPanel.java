@@ -64,6 +64,7 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
     private JButton sendBtn;
     private JButton cancelBtn;
     private JButton introspectBtn;
+    private JButton copyBtn;
     private Badges.BadgeLabel statusBadge;
     private StatusStrip statusStrip;
     private JTabbedPane responseTabs;
@@ -82,23 +83,32 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
 
         urlField = Fields.mono(SAMPLE_URL);
         methodCombo = Fields.combo(new String[]{"POST", "GET"}, 86);
+        methodCombo.getAccessibleContext().setAccessibleName(I18n.get("callback.mock.requestMethod"));
+        urlField.getAccessibleContext().setAccessibleName(I18n.get("tool.netdiag.label.url"));
         tokenField = Fields.mono("");
-        tokenField.putClientProperty("JTextField.placeholderText", I18n.get("network.kit.authToken") + "...");
+        tokenField.putClientProperty("JTextField.placeholderText", I18n.get("network.kit.authToken"));
+        tokenField.setMinimumSize(new Dimension(106, Tokens.CONTROL_HEIGHT));
+        tokenField.getAccessibleContext().setAccessibleName(I18n.get("network.kit.authToken"));
+        tokenField.setToolTipText(I18n.get("network.kit.authToken"));
 
-        sendBtn = Buttons.primary(I18n.get("graphql.send"), WorkbenchIcons.play());
-        cancelBtn = Buttons.ghost(I18n.get("devtools.cancel"), WorkbenchIcons.stop());
+        sendBtn = Buttons.primary(I18n.get("ui.http.send"), WorkbenchIcons.play());
+        sendBtn.setToolTipText(I18n.get("ui.http.sendHint"));
+        cancelBtn = Buttons.snug(I18n.get("devtools.cancel"), WorkbenchIcons.stop());
         cancelBtn.setEnabled(false);
-        introspectBtn = Buttons.secondary(I18n.get("graphql.introspect"));
+        introspectBtn = Buttons.snug(I18n.get("graphql.introspect"));
 
-        JPanel endpointRow = Layouts.box(Tokens.SPACE_SM, 0);
-        endpointRow.add(methodCombo, BorderLayout.WEST);
-        endpointRow.add(urlField, BorderLayout.CENTER);
+        JPanel endpointForm = new JPanel(new GridBagLayout());
+        endpointForm.setOpaque(false);
+        GridBagConstraints cell = new GridBagConstraints();
+        cell.fill = GridBagConstraints.HORIZONTAL;
+        endpointForm.add(methodCombo, cell);
+        cell.insets = new Insets(0, Tokens.SPACE_SM, 0, 0);
+        cell.weightx = 0.7;
+        endpointForm.add(urlField, cell);
+        cell.weightx = 0.3;
+        endpointForm.add(tokenField, cell);
 
-        FormGrid endpointForm = new FormGrid();
-        endpointForm.row("Endpoint", endpointRow);
-        endpointForm.row(I18n.get("network.kit.authToken"), tokenField);
-
-        Card endpointCard = Card.collapsible(I18n.get("graphql.section.request"));
+        Card endpointCard = Card.collapsible(I18n.get("ui.http.request"));
         endpointCard.addHeaderAction(introspectBtn);
         endpointCard.addHeaderAction(cancelBtn);
         endpointCard.addHeaderAction(sendBtn);
@@ -108,41 +118,41 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
         variablesArea = Fields.area(6, 30);
         headersArea = Fields.area(6, 30);
 
-        JTabbedPane sideRequestTabs = new JTabbedPane();
+        JTabbedPane sideRequestTabs = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
         sideRequestTabs.addTab(I18n.get("graphql.tab.variables"), CodeEditor.wrap(variablesArea, true));
-        sideRequestTabs.addTab(I18n.get("graphql.tab.headers"), CodeEditor.wrap(headersArea, false));
+        sideRequestTabs.addTab(I18n.get("ui.http.requestHeaders"), CodeEditor.wrap(headersArea, false));
 
         Card queryCard = Card.flush(I18n.get("graphql.tab.query"));
         queryCard.setContent(CodeEditor.wrap(queryArea, true));
-        Card sideCard = Card.flush(I18n.get("graphql.tab.variables") + " / " + I18n.get("graphql.tab.headers"));
+        queryCard.setMinimumSize(new Dimension(190, 140));
+        Card sideCard = Card.plain().setFlush(true);
         sideCard.setContent(sideRequestTabs);
-        JSplitPane requestSplit = Layouts.splitHorizontal(queryCard, sideCard, 0.58, 0.58);
-        requestSplit.setMinimumSize(new Dimension(200, 150));
+        sideCard.setMinimumSize(new Dimension(188, 140));
+        JSplitPane requestSplit = Layouts.splitHorizontal(queryCard, sideCard, 0.56, 0.56);
+        requestSplit.setMinimumSize(new Dimension(390, 152));
 
         responseArea = Fields.output(12, 45);
         respHeadersArea = Fields.output(12, 45);
         schemaArea = Fields.output(12, 45);
-        responseTabs = new JTabbedPane();
-        responseTabs.addTab(I18n.get("graphql.tab.response"), CodeEditor.wrap(responseArea, true));
-        responseTabs.addTab(I18n.get("graphql.tab.respHeaders"), CodeEditor.wrap(respHeadersArea, false));
-        responseTabs.addTab(I18n.get("graphql.tab.schema"), CodeEditor.wrap(schemaArea, true));
+        responseTabs = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
+        responseTabs.addTab(I18n.get("ui.http.responseBody"), CodeEditor.wrap(responseArea, true));
+        responseTabs.addTab(I18n.get("ui.http.responseHeaders"), CodeEditor.wrap(respHeadersArea, false));
+        responseTabs.addTab("Schema", CodeEditor.wrap(schemaArea, true));
+        responseTabs.setToolTipTextAt(2, I18n.get("graphql.tab.schema"));
 
-        statusBadge = Badges.neutral("IDLE");
-        JButton copyBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
-        Buttons.bindCopy(copyBtn, () -> {
-            int sel = responseTabs.getSelectedIndex();
-            if (sel == 0) return responseArea.getText();
-            if (sel == 1) return respHeadersArea.getText();
-            return schemaArea.getText();
-        }, statusStrip);
+        statusBadge = Badges.neutral(I18n.get("ui.http.ready"));
+        copyBtn = Buttons.snug(I18n.get("kit.editor.copy"), WorkbenchIcons.copy());
+        copyBtn.setEnabled(false);
+        Buttons.bindCopy(copyBtn, () -> selectedResponse().getText(), statusStrip);
+        responseTabs.addChangeListener(e -> copyBtn.setEnabled(selectedResponse().getDocument().getLength() > 0));
 
-        Card responseCard = Card.flush(I18n.get("graphql.section.response"));
+        Card responseCard = Card.flush(I18n.get("ui.http.response"));
         responseCard.addHeaderStatus(statusBadge);
         responseCard.addHeaderAction(copyBtn);
         responseCard.setContent(responseTabs);
-        responseCard.setMinimumSize(new Dimension(200, 150));
+        responseCard.setMinimumSize(new Dimension(320, 150));
 
-        JSplitPane centerSplit = Layouts.splitVertical(requestSplit, responseCard, 0.45, 0.45);
+        JSplitPane centerSplit = Layouts.adaptiveSplit(requestSplit, responseCard, 960, 0.62, 0.48);
 
         root.add(endpointCard, BorderLayout.NORTH);
         root.add(centerSplit, BorderLayout.CENTER);
@@ -176,6 +186,14 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
         headersArea.setCaretPosition(0);
 
         return root;
+    }
+
+    private JTextArea selectedResponse() {
+        return switch (responseTabs.getSelectedIndex()) {
+            case 1 -> respHeadersArea;
+            case 2 -> schemaArea;
+            default -> responseArea;
+        };
     }
 
     private void executeRequest(boolean isIntrospection) {
@@ -253,6 +271,7 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
                     StringBuilder hb = new StringBuilder();
                     resp.headers().forEach((k, v) -> hb.append(k).append(": ").append(String.join(", ", v)).append("\n"));
                     respHeadersArea.setText(hb.toString());
+                    respHeadersArea.setCaretPosition(0);
 
                     int byteLen = rawBody.getBytes(StandardCharsets.UTF_8).length;
                     String statusText = String.format("Status: %d | Time: %d ms | Size: %s",
@@ -279,8 +298,10 @@ public final class GraphQLPanel extends ToolPanel implements ManagedResourceOwne
                     statusBadge.setBadge("ERR", Badges.Tone.DANGER);
                     statusStrip.error(errMsg);
                     responseArea.setText(errMsg);
+                    responseTabs.setSelectedIndex(0);
                 } finally {
                     currentWorker = null;
+                    copyBtn.setEnabled(selectedResponse().getDocument().getLength() > 0);
                     sendBtn.setEnabled(true);
                     introspectBtn.setEnabled(true);
                     cancelBtn.setEnabled(false);

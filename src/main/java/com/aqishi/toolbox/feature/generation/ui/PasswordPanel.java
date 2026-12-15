@@ -32,7 +32,6 @@ public class PasswordPanel implements ManagedResourceOwner {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private JSlider lenSlider;
-    private JTextField lenValueLabel;
     private JSpinner batchSpinner;
     private JCheckBox upperCheck;
     private JCheckBox lowerCheck;
@@ -42,6 +41,7 @@ public class PasswordPanel implements ManagedResourceOwner {
     private JCheckBox[] specialCharChecks;
 
     private JTextArea outputArea;
+    private JButton copyBtn;
     private Badges.BadgeLabel entropyBadge;
     private JProgressBar strengthBar;
     private StatusStrip statusStrip;
@@ -57,8 +57,8 @@ public class PasswordPanel implements ManagedResourceOwner {
         lenSlider.setMajorTickSpacing(8);
         lenSlider.setMinorTickSpacing(2);
         lenSlider.setOpaque(false);
-        lenValueLabel = Fields.mono("16");
-        lenValueLabel.setPreferredSize(new Dimension(36, Tokens.CONTROL_HEIGHT));
+        JSpinner length = Fields.spinner(lenSlider.getValue(), lenSlider.getMinimum(), lenSlider.getMaximum(), 1);
+        length.getAccessibleContext().setAccessibleName(I18n.get("gen.kit.pwd.length"));
 
         batchSpinner = Fields.spinner(1, 1, 50, 1);
         upperCheck = Fields.check(I18n.get("gen.kit.pwd.upper"), true);
@@ -79,48 +79,54 @@ public class PasswordPanel implements ManagedResourceOwner {
             specialCharChecks[i].addActionListener(e -> debouncer.trigger());
             specialItems[i] = specialCharChecks[i];
         }
-        JButton selectAllBtn = Buttons.ghost("全选");
-        JButton invertBtn = Buttons.ghost("反选");
+        JButton selectAllBtn = Buttons.snug(I18n.get("gen.kit.pwd.selectAll"));
+        JButton invertBtn = Buttons.snug(I18n.get("gen.kit.pwd.invert"));
         specialItems[specialArray.length] = selectAllBtn;
         specialItems[specialArray.length + 1] = invertBtn;
-        JPanel specialRow = Layouts.wrapRow(specialItems);
-
-        JPanel batchWrap = Layouts.box();
-        batchWrap.add(batchSpinner, BorderLayout.WEST);
+        JPanel specialRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS, specialItems);
+        JPanel lengthControls = Layouts.box(Tokens.SPACE_SM, 0);
+        lengthControls.add(lenSlider);
+        lengthControls.add(length, BorderLayout.EAST);
+        JLabel lengthLabel = Fields.label(I18n.get("gen.kit.pwd.length"));
+        lengthLabel.setLabelFor(lenSlider);
 
         FormGrid form = new FormGrid();
-        form.row(I18n.get("gen.kit.pwd.length"), lenSlider, lenValueLabel);
-        form.row(I18n.get("gen.kit.pwd.batchCount"), batchWrap);
+        form.row(lengthLabel, lengthControls,
+                FormGrid.inline(I18n.get("gen.kit.pwd.batchCount"), batchSpinner), true);
         form.fullRow(charsetRow);
         form.fullRow(specialRow);
 
         JButton genBtn = Buttons.primary(I18n.get("gen.kit.pwd.generate"), WorkbenchIcons.refresh());
-        Card configCard = Card.titled(I18n.get("gen.kit.data.tabPassword"));
+        Card configCard = Card.collapsible(I18n.get("gen.kit.pwd.options"));
         configCard.setContent(form);
         configCard.addHeaderAction(genBtn);
 
-        outputArea = Fields.output(8, 40);
+        outputArea = Fields.output(2, 40);
         outputArea.setFont(Tokens.fontMono().deriveFont(14f));
+        outputArea.getAccessibleContext().setAccessibleName(I18n.get("gen.kit.data.tabPassword"));
         entropyBadge = Badges.neutral(I18n.get("gen.kit.pwd.entropy", "0.0"));
         strengthBar = new JProgressBar(0, 100);
         strengthBar.setOpaque(false);
-        strengthBar.setPreferredSize(new Dimension(140, 10));
+        strengthBar.setPreferredSize(new Dimension(Tokens.CONTROL_HEIGHT * 2, Tokens.SPACE_SM));
 
-        JButton copyBtn = Buttons.secondary(I18n.get("tool.idtoolkit.btn.copy"), WorkbenchIcons.copy());
+        copyBtn = Buttons.secondary(I18n.get("tool.idtoolkit.btn.copy"), WorkbenchIcons.copy());
         Buttons.bindCopy(copyBtn, () -> outputArea.getText().trim(), statusStrip);
 
         Card resultCard = Card.flush(I18n.get("gen.kit.data.tabPassword"));
+        resultCard.addHeaderStatus(strengthBar);
         resultCard.addHeaderStatus(entropyBadge);
         resultCard.addHeaderAction(copyBtn);
-        resultCard.setContent(CodeEditor.wrap(outputArea, true));
-        resultCard.setFooter(strengthBar);
+        CodeEditor output = CodeEditor.wrap(outputArea, true);
+        output.getScrollPane().setMinimumSize(new Dimension(0, Tokens.CONTROL_HEIGHT * 2));
+        resultCard.setContent(output);
 
         root.add(configCard, BorderLayout.NORTH);
         root.add(resultCard, BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
+        length.addChangeListener(e -> lenSlider.setValue((Integer) length.getValue()));
         lenSlider.addChangeListener(e -> {
-            lenValueLabel.setText(String.valueOf(lenSlider.getValue()));
+            length.setValue(lenSlider.getValue());
             debouncer.trigger();
         });
         batchSpinner.addChangeListener(e -> debouncer.trigger());
@@ -128,21 +134,21 @@ public class PasswordPanel implements ManagedResourceOwner {
             cb.addActionListener(e -> debouncer.trigger());
         }
         specialCheck.addActionListener(e -> {
-            boolean selected = specialCheck.isSelected();
-            for (JCheckBox cb : specialCharChecks) cb.setEnabled(selected);
-            selectAllBtn.setEnabled(selected);
-            invertBtn.setEnabled(selected);
+            specialRow.setVisible(specialCheck.isSelected());
             debouncer.trigger();
         });
         selectAllBtn.addActionListener(e -> {
-            for (JCheckBox cb : specialCharChecks) if (cb.isEnabled()) cb.setSelected(true);
+            for (JCheckBox cb : specialCharChecks) cb.setSelected(true);
             debouncer.trigger();
         });
         invertBtn.addActionListener(e -> {
-            for (JCheckBox cb : specialCharChecks) if (cb.isEnabled()) cb.setSelected(!cb.isSelected());
+            for (JCheckBox cb : specialCharChecks) cb.setSelected(!cb.isSelected());
             debouncer.trigger();
         });
-        genBtn.addActionListener(e -> generatePassword());
+        genBtn.addActionListener(e -> {
+            debouncer.cancel();
+            generatePassword();
+        });
 
         generatePassword();
         return root;
@@ -164,11 +170,12 @@ public class PasswordPanel implements ManagedResourceOwner {
         if (digitCheck.isSelected() && !digits.isEmpty()) groups.add(digits);
         if (specialCheck.isSelected() && !specials.isEmpty()) groups.add(specials);
 
+        copyBtn.setEnabled(!groups.isEmpty());
         if (groups.isEmpty()) {
             outputArea.setText("");
             entropyBadge.setBadge(I18n.get("gen.kit.pwd.entropy", "0.0"), Badges.Tone.DANGER);
             strengthBar.setValue(0);
-            statusStrip.warn(I18n.get("wechat.send.invalid"));
+            statusStrip.warn(I18n.get("gen.kit.pwd.noCharacters"));
             return;
         }
 
@@ -213,7 +220,7 @@ public class PasswordPanel implements ManagedResourceOwner {
         StringBuilder sb = new StringBuilder();
         if (specialCharChecks != null) {
             for (JCheckBox cb : specialCharChecks) {
-                if (cb.isSelected() && cb.isEnabled()) sb.append(cb.getText());
+                if (cb.isSelected()) sb.append(cb.getText());
             }
         }
         return sb.toString();

@@ -42,28 +42,8 @@ public class JsonPanel extends AbstractTreeFormatPanel {
     }
 
     @Override
-    protected String configTitle() {
-        return "JSON 格式化与代码生成";
-    }
-
-    @Override
-    protected String caption() {
-        return "美化输出为可折叠的代码树，压缩输出为单行文本";
-    }
-
-    @Override
-    protected String inputCardTitle() {
-        return "输入 JSON";
-    }
-
-    @Override
     protected String treeRootLabel() {
         return "JSON";
-    }
-
-    @Override
-    protected String parseErrorPrefix() {
-        return "JSON 解析出错：";
     }
 
     @Override
@@ -79,19 +59,26 @@ public class JsonPanel extends AbstractTreeFormatPanel {
         unescapeBtn.addActionListener(e -> unescapeJson());
         JButton unicodeBtn = Buttons.snug(I18n.get("codec.kit.json.unicodeToCn"));
         unicodeBtn.addActionListener(e -> toggleUnicode());
-        JButton toDtoBtn = Buttons.snug(I18n.get("codec.kit.json.toDto"));
-        toDtoBtn.addActionListener(e -> openInDtoTool());
-        JButton genJavaBtn = Buttons.secondary("转 Java POJO");
-        genJavaBtn.addActionListener(e -> generateCode("JAVA"));
-        JButton genTsBtn = Buttons.secondary("转 TypeScript");
-        genTsBtn.addActionListener(e -> generateCode("TS"));
-
-        bar.right(toDtoBtn);
-        bar.right(unicodeBtn);
-        bar.right(unescapeBtn);
-        bar.right(sortBtn);
-        bar.right(genTsBtn);
-        bar.right(genJavaBtn);
+        JButton generate = Buttons.snug("", WorkbenchIcons.menuArrow());
+        generate.setHorizontalTextPosition(SwingConstants.LEFT);
+        for (JButton transform : List.of(sortBtn, unescapeBtn, unicodeBtn)) {
+            transform.setMargin(new Insets(2, 5, 2, 5));
+        }
+        generate.addActionListener(event -> {
+            JPopupMenu menu = new JPopupMenu();
+            menu.add(I18n.get("codec.kit.json.java")).addActionListener(e -> generateCode("JAVA"));
+            menu.add(I18n.get("codec.kit.json.typescript")).addActionListener(e -> generateCode("TS"));
+            menu.addSeparator();
+            menu.add(I18n.get("codec.kit.json.toDto")).addActionListener(e -> openInDtoTool());
+            menu.show(generate, generate.getWidth() - menu.getPreferredSize().width, generate.getHeight());
+        });
+        localize(() -> {
+            sortBtn.setText(I18n.get("codec.kit.json.sortKeys"));
+            unescapeBtn.setText(I18n.get("codec.kit.json.unescape"));
+            unicodeBtn.setText(I18n.get("codec.kit.json.unicodeToCn"));
+            generate.setText(I18n.get("codec.kit.json.generate"));
+        });
+        bar.left(sortBtn).left(unescapeBtn).left(unicodeBtn).right(generate);
     }
 
     @Override
@@ -261,7 +248,7 @@ public class JsonPanel extends AbstractTreeFormatPanel {
     private void generateCode(String lang) {
         String jsonText = inputArea.getText().trim();
         if (jsonText.isEmpty()) {
-            statusStrip.warn("请在输入框中输入有效的 JSON 内容！");
+            statusStrip.warn(I18n.get("devtools.inputRequired"));
             return;
         }
         try {
@@ -276,16 +263,16 @@ public class JsonPanel extends AbstractTreeFormatPanel {
             JTextArea area = new JTextArea(codeSb.toString(), 18, 60);
             area.setEditable(false);
             JPanel dialogPanel = new JPanel(new BorderLayout(0, 8));
-            dialogPanel.add(new JLabel("根据 JSON 结构自动生成的 " + lang + " 实体类型声明:"), BorderLayout.NORTH);
+            dialogPanel.add(new JLabel(I18n.get("codec.kit.json.generated", lang)), BorderLayout.NORTH);
             dialogPanel.add(CodeEditor.wrap(area, false), BorderLayout.CENTER);
 
             JButton copyBtn = Buttons.primary(I18n.get("devtools.copy"), WorkbenchIcons.copy());
             copyBtn.addActionListener(e -> Buttons.copyWithFeedback(copyBtn, area.getText(), statusStrip));
             dialogPanel.add(copyBtn, BorderLayout.SOUTH);
 
-            UIUtils.dialog(getView(), dialogPanel, "代码生成器 (" + lang + ")");
+            UIUtils.dialog(getView(), dialogPanel, I18n.get("codec.kit.json.dialog", lang));
         } catch (Exception ex) {
-            statusStrip.error("解析失败: " + Errors.describeRoot(ex));
+            statusStrip.error(parseErrorPrefix() + Errors.describeRoot(ex));
         }
     }
 

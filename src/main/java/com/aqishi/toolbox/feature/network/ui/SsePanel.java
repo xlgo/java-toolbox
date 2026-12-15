@@ -42,13 +42,15 @@ public final class SsePanel extends ToolPanel implements ManagedResourceOwner {
     protected JComponent build() {
         JPanel root = Layouts.page();
         StatusStrip statusStrip = new StatusStrip();
-        statusStrip.neutral(I18n.get("sse.stopped"));
+        statusStrip.neutral(I18n.get("sse.hint"));
 
         JTextField url = Fields.mono("http://127.0.0.1:8080/events");
+        url.getAccessibleContext().setAccessibleName(I18n.get("tool.netdiag.label.url"));
         JComboBox<String> method = Fields.combo(new String[] {"GET", "POST"}, 88);
+        method.getAccessibleContext().setAccessibleName(I18n.get("callback.mock.requestMethod"));
         JCheckBox reconnect = Fields.check(I18n.get("sse.reconnect"), false);
         JTextArea headers = Fields.area(2, 45), body = Fields.area(2, 45);
-        JTabbedPane request = new JTabbedPane();
+        JTabbedPane request = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
         request.addTab(I18n.get("ui.http.requestHeaders"), CodeEditor.wrap(headers, false));
         request.addTab(I18n.get("ui.http.requestBody"), CodeEditor.wrap(body, false));
 
@@ -59,15 +61,17 @@ public final class SsePanel extends ToolPanel implements ManagedResourceOwner {
         stop.setEnabled(false);
 
         JPanel address = Layouts.box(Tokens.SPACE_SM, 0);
+        address.setBorder(KitBorders.padding(Tokens.SPACE_SM, Tokens.CARD_PADDING, 0, Tokens.CARD_PADDING));
         address.add(method, BorderLayout.WEST);
         address.add(url, BorderLayout.CENTER);
         address.add(reconnect, BorderLayout.EAST);
 
-        Card configCard = Card.collapsible(I18n.get("sse.config"));
+        Card configCard = Card.flush(I18n.get("sse.config")).setCollapsible(true);
         configCard.addHeaderStatus(statusBadge);
         configCard.addHeaderAction(stop);
         configCard.addHeaderAction(start);
-        configCard.setContent(Layouts.stack(Tokens.SPACE_SM, address, request, Fields.note(I18n.get("sse.hint"))));
+        request.setToolTipText(I18n.get("sse.hint"));
+        configCard.setContent(Layouts.stack(Tokens.SPACE_XS, address, request));
         root.add(configCard, BorderLayout.NORTH);
 
         var model = new DefaultTableModel(
@@ -87,11 +91,17 @@ public final class SsePanel extends ToolPanel implements ManagedResourceOwner {
         table.getColumnModel().getColumn(2).setPreferredWidth(90);
         table.getColumnModel().getColumn(3).setPreferredWidth(110);
         table.getColumnModel().getColumn(4).setPreferredWidth(420);
+        for (int i = 0; i < 4; i++) {
+            var column = table.getColumnModel().getColumn(i);
+            int titleWidth = table.getTableHeader().getFontMetrics(table.getTableHeader().getFont())
+                    .stringWidth(column.getHeaderValue().toString());
+            column.setMinWidth(titleWidth + Tokens.SPACE_MD);
+        }
         TableRowSorter<DefaultTableModel> sorter = new TableRowSorter<>(model);
         table.setRowSorter(sorter);
 
         JTextField filterField = Fields.text("", I18n.get("network.kit.filterPlaceholder"));
-        filterField.setColumns(18);
+        filterField.getAccessibleContext().setAccessibleName(I18n.get("network.kit.filterPlaceholder"));
         filterField.getDocument().addDocumentListener(new DocumentListener() {
             @Override public void insertUpdate(DocumentEvent e) { applyFilter(sorter, filterField.getText()); }
             @Override public void removeUpdate(DocumentEvent e) { applyFilter(sorter, filterField.getText()); }
@@ -102,10 +112,13 @@ public final class SsePanel extends ToolPanel implements ManagedResourceOwner {
         tableCard.addHeaderAction(filterField);
         tableCard.addHeaderAction(clear);
         tableCard.setContent(Fields.scroll(table));
+        tableCard.setMinimumSize(new Dimension(395, 145));
 
         JTextArea detail = Fields.output(5, 60);
         JButton beautifyBtn = Buttons.snug(I18n.get("network.kit.beautify"));
         JButton copy = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+        copy.setEnabled(false);
+        beautifyBtn.setEnabled(false);
         Buttons.bindCopy(copy, detail::getText, statusStrip);
         beautifyBtn.addActionListener(e -> {
             String raw = detail.getText();
@@ -124,19 +137,21 @@ public final class SsePanel extends ToolPanel implements ManagedResourceOwner {
         detailCard.addHeaderAction(beautifyBtn);
         detailCard.addHeaderAction(copy);
         detailCard.setContent(CodeEditor.wrap(detail, true));
+        detailCard.setMinimumSize(new Dimension(350, 127));
 
         table.getSelectionModel().addListSelectionListener(e -> {
             if (e.getValueIsAdjusting()) {
                 return;
             }
             int row = table.getSelectedRow();
-            if (row >= 0) {
-                detail.setText(String.valueOf(model.getValueAt(table.convertRowIndexToModel(row), 4)));
-                detail.setCaretPosition(0);
-            }
+            String data = row < 0 ? "" : Objects.toString(model.getValueAt(table.convertRowIndexToModel(row), 4), "");
+            detail.setText(data);
+            detail.setCaretPosition(0);
+            copy.setEnabled(!data.isEmpty());
+            beautifyBtn.setEnabled(!data.isBlank());
         });
 
-        root.add(Layouts.splitVertical(tableCard, detailCard, 0.65, 0.65), BorderLayout.CENTER);
+        root.add(Layouts.adaptiveSplit(tableCard, detailCard, 870, 0.57, 0.58), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         method.addActionListener(e -> {
@@ -187,7 +202,6 @@ public final class SsePanel extends ToolPanel implements ManagedResourceOwner {
         Timers.bindToShowing(root, timer, () -> activeStream, null);
 
         start.addActionListener(e -> {
-            if (!configCard.isCollapsed()) configCard.setCollapsed(true);
             try {
                 Map<String, String> hs = new LinkedHashMap<>();
                 for (String line : headers.getText().split("\\R")) {
@@ -219,6 +233,7 @@ public final class SsePanel extends ToolPanel implements ManagedResourceOwner {
                             }
                         });
                 session.start();
+                configCard.setCollapsed(true);
                 activeStream = true;
                 start.setEnabled(false);
                 stop.setEnabled(true);

@@ -34,13 +34,12 @@ public abstract class AbstractFormatPanel extends ToolPanel {
         super(descriptor);
     }
 
-    protected JComponent buildCommonFormatUI(String configTitle, String defaultInput, Consumer<ActionBar> actionBarSetup) {
+    protected JComponent buildCommonFormatUI(String defaultInput, Consumer<ActionBar> actionBarSetup) {
         JPanel root = Layouts.page();
         statusStrip = new StatusStrip();
 
         actionBar = new ActionBar();
         JButton clearBtn = Buttons.ghost(I18n.get("devtools.clear"), WorkbenchIcons.clear());
-        JButton copyBtn = Buttons.ghost(I18n.get("devtools.copy"), WorkbenchIcons.copy());
 
         clearBtn.addActionListener(e -> {
             inputArea.setText("");
@@ -52,35 +51,26 @@ public abstract class AbstractFormatPanel extends ToolPanel {
             statusStrip.clear();
         });
 
-        Buttons.bindCopy(copyBtn, () -> {
-            if (outputComponent instanceof JTextArea area) {
-                return area.getText();
-            }
-            if (outputComponent instanceof JTextPane pane) {
-                return pane.getText();
-            }
-            return "";
-        }, statusStrip);
-
         actionBarSetup.accept(actionBar);
-        actionBar.right(clearBtn);
-        actionBar.right(copyBtn);
-
-        Card configCard = Card.titled(configTitle);
+        Card configCard = Card.plain();
         configCard.setContent(actionBar);
 
         inputArea = Fields.area(8, 40);
         inputArea.setText(defaultInput);
-        inputEditor = CodeEditor.wrap(inputArea, true)
+        inputArea.setCaretPosition(0);
+        inputEditor = CodeEditor.wrap(inputArea, true).withWrapControl()
                 .enableFileDrop(2_000_000, statusStrip::error);
         Card inputCard = Card.flush(I18n.get("devtools.input"));
+        inputCard.addHeaderAction(clearBtn);
         inputCard.setContent(inputEditor);
 
         outputCardLayout = new CardLayout();
         outputCardPanel = new JPanel(outputCardLayout);
         outputCardPanel.setOpaque(false);
 
-        JSplitPane split = Layouts.splitHorizontal(inputCard, outputCardPanel, 0.5, 0.5);
+        inputCard.setMinimumSize(new Dimension(280, 140));
+        outputCardPanel.setMinimumSize(new Dimension(280, 140));
+        JSplitPane split = Layouts.adaptiveSplit(inputCard, outputCardPanel, 700, 0.5, 0.5);
         root.add(configCard, BorderLayout.NORTH);
         root.add(split, BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
@@ -91,8 +81,13 @@ public abstract class AbstractFormatPanel extends ToolPanel {
     protected void addOutputView(String name, JComponent comp) {
         String cardTitle = "TEXT".equals(name) ? I18n.get("devtools.output") : name;
         Card outCard = Card.flush(cardTitle);
+        if (comp instanceof javax.swing.text.JTextComponent text) {
+            JButton copy = Buttons.ghost(I18n.get("devtools.copy"), WorkbenchIcons.copy());
+            Buttons.bindCopyText(copy, text, statusStrip);
+            outCard.addHeaderAction(copy);
+        }
         if (comp instanceof JTextArea area) {
-            outCard.setContent(CodeEditor.wrap(area, true));
+            outCard.setContent(CodeEditor.wrap(area, true).withWrapControl());
         } else if (comp instanceof JTree || comp instanceof JTextPane) {
             outCard.setContent(Fields.scroll(comp));
         } else {

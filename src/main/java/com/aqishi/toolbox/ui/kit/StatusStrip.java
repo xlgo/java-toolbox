@@ -35,6 +35,7 @@ public final class StatusStrip extends JPanel {
         message.setMinimumSize(new Dimension(0, 0));
 
         copyBtn.setIcon(WorkbenchIcons.copy());
+        setVisible(false);
         copyBtn.setToolTipText(I18n.get("kit.status.copyError"));
         copyBtn.setVisible(false);
         copyBtn.addActionListener(e -> {
@@ -59,6 +60,7 @@ public final class StatusStrip extends JPanel {
     public void setStatus(Level level, String text) {
         this.level = level == null ? Level.NEUTRAL : level;
         this.rawText = text == null ? "" : text.trim();
+        setVisible(!rawText.isEmpty());
         message.setText(rawText.isEmpty() ? " " : rawText);
         message.setToolTipText(rawText.isEmpty() ? null : rawText);
         copyBtn.setVisible(this.level == Level.ERROR && !rawText.isEmpty());
@@ -89,6 +91,7 @@ public final class StatusStrip extends JPanel {
         dot.setIcon(new DotIcon(tone));
         message.setForeground(level == Level.NEUTRAL ? Tokens.mutedForeground() : tone);
         copyBtn.setToolTipText(I18n.get("kit.status.copyError"));
+        copyBtn.getAccessibleContext().setAccessibleName(I18n.get("kit.status.copyError"));
     }
 
     @Override

@@ -83,11 +83,10 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
 
         // ===== 左半部：图片 -> Base64 =====
         uploadPreview = new JLabel(I18n.get("codec.kit.image.dropHint"), SwingConstants.CENTER);
-        uploadPreview.setPreferredSize(new Dimension(220, 190));
         uploadMetaLabel = Fields.caption(" ");
         uploadMetaLabel.setHorizontalAlignment(SwingConstants.CENTER);
 
-        base64Output = Fields.output(8, 20);
+        base64Output = Fields.output(0, 20);
         base64Output.setLineWrap(false);
 
         selectImgBtn = Buttons.primary("选择图片...", WorkbenchIcons.folder());
@@ -108,17 +107,16 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
         base64OutCard.setContent(Fields.scroll(base64Output));
         base64OutCard.addHeaderAction(copyBase64Btn);
 
-        JPanel leftPanel = Layouts.box(0, Tokens.SPACE_LG);
-        leftPanel.add(uploadPreviewCard, BorderLayout.NORTH);
-        leftPanel.add(base64OutCard, BorderLayout.CENTER);
+        uploadPreviewCard.setMinimumSize(new Dimension(280, 170));
+        base64OutCard.setMinimumSize(new Dimension(280, 144));
+        JSplitPane leftPanel = Layouts.splitVertical(uploadPreviewCard, base64OutCard, 0.55, 0.55);
 
         // ===== 右半部：Base64 -> 图片 =====
         downloadPreview = new JLabel("输入 Base64 并点击解析后在此预览", SwingConstants.CENTER);
-        downloadPreview.setPreferredSize(new Dimension(220, 190));
         downloadMetaLabel = Fields.caption(" ");
         downloadMetaLabel.setHorizontalAlignment(SwingConstants.CENTER);
 
-        base64Input = Fields.area(8, 20);
+        base64Input = Fields.area(0, 20);
         base64Input.setLineWrap(false);
 
         JButton parseBtn = Buttons.primary("解析并预览", WorkbenchIcons.play());
@@ -140,16 +138,16 @@ public class Base64ImagePanel extends ToolPanel implements ManagedResourceOwner 
         base64InCard.addHeaderAction(clearRightBtn);
         base64InCard.addHeaderAction(parseBtn);
 
-        JPanel rightPanel = Layouts.box(0, Tokens.SPACE_LG);
-        rightPanel.add(downloadPreviewCard, BorderLayout.NORTH);
-        rightPanel.add(base64InCard, BorderLayout.CENTER);
+        downloadPreviewCard.setMinimumSize(new Dimension(280, 170));
+        base64InCard.setMinimumSize(new Dimension(280, 144));
+        JSplitPane rightPanel = Layouts.splitVertical(downloadPreviewCard, base64InCard, 0.55, 0.55);
 
         // 挂载拖拽图片与 Ctrl+V 粘贴系统截图支持
         DropZones.installImageDropAndPaste(root, uploadPreviewCard,
                 path -> encodeFileAsync(path.toFile()),
                 this::encodeBufferedImageAsync);
 
-        root.add(Layouts.splitHorizontal(leftPanel, rightPanel, 0.5), BorderLayout.CENTER);
+        root.add(Layouts.adaptiveSplit(leftPanel, rightPanel, 660, 0.5, 0.5), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         selectImgBtn.addActionListener(e -> {

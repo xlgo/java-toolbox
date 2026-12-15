@@ -7,7 +7,6 @@ import com.aqishi.toolbox.util.*;
 import java.awt.*;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.event.ActionEvent;
-import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -32,14 +31,10 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
     private final JButton copy = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
     private final JButton save = Buttons.snug(I18n.get("devtools.save"), WorkbenchIcons.download());
     private final JCheckBox liveCheck = Fields.check(I18n.get("kit.workbench.live"), false);
-    private final StatusStrip statusStrip = new StatusStrip();
-    private final JSplitPane editorSplit;
-    private final CodeEditor inputEditor;
+    private final StatusStrip statusStrip;
     private final CodeEditor outputEditor;
     private final Card resultCard;
-    private JPanel resultDeck;
-    private JToggleButton structuredToggle;
-    private JPanel structuredWrapper;
+    private JTabbedPane resultTabs;
     private final Supplier<Callable<String>> taskSupplier;
     private final Timers.Debouncer liveDebouncer;
     private Consumer<String> resultListener;
@@ -51,41 +46,13 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
     public TextWorkbench(JComponent settings, Supplier<Callable<String>> task, String sample) {
         super(new BorderLayout(Tokens.SPACE_MD, Tokens.SPACE_MD));
         setOpaque(false);
+        this.statusStrip = new StatusStrip();
         this.taskSupplier = task;
         this.liveDebouncer = new Timers.Debouncer(320, () -> {
             if (liveEnabled && liveCheck.isSelected() && worker == null && !input.getText().isBlank()) {
                 triggerRun();
             }
         });
-
-        JButton example = Buttons.snug(I18n.get("devtools.sample"));
-        example.addActionListener(e -> {
-            input.setText(sample == null ? "" : sample);
-            input.setCaretPosition(0);
-        });
-        JButton paste = Buttons.snug(I18n.get("kit.workbench.paste"), WorkbenchIcons.paste());
-        paste.addActionListener(e -> {
-            try {
-                var contents = Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null);
-                if (contents != null && contents.isDataFlavorSupported(DataFlavor.stringFlavor)) {
-                    input.setText((String) contents.getTransferData(DataFlavor.stringFlavor));
-                    input.setCaretPosition(0);
-                }
-            } catch (Exception error) {
-                statusStrip.error(Errors.describeRoot(error));
-            }
-        });
-        JButton clear = Buttons.snug(I18n.get("kit.workbench.clear"), WorkbenchIcons.clear());
-        clear.addActionListener(e -> {
-            input.setText("");
-            output.setText("");
-            statusStrip.clear();
-            if (resultListener != null) {
-                resultListener.accept("");
-            }
-        });
-        JButton open = Buttons.snug(I18n.get("devtools.open"), WorkbenchIcons.folder());
-        open.addActionListener(e -> load());
 
         Buttons.bindCopy(copy, output::getText, statusStrip);
         save.addActionListener(e -> saveOutput());
@@ -96,39 +63,15 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
         });
         updateOutputActions();
 
-        inputEditor = CodeEditor.wrap(input, true)
-                .enableFileDrop(2_000_000, statusStrip::error);
-        outputEditor = CodeEditor.wrap(output, true);
-
-        Card source = Card.flush(I18n.get("devtools.input"));
-        source.setContent(inputEditor);
-        source.addHeaderAction(open);
-        source.addHeaderAction(paste);
-        source.addHeaderAction(example);
-        source.addHeaderAction(clear);
-
+        Card source = inputCard(sample);
         resultCard = Card.flush(I18n.get("devtools.output"));
+        output.getAccessibleContext().setAccessibleName(I18n.get("devtools.output"));
+        outputEditor = CodeEditor.workbenchEditor(output);
         resultCard.setContent(outputEditor);
         resultCard.addHeaderAction(copy);
         resultCard.addHeaderAction(save);
 
-        source.setMinimumSize(new Dimension(180, 100));
-        resultCard.setMinimumSize(new Dimension(180, 100));
-
-        if (settings != null && settings.getComponentCount() > 0) {
-            JPanel heading = Layouts.box(0, Tokens.SPACE_SM);
-            heading.add(settings, BorderLayout.CENTER);
-            add(heading, BorderLayout.NORTH);
-        }
-
-        editorSplit = Layouts.splitHorizontal(source, resultCard, 0.5, 0.5);
-        add(editorSplit, BorderLayout.CENTER);
-        addComponentListener(new java.awt.event.ComponentAdapter() {
-            @Override
-            public void componentResized(java.awt.event.ComponentEvent event) {
-                updateEditorOrientation();
-            }
-        });
+        add(Layouts.adaptiveSplit(source, resultCard, 720, 0.5, 0.5), BorderLayout.CENTER);
 
         liveCheck.setToolTipText(I18n.get("kit.workbench.liveTip"));
         liveCheck.setVisible(false);
@@ -139,6 +82,7 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
         });
 
         run.setToolTipText(I18n.get("kit.workbench.runTip"));
+        statusStrip.neutral(run.getToolTipText());
         cancel.setEnabled(false);
         cancel.addActionListener(e -> {
             if (worker != null) {
@@ -147,10 +91,28 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
         });
         run.addActionListener(e -> triggerRun());
 
-        JPanel actions = Layouts.box(Tokens.SPACE_MD, 0);
-        actions.add(statusStrip, BorderLayout.CENTER);
-        actions.add(Layouts.wrapRow(liveCheck, cancel, run), BorderLayout.EAST);
-        add(actions, BorderLayout.SOUTH);
+        if (settings instanceof FormGrid form && form.getRowCount() > 0) {
+            settings = Card.collapsible(I18n.get("tool.netdiag.label.options")).setContent(form);
+        }
+        if (settings instanceof Card options && options.isCollapsible()) {
+            // 长错误仍可悬停查看或复制，不要让状态文本挤走运行按钮。
+            JPanel message = new JPanel(new BorderLayout()) {
+                @Override public Dimension getPreferredSize() {
+                    Dimension size = super.getPreferredSize();
+                    return new Dimension(Math.min(size.width, Math.max(136, options.getWidth() / 3)), size.height);
+                }
+            };
+            message.setOpaque(false);
+            message.add(statusStrip);
+            options.addHeaderStatus(message).addHeaderAction(liveCheck).addHeaderAction(cancel).addHeaderAction(run);
+            add(options, BorderLayout.NORTH);
+        } else {
+            JPanel heading = Layouts.box(Tokens.SPACE_MD, Tokens.SPACE_SM);
+            if (settings != null && settings.getComponentCount() > 0) heading.add(settings, BorderLayout.NORTH);
+            heading.add(statusStrip, BorderLayout.CENTER);
+            heading.add(new ActionBar().right(liveCheck).right(cancel).right(run), BorderLayout.EAST);
+            add(heading, BorderLayout.NORTH);
+        }
 
         installShortcuts();
         input.getDocument().addDocumentListener(new DocumentListener() {
@@ -161,6 +123,52 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
 
         input.setText(sample);
         input.setCaretPosition(0);
+    }
+
+    private Card inputCard(String sample) {
+        String title = I18n.get("devtools.input");
+        input.getAccessibleContext().setAccessibleName(title);
+        input.getAccessibleContext().setAccessibleDescription(I18n.get("kit.editor.dropHint"));
+        Card card = Card.flush(title);
+        card.setContent(CodeEditor.workbenchEditor(input).enableFileDrop(2_000_000, statusStrip::error));
+
+        JButton open = Buttons.snug(I18n.get("devtools.open"), WorkbenchIcons.folder());
+        open.addActionListener(e -> load());
+        JButton paste = Buttons.ghost(I18n.get("kit.workbench.paste"));
+        paste.addActionListener(e -> {
+            try {
+                var contents = Toolkit.getDefaultToolkit().getSystemClipboard().getContents(null);
+                if (contents != null && contents.isDataFlavorSupported(DataFlavor.stringFlavor)) {
+                    input.setText((String) contents.getTransferData(DataFlavor.stringFlavor));
+                    input.setCaretPosition(0);
+                    input.requestFocusInWindow();
+                }
+            } catch (Exception error) {
+                statusStrip.error(Errors.describeRoot(error));
+            }
+        });
+        card.addHeaderAction(open).addHeaderAction(paste);
+        if (sample != null && !sample.isBlank()) {
+            JButton example = Buttons.ghost(I18n.get("devtools.sample"));
+            example.addActionListener(e -> {
+                input.setText(sample);
+                input.setCaretPosition(0);
+                input.requestFocusInWindow();
+            });
+            card.addHeaderAction(example);
+        }
+        JButton clear = Buttons.compact("", WorkbenchIcons.clear());
+        clear.setToolTipText(I18n.get("kit.workbench.clear"));
+        clear.getAccessibleContext().setAccessibleName(clear.getToolTipText());
+        clear.addActionListener(e -> {
+            if (worker != null) worker.cancel(true);
+            input.setText("");
+            output.setText("");
+            statusStrip.neutral(run.getToolTipText());
+            if (resultListener != null) resultListener.accept("");
+            input.requestFocusInWindow();
+        });
+        return card.addHeaderAction(clear);
     }
 
     /** 启用实时防抖自动运行开关 */
@@ -182,34 +190,20 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
         String resolvedTitle = (tabTitle == null || tabTitle.isBlank())
                 ? I18n.get("kit.workbench.structuredTab")
                 : tabTitle;
-        if (resultDeck == null) {
-            CardLayout deckLayout = new CardLayout();
-            resultDeck = new JPanel(deckLayout);
-            resultDeck.setOpaque(false);
-            structuredWrapper = new JPanel(new BorderLayout());
-            structuredWrapper.setOpaque(false);
-            structuredWrapper.add(structuredView, BorderLayout.CENTER);
-            resultDeck.add(structuredWrapper, "STRUCTURED");
-            resultDeck.add(outputEditor, "RAW");
-
-            structuredToggle = Buttons.toggle(resolvedTitle, true);
-            JToggleButton rawToggle = Buttons.toggle(I18n.get("kit.workbench.rawTab"), false);
-            ButtonGroup group = new ButtonGroup();
-            group.add(structuredToggle);
-            group.add(rawToggle);
-            structuredToggle.addActionListener(e -> deckLayout.show(resultDeck, "STRUCTURED"));
-            rawToggle.addActionListener(e -> deckLayout.show(resultDeck, "RAW"));
-
-            resultCard.addHeaderAction(structuredToggle);
-            resultCard.addHeaderAction(rawToggle);
-            resultCard.setContent(resultDeck);
-            deckLayout.show(resultDeck, "STRUCTURED");
+        JPanel page = Layouts.box();
+        page.setBorder(BorderFactory.createEmptyBorder(
+                Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM));
+        page.add(structuredView);
+        page.setMinimumSize(new Dimension(308, 128));
+        if (resultTabs == null) {
+            resultTabs = new JTabbedPane(JTabbedPane.TOP, JTabbedPane.SCROLL_TAB_LAYOUT);
+            resultTabs.getAccessibleContext().setAccessibleName(I18n.get("devtools.output"));
+            resultTabs.addTab(resolvedTitle, page);
+            resultTabs.addTab(I18n.get("kit.workbench.rawTab"), outputEditor);
+            resultCard.setContent(resultTabs);
         } else {
-            structuredWrapper.removeAll();
-            structuredWrapper.add(structuredView, BorderLayout.CENTER);
-            if (structuredToggle != null) {
-                structuredToggle.setText(resolvedTitle);
-            }
+            resultTabs.setTitleAt(0, resolvedTitle);
+            resultTabs.setComponentAt(0, page);
         }
         resultCard.revalidate();
         resultCard.repaint();
@@ -241,7 +235,8 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
     }
 
     private void installShortcuts() {
-        int mask = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        int mask = java.awt.GraphicsEnvironment.isHeadless()
+                ? KeyEvent.CTRL_DOWN_MASK : Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
         KeyStroke ctrlEnter = KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, mask);
         Action runAction = new AbstractAction() {
             @Override
@@ -261,12 +256,6 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
         } catch (Exception error) {
             statusStrip.error(Errors.describeRoot(error));
         }
-    }
-
-    @Override
-    public void doLayout() {
-        updateEditorOrientation();
-        super.doLayout();
     }
 
     private void execute(Callable<String> action) {
@@ -352,20 +341,6 @@ public final class TextWorkbench extends JPanel implements ManagedResourceOwner 
         boolean hasOutput = !output.getText().isBlank();
         copy.setEnabled(hasOutput);
         save.setEnabled(hasOutput);
-    }
-
-    /** 窄窗口把左右双栏改为上下双栏，避免两个文本区同时被压到不可用。 */
-    private void updateEditorOrientation() {
-        if (editorSplit == null || getWidth() <= 0) return;
-        int orientation = getWidth() < 720
-                ? JSplitPane.VERTICAL_SPLIT
-                : JSplitPane.HORIZONTAL_SPLIT;
-        if (editorSplit.getOrientation() == orientation) return;
-        editorSplit.setOrientation(orientation);
-        editorSplit.setResizeWeight(0.5);
-        SwingUtilities.invokeLater(() -> editorSplit.setDividerLocation(0.5));
-        revalidate();
-        repaint();
     }
 
     private static String localized(String key, String fallback) {

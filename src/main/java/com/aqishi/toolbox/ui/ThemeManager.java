@@ -229,7 +229,9 @@ public final class ThemeManager {
 
         // 分隔条：细线，仍可拖动
         UIManager.put("SplitPane.oneTouchButtonSize", 0);
-        UIManager.put("SplitPaneDivider.gripDotCount", 0);
+        UIManager.put("SplitPaneDivider.gripDotCount", 3);
+        UIManager.put("SplitPaneDivider.gripDotSize", 3);
+        UIManager.put("SplitPaneDivider.gripGap", 3);
 
         // 弹出与工具提示
         UIManager.put("PopupMenu.borderInsets", new javax.swing.plaf.InsetsUIResource(4, 2, 4, 2));
@@ -268,30 +270,33 @@ public final class ThemeManager {
         }
 
         boolean dark = ((FlatLaf) laf).isDark();
-        Color workspace = color(dark, 0xF3F5F9, 0x151C27);
+        Color workspace = color(dark, 0xEFF3F8, 0x131A26);
         Color card = color(dark, 0xFFFFFF, 0x1E2837);
-        Color navigation = color(dark, 0xF8FAFD, 0x192230);
-        Color foreground = color(dark, 0x263449, 0xE4EAF4);
-        Color muted = color(dark, 0x65748B, 0xA0AEC2);
+        Color navigation = color(dark, 0xF8FAFD, 0x182231);
+        Color foreground = color(dark, 0x1D2C44, 0xE4EAF4);
+        Color muted = color(dark, 0x576B85, 0xAEBBD0);
         Color disabled = color(dark, 0x98A4B7, 0x687A94);
         Color border = color(dark, 0xD6DEEA, 0x344258);
         Color separator = color(dark, 0xE4E9F2, 0x2D394D);
-        Color accent = color(dark, 0x386AE8, 0x7DA2FF);
-        Color primary = color(dark, 0x386AE8, 0x416FDC);
-        Color selection = color(dark, 0xE8EFFD, 0x2B3D5E);
-        Color selectionText = color(dark, 0x2857C5, 0xB9CEFF);
+        Color accent = color(dark, 0x285DDF, 0x87AFFF);
+        Color primary = color(dark, 0x275EDC, 0x3968D8);
+        Color selection = color(dark, 0xE2ECFF, 0x2B4062);
+        Color selectionText = color(dark, 0x194DBF, 0xC4D8FF);
         UIDefaults defaults = UIManager.getLookAndFeelDefaults();
 
         putColors(defaults, workspace, "Panel.background", "control", "Window.background",
                 "TabbedPane.background", "SplitPane.background", "ScrollBar.background");
         putColors(defaults, card, "TextField.background", "PasswordField.background",
                 "FormattedTextField.background", "TextArea.background", "TextPane.background",
-                "EditorPane.background", "Table.background", "List.background", "Tree.background",
-                "ComboBox.background", "Spinner.background", "Viewport.background",
+                "EditorPane.background", "TextArea.inactiveBackground", "TextPane.inactiveBackground",
+                "Table.background", "List.background", "Tree.background",
+                "ComboBox.background", "ComboBox.buttonBackground", "ComboBox.buttonEditableBackground",
+                "Spinner.background", "Viewport.background",
                 "Button.background", "Button.startBackground", "Button.endBackground",
                 "ToggleButton.background", "MenuBar.background", "PopupMenu.background",
                 "ToolTip.background", "Toolbox.chromeBackground");
-        putColors(defaults, navigation, "Toolbox.navigationBackground", "TableHeader.background");
+        putColors(defaults, navigation, "Toolbox.navigationBackground", "TableHeader.background",
+                "Button.disabledBackground", "CheckBox.icon.background", "TabbedPane.contentAreaColor");
         putColors(defaults, foreground, "Label.foreground", "Button.foreground", "ToggleButton.foreground",
                 "CheckBox.foreground", "RadioButton.foreground", "ComboBox.foreground",
                 "TextField.foreground", "PasswordField.foreground", "FormattedTextField.foreground",
@@ -332,7 +337,7 @@ public final class ThemeManager {
                 "CheckBox.icon.checkmarkColor", "RadioButton.icon.centerColor");
         putColors(defaults, Tokens.shift(primary, -0.08f), "Button.default.hoverBackground");
         putColors(defaults, Tokens.shift(primary, -0.17f), "Button.default.pressedBackground");
-        putColors(defaults, Tokens.blend(border, card, 0.35f), "ScrollBar.thumb");
+        putColors(defaults, Tokens.blend(border, muted, 0.28f), "ScrollBar.thumb", "SplitPaneDivider.gripColor");
         putColors(defaults, border, "ScrollBar.hoverThumbColor");
         putColors(defaults, color(dark, 0x1D8A68, 0x63CCAC), "Actions.Green");
         putColors(defaults, color(dark, 0xB97A16, 0xE7BA6A), "Actions.Yellow");

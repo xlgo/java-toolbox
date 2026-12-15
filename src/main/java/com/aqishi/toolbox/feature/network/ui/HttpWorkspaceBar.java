@@ -17,8 +17,8 @@ final class HttpWorkspaceBar extends JPanel implements AutoCloseable {
     private final HttpWorkspaceStore store;
     private final Supplier<Request> capture;
     private final Consumer<Request> apply;
-    private final JComboBox<Request> saved = new JComboBox<>();
-    private final JComboBox<String> environment = new JComboBox<>();
+    private final JComboBox<Request> saved = Fields.combo(new Request[0]);
+    private final JComboBox<String> environment = Fields.combo(new String[0]);
     private final JLabel status = Fields.caption("");
     private JButton loadButton, saveButton, environmentButton, unlockButton, moreButton;
     private JMenuItem deleteItem, historyItem;
@@ -26,11 +26,11 @@ final class HttpWorkspaceBar extends JPanel implements AutoCloseable {
     private final SecretStore.Listener listener = state -> SwingUtilities.invokeLater(this::refresh);
 
     HttpWorkspaceBar(SecretStore secrets, Supplier<Request> capture, Consumer<Request> apply) {
-        super(new BorderLayout(0, Tokens.SPACE_XS));
+        super(new BorderLayout());
         setOpaque(false);
+        setBorder(KitBorders.padding(
+                Tokens.SPACE_SM, Tokens.CARD_PADDING, Tokens.SPACE_SM, Tokens.CARD_PADDING));
         this.store = new HttpWorkspaceStore(secrets); this.capture = capture; this.apply = apply;
-        saved.setMinimumSize(new Dimension(100, Tokens.CONTROL_HEIGHT));
-        environment.setMinimumSize(new Dimension(100, Tokens.CONTROL_HEIGHT));
         saved.setToolTipText(I18n.get("ui.http.collectionHint"));
         loadButton = button("load", () -> { if (saved.getSelectedItem() instanceof Request r) apply.accept(r); });
         saveButton = button("save", this::save);
@@ -41,22 +41,26 @@ final class HttpWorkspaceBar extends JPanel implements AutoCloseable {
         moreButton.addActionListener(e -> menu.show(moreButton, 0, moreButton.getHeight()));
         environmentButton = button("environment", this::editEnvironment);
         unlockButton = button("unlock", this::unlock);
-        JPanel collection = selectorRow(I18n.get("ui.http.collection"), saved, loadButton, saveButton, moreButton);
-        JPanel environments = selectorRow(I18n.get("ui.http.environment"), environment, environmentButton, button("preview", this::preview));
+        FormGrid form = new FormGrid(Tokens.SPACE_SM, Tokens.SPACE_SM);
+        form.row(I18n.get("ui.http.collection"), saved,
+                new ActionBar().left(loadButton).left(saveButton).left(moreButton));
+        form.row(I18n.get("ui.http.environment"), environment,
+                new ActionBar().left(environmentButton).left(button("preview", this::preview)));
         JPanel footer = Layouts.box(Tokens.SPACE_SM, 0);
         status.setMinimumSize(new Dimension(80, Tokens.CONTROL_HEIGHT));
         footer.add(status, BorderLayout.CENTER); footer.add(unlockButton, BorderLayout.EAST);
-        add(Layouts.stack(Tokens.SPACE_XS, collection, environments), BorderLayout.CENTER);
-        add(footer, BorderLayout.SOUTH);
+        form.fullRow(footer);
+        add(form, BorderLayout.NORTH);
         saved.addActionListener(e -> updateActions());
         secrets.addListener(listener); refresh();
     }
-    private JPanel selectorRow(String text, JComboBox<?> combo, JButton... buttons) {
-        JLabel label = Fields.label(text); label.setLabelFor(combo);
-        JPanel row = Layouts.box(Tokens.SPACE_SM, 0);
-        row.add(label, BorderLayout.WEST); row.add(combo, BorderLayout.CENTER);
-        row.add(Layouts.wrapRow(Tokens.SPACE_XS, 0, buttons), BorderLayout.EAST);
-        return row;
+
+    /** Keep the selected environment visible while editing another request tab. */
+    void onEnvironmentChange(Consumer<String> listener) {
+        Runnable notify = () -> listener.accept(
+                environment.getSelectedIndex() > 0 ? (String) environment.getSelectedItem() : "");
+        environment.addActionListener(e -> notify.run());
+        notify.run();
     }
     private JMenuItem menuItem(String key, Runnable action) {
         JMenuItem item = new JMenuItem(I18n.get("http.workspace." + key));
@@ -76,9 +80,7 @@ final class HttpWorkspaceBar extends JPanel implements AutoCloseable {
         saveButton.setToolTipText(unlocked ? null : I18n.get("http.workspace.unlockRequired"));
     }
     private JButton button(String key, Runnable action) {
-        JButton button = Buttons.secondary(I18n.get("http.workspace." + key));
-        Dimension natural = button.getPreferredSize();
-        button.setPreferredSize(new Dimension(Math.max(84, natural.width + 8), natural.height));
+        JButton button = Buttons.snug(I18n.get("http.workspace." + key));
         button.addActionListener(e -> { try { action.run(); } catch (Exception error) { showError(error); } });
         return button;
     }

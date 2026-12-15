@@ -30,6 +30,8 @@ import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.util.Enumeration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -48,7 +50,13 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
     protected JTextPane compactPane;
     protected JButton prettyBtn;
     protected StatusStrip statusStrip;
-    protected String lastResult = "";
+    private JButton copy;
+    private String prettyResult = "";
+    private String compactResult = "";
+    private int revision;
+    private int prettyRevision = -1;
+    private int compactRevision = -1;
+    private final List<Runnable> labels = new ArrayList<>();
 
     private JPanel outputDeck;
     private CardLayout outputDeckLayout;
@@ -68,17 +76,23 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         super(descriptor);
     }
 
-    protected abstract String configTitle();
-
-    protected abstract String caption();
-
-    protected abstract String inputCardTitle();
-
     protected abstract String defaultInput();
 
     protected abstract String treeRootLabel();
 
-    protected abstract String parseErrorPrefix();
+    protected final String parseErrorPrefix() {
+        return I18n.get("codec.kit.format.error", treeRootLabel()) + " ";
+    }
+
+    protected final void localize(Runnable update) {
+        labels.add(update);
+        update.run();
+    }
+
+    @Override
+    public void onLocaleChanged() {
+        labels.forEach(Runnable::run);
+    }
 
     protected abstract void buildTree(String source) throws Exception;
 
@@ -101,11 +115,15 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         JPanel root = Layouts.page();
         statusStrip = new StatusStrip();
 
-        prettyBtn = Buttons.primary("美化", WorkbenchIcons.play());
-        JButton compact = Buttons.secondary("压缩");
-        JButton copy = Buttons.ghost(I18n.get("devtools.copy"), WorkbenchIcons.copy());
-        JButton clear = Buttons.ghost(I18n.get("devtools.clear"), WorkbenchIcons.clear());
-        returnBtn = Buttons.ghost("⬅");
+        labels.clear();
+        prettyResult = compactResult = "";
+        prettyRevision = compactRevision = -1;
+        prettyBtn = Buttons.primary("", WorkbenchIcons.play());
+        JButton compact = Buttons.secondary("");
+        copy = Buttons.ghost("", WorkbenchIcons.copy());
+        copy.setEnabled(false);
+        JButton clear = Buttons.ghost("", WorkbenchIcons.clear());
+        returnBtn = Buttons.ghost("");
         returnBtn.setVisible(false);
 
         returnBtn.addActionListener(e -> {
@@ -119,22 +137,21 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
             }
         });
 
-        ActionBar bar = new ActionBar();
-        bar.left(Fields.caption(caption()));
-        bar.right(returnBtn);
-        bar.right(clear);
-        bar.right(copy);
-        addExtraActions(bar);
-        bar.right(compact);
-        bar.right(prettyBtn);
-        Card config = Card.titled(configTitle());
-        config.setContent(bar);
-
         inputArea = Fields.area(8, 40);
         inputArea.setText(defaultInput());
+        inputArea.setCaretPosition(0);
         initialInput = inputArea.getText();
-        inputEditor = CodeEditor.wrap(inputArea, true)
+        inputEditor = CodeEditor.wrap(inputArea, true).withWrapControl()
                 .enableFileDrop(2_000_000, statusStrip::error);
+        inputArea.getDocument().addDocumentListener(new DocumentListener() {
+            @Override public void insertUpdate(DocumentEvent e) { edited(); }
+            @Override public void removeUpdate(DocumentEvent e) { edited(); }
+            @Override public void changedUpdate(DocumentEvent e) { edited(); }
+            private void edited() {
+                revision++;
+                copy.setEnabled(false);
+            }
+        });
 
         // Ctrl+Enter 快捷触发美化
         inputArea.getInputMap(JComponent.WHEN_FOCUSED).put(
@@ -174,66 +191,97 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         expandAllBtn.addActionListener(e -> expandAll(true));
         collapseAllBtn.addActionListener(e -> expandAll(false));
 
-        Card treeCard = Card.flush(I18n.get("codec.kit.treeView"));
-        treeCard.addHeaderAction(treeSearchField);
-        treeCard.addHeaderAction(expandAllBtn);
-        treeCard.addHeaderAction(collapseAllBtn);
-        treeCard.setContent(Fields.scroll(prettyTree));
+        treeSearchField.putClientProperty("JTextField.leadingIcon", WorkbenchIcons.search());
+        treeSearchField.putClientProperty("JTextField.showClearButton", true);
+        ActionBar search = toolsRow();
+        search.left(treeSearchField).right(expandAllBtn).right(collapseAllBtn);
+        JPanel treeView = Layouts.box();
+        treeView.add(search, BorderLayout.NORTH);
+        treeView.add(Fields.scroll(prettyTree), BorderLayout.CENTER);
 
         // 2. 美化源码文本卡片
         prettyOutputArea = Fields.output(8, 40);
-        CodeEditor prettyTextEditor = CodeEditor.wrap(prettyOutputArea, true);
-        Card prettyTextCard = Card.flush(I18n.get("codec.kit.prettyText"));
-        prettyTextCard.setContent(prettyTextEditor);
+        CodeEditor prettyTextEditor = CodeEditor.wrap(prettyOutputArea, true).withWrapControl();
 
         // 3. 压缩文本卡片
         compactPane = new JTextPane();
         compactPane.setEditable(false);
         compactPane.setFont(UIUtils.monoFont());
-        Card compactCard = Card.flush(I18n.get("codec.kit.compactView"));
-        compactCard.setContent(Fields.scroll(compactPane));
+        compactPane.setMargin(new Insets(Tokens.SPACE_SM, Tokens.SPACE_MD, Tokens.SPACE_SM, Tokens.SPACE_MD));
 
         outputDeckLayout = new CardLayout();
         outputDeck = new JPanel(outputDeckLayout);
         outputDeck.setOpaque(false);
-        outputDeck.add(treeCard, "TREE");
-        outputDeck.add(prettyTextCard, "TEXT");
-        outputDeck.add(compactCard, "COMPACT");
+        outputDeck.add(treeView, "TREE");
+        outputDeck.add(prettyTextEditor, "TEXT");
+        outputDeck.add(Fields.scroll(compactPane), "COMPACT");
 
-        treeModeBtn = Buttons.toggle(I18n.get("codec.kit.treeView"), true);
-        textModeBtn = Buttons.toggle(I18n.get("codec.kit.prettyText"), false);
-        compactModeBtn = Buttons.toggle(I18n.get("codec.kit.compactView"), false);
+        treeModeBtn = viewButton();
+        textModeBtn = viewButton();
+        compactModeBtn = viewButton();
         ButtonGroup viewGroup = new ButtonGroup();
         viewGroup.add(treeModeBtn);
         viewGroup.add(textModeBtn);
         viewGroup.add(compactModeBtn);
-        treeModeBtn.addActionListener(e -> selectOutputView(0));
-        textModeBtn.addActionListener(e -> selectOutputView(1));
-        compactModeBtn.addActionListener(e -> selectOutputView(2));
+        treeModeBtn.addActionListener(e -> showResult(0));
+        textModeBtn.addActionListener(e -> showResult(1));
+        compactModeBtn.addActionListener(e -> showResult(2));
 
-        JPanel outputPanel = Layouts.box(0, Tokens.SPACE_SM);
-        outputPanel.add(Layouts.wrapRow(treeModeBtn, textModeBtn, compactModeBtn), BorderLayout.NORTH);
+        ActionBar views = toolsRow();
+        views.left(treeModeBtn).left(textModeBtn).left(compactModeBtn).right(copy);
+        JPanel outputPanel = Layouts.box();
+        outputPanel.add(Layouts.stack(0, views, new Card.Hairline()), BorderLayout.NORTH);
         outputPanel.add(outputDeck, BorderLayout.CENTER);
+        Card outputCard = Card.plain().setFlush(true).setContent(outputPanel);
         selectOutputView(0);
 
-        Card inputCard = Card.flush(inputCardTitle());
-        inputCard.setContent(inputEditor);
-
-        root.add(config, BorderLayout.NORTH);
-        root.add(Layouts.splitHorizontal(inputCard, outputPanel, 0.48, 0.48), BorderLayout.CENTER);
+        Card inputCard = Card.flush("");
+        inputCard.addHeaderAction(clear).addHeaderAction(compact).addHeaderAction(prettyBtn);
+        ActionBar transforms = toolsRow();
+        addExtraActions(transforms);
+        inputCard.getContent().add(transforms, BorderLayout.NORTH);
+        inputCard.getContent().add(inputEditor, BorderLayout.CENTER);
+        inputCard.setMinimumSize(new Dimension(350, 176));
+        outputCard.setMinimumSize(new Dimension(350, 158));
+        localize(() -> {
+            String title = I18n.get("codec.kit.format.input", treeRootLabel());
+            inputCard.setTitle(title);
+            inputArea.getAccessibleContext().setAccessibleName(title);
+            prettyBtn.setText(I18n.get("codec.kit.format.pretty"));
+            prettyBtn.setToolTipText(prettyBtn.getText() + " (Ctrl+Enter)");
+            compact.setText(I18n.get("codec.kit.format.minify"));
+            copy.setText(I18n.get("devtools.copy"));
+            clear.setText(I18n.get("devtools.clear"));
+            treeModeBtn.setText(I18n.get("codec.kit.format.tree"));
+            textModeBtn.setText(I18n.get("codec.kit.format.source"));
+            compactModeBtn.setText(I18n.get("codec.kit.format.minified"));
+            expandAllBtn.setText(I18n.get("codec.kit.expandAll"));
+            collapseAllBtn.setText(I18n.get("codec.kit.collapseAll"));
+            String filter = I18n.get("codec.kit.searchTree");
+            treeSearchField.putClientProperty("JTextField.placeholderText", filter);
+            treeSearchField.getAccessibleContext().setAccessibleName(filter);
+            inputEditor.refreshLabels();
+            prettyTextEditor.refreshLabels();
+        });
+        root.add(returnBtn, BorderLayout.NORTH);
+        root.add(Layouts.adaptiveSplit(inputCard, outputCard, 750, 0.5, 0.52), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         prettyBtn.addActionListener(e -> runFormatAsync(false));
         compact.addActionListener(e -> runFormatAsync(true));
-        Buttons.bindCopy(copy, () -> lastResult, statusStrip);
+        Buttons.bindCopy(copy, this::visibleResult, statusStrip);
 
         clear.addActionListener(e -> {
+            formatGeneration++;
             cancelWorker();
             inputArea.setText("");
             inputEditor.clearErrorHighlight();
             prettyOutputArea.setText("");
             compactPane.setText("");
-            lastResult = "";
+            prettyResult = compactResult = "";
+            prettyRevision = compactRevision = -1;
+            copy.setEnabled(false);
+            treeSearchField.setText("");
             prettyTree.setModel(new DefaultTreeModel(new DefaultMutableTreeNode(treeRootLabel())));
             statusStrip.clear();
         });
@@ -241,6 +289,38 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         runFormatAsync(false);
         initialFormatGeneration = formatGeneration;
         return root;
+    }
+
+    private static ActionBar toolsRow() {
+        ActionBar row = new ActionBar();
+        row.setBorder(BorderFactory.createEmptyBorder(Tokens.SPACE_SM, Tokens.SPACE_MD,
+                Tokens.SPACE_SM, Tokens.SPACE_MD));
+        return row;
+    }
+
+    private static JToggleButton viewButton() {
+        JToggleButton button = new JToggleButton();
+        button.setFont(Tokens.fontBodyStrong());
+        button.putClientProperty("JButton.buttonType", "tab");
+        button.putClientProperty("JComponent.minimumWidth", 0);
+        button.setMargin(new Insets(2, Tokens.SPACE_SM, 2, Tokens.SPACE_SM));
+        return button;
+    }
+
+    private String visibleResult() {
+        return selectedOutputIndex == 2 ? compactResult : prettyResult;
+    }
+
+    private void showResult(int index) {
+        // 已缓存的视图也要终止上次切换，防止较慢的转换完成后抢回焦点。
+        if (formatWorker != null) {
+            formatGeneration++;
+            cancelWorker();
+        }
+        selectOutputView(index);
+        if (revision != (index == 2 ? compactRevision : prettyRevision)) {
+            runFormatAsync(index == 2);
+        }
     }
 
     protected final void runFormatAsync(boolean compactTarget) {
@@ -251,6 +331,7 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         inputEditor.clearErrorHighlight();
         cancelWorker();
         int gen = ++formatGeneration;
+        int sourceRevision = revision;
 
         SwingWorker<FormatOutcome, Void> worker = new SwingWorker<>() {
             @Override
@@ -262,17 +343,21 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
 
             @Override
             protected void done() {
-                if (isCancelled() || gen != formatGeneration) {
+                if (isCancelled() || gen != formatGeneration || revision != sourceRevision) {
                     return;
                 }
+                formatWorker = null;
                 try {
                     FormatOutcome outcome = get();
-                    lastResult = outcome.formatted;
                     if (compactTarget) {
+                        compactResult = outcome.formatted;
+                        compactRevision = sourceRevision;
                         compactPane.setText(outcome.formatted);
                         compactPane.setCaretPosition(0);
                         selectOutputView(2);
                     } else {
+                        prettyResult = outcome.formatted;
+                        prettyRevision = sourceRevision;
                         prettyOutputArea.setText(outcome.formatted);
                         prettyOutputArea.setCaretPosition(0);
                         if (outcome.treeRoot != null) {
@@ -281,9 +366,7 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
                         } else {
                             buildTree(source);
                         }
-                        if (selectedOutputIndex == 2) {
-                            selectOutputView(0);
-                        }
+                        selectOutputView(selectedOutputIndex == 1 ? 1 : 0);
                         onFormattingSucceeded(outcome.formatted);
                     }
                     statusStrip.clear();
@@ -309,6 +392,7 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
             default -> "TREE";
         };
         outputDeckLayout.show(outputDeck, key);
+        copy.setEnabled(!visibleResult().isEmpty() && revision == (idx == 2 ? compactRevision : prettyRevision));
         if (treeModeBtn != null) treeModeBtn.setSelected(idx == 0);
         if (textModeBtn != null) textModeBtn.setSelected(idx == 1);
         if (compactModeBtn != null) compactModeBtn.setSelected(idx == 2);
@@ -382,7 +466,7 @@ public abstract class AbstractTreeFormatPanel extends ToolPanel implements Manag
         if (sourceToolId != null && sourceToolName != null) {
             this.returnToolId = sourceToolId;
             if (returnBtn != null) {
-                returnBtn.setText("⬅ " + sourceToolName);
+                returnBtn.setText(I18n.get("codec.kit.format.back", sourceToolName));
                 returnBtn.setVisible(true);
             }
         }

@@ -130,6 +130,41 @@ class MainFrameStructureTest {
     }
 
     @Test
+    void formatActionsStayInViewAcrossResizesAndSidebarToggles() throws Exception {
+        try (WorkbenchFixture fixture = new WorkbenchFixture("en_US")) {
+            MainFrame frame = fixture.frame;
+            for (Dimension size : new Dimension[]{new Dimension(820, 520), new Dimension(1280, 800)}) {
+                SwingUtilities.invokeAndWait(() -> {
+                    frame.setSize(size);
+                    frame.validate();
+                });
+                SwingUtilities.invokeAndWait(() -> {
+                    frame.validate();
+                    JComponent page = frame.findTool("json.format").getView();
+                    for (String key : new String[]{"codec.kit.format.pretty", "codec.kit.format.minify",
+                            "codec.kit.json.generate", "devtools.clear", "devtools.copy"}) {
+                        JButton action = find(page, JButton.class, button -> I18n.get(key).equals(button.getText()));
+                        assertNotNull(action, key);
+                        assertWithinContent(frame, action);
+                        assertEquals(action.getPreferredSize().width, action.getWidth(), key);
+                    }
+                    JButton favorite = named(frame, "workbench.favorite", JButton.class);
+                    assertWithinContent(frame, favorite);
+                    favorite.doClick(0);
+                    assertTrue(QuickOpenService.getInstance().isFavorite("json.format"));
+                    favorite.doClick(0);
+                    assertFalse(QuickOpenService.getInstance().isFavorite("json.format"));
+                    Action toggle = frame.getRootPane().getActionMap().get("nav.toggleSidebar");
+                    toggle.actionPerformed(null);
+                    assertFalse(find(frame.getContentPane(), ToolSidebar.class).isVisible());
+                    toggle.actionPerformed(null);
+                    assertTrue(find(frame.getContentPane(), ToolSidebar.class).isVisible());
+                });
+            }
+        }
+    }
+
+    @Test
     void preservesLazyViewsEditorStateAndSelectionAcrossChromeChanges() throws Exception {
         try (WorkbenchFixture fixture = new WorkbenchFixture("zh_CN")) {
             SwingUtilities.invokeAndWait(() -> {

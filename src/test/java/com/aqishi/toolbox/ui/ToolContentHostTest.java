@@ -73,6 +73,32 @@ class ToolContentHostTest {
     }
 
     @Test
+    void onlyTheActivePageCanRequestVerticalScrolling() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            ToolPanel form = tool("tall", new AtomicInteger());
+            ToolPanel simple = tool("short", new AtomicInteger());
+            form.getView().setMinimumSize(new java.awt.Dimension(1500, 545));
+            simple.getView().setMinimumSize(new java.awt.Dimension(320, 200));
+            ToolContentHost host = new ToolContentHost(List.of(form, simple));
+            JScrollPane pages = new JScrollPane(host);
+            pages.setSize(500, 360);
+            host.showTool("tall");
+            pages.doLayout();
+            pages.getViewport().doLayout();
+            assertTrue(pages.getVerticalScrollBar().isVisible());
+            assertFalse(pages.getHorizontalScrollBar().isVisible());
+            assertEquals(545, host.getHeight());
+            pages.getViewport().setViewPosition(new java.awt.Point(0, 100));
+            host.showTool("short");
+            pages.doLayout();
+            pages.getViewport().doLayout();
+            assertEquals(0, pages.getViewport().getViewPosition().y);
+            assertFalse(pages.getVerticalScrollBar().isVisible());
+            assertEquals(pages.getViewport().getSize(), host.getSize());
+        });
+    }
+
+    @Test
     void ignoresUnknownToolWithoutChangingMountedViews() {
         ToolContentHost host = new ToolContentHost(
                 Arrays.asList(tool("known", new AtomicInteger())));

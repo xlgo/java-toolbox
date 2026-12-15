@@ -2,10 +2,10 @@ package com.aqishi.toolbox.ui.kit;
 
 import javax.swing.BorderFactory;
 import javax.swing.Icon;
+import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
-import javax.swing.SwingUtilities;
 import javax.swing.border.EmptyBorder;
 import com.aqishi.toolbox.util.I18n;
 import java.awt.BasicStroke;
@@ -41,13 +41,11 @@ import java.util.function.Consumer;
  */
 public class Card extends JPanel {
 
-    private JPanel header;
+    private ActionBar header;
     private JLabel titleLabel;
     private JLabel subtitleLabel;
     private JPanel titleBox;
-    private JPanel rightBox;
-    private JPanel statusBox;
-    private JPanel actionBox;
+    private int statusCount;
     private JPanel footer;
     private final JPanel content = new JPanel(new BorderLayout());
     private boolean flush;
@@ -55,7 +53,7 @@ public class Card extends JPanel {
     // 折叠支持
     private boolean collapsible = false;
     private boolean collapsed = false;
-    private JLabel collapseIndicator;
+    private JButton collapseIndicator;
     private Hairline headerHairline;
     private JPanel headerWrapper;
     private List<Consumer<Boolean>> collapseListeners;
@@ -109,18 +107,22 @@ public class Card extends JPanel {
     }
 
     private void buildHeader(String title, String subtitle) {
-        header = new JPanel(new BorderLayout(Tokens.SPACE_SM, 0));
-        header.setOpaque(false);
+        header = new ActionBar();
 
         titleLabel = new JLabel(title);
+        titleLabel.setToolTipText(title);
         titleLabel.setFont(Tokens.fontSectionTitle());
         titleLabel.setForeground(Tokens.foreground());
 
-        collapseIndicator = new JLabel(new ChevronIcon(true, 14));
+        collapseIndicator = Buttons.compact("", new ChevronIcon(true, 14));
+        Dimension indicatorSize = new Dimension(Tokens.SPACE_XL, Tokens.SPACE_XL);
+        collapseIndicator.setPreferredSize(indicatorSize);
+        collapseIndicator.setMinimumSize(indicatorSize);
+        collapseIndicator.addActionListener(e -> toggleCollapsed());
         collapseIndicator.setVisible(false);
-        collapseIndicator.setBorder(new EmptyBorder(0, 0, 0, Tokens.SPACE_XS));
 
         titleBox = new JPanel();
+        titleBox.setBorder(new EmptyBorder(0, 0, 0, Tokens.SPACE_XS));
         titleBox.setOpaque(false);
         titleBox.setLayout(new javax.swing.BoxLayout(titleBox, javax.swing.BoxLayout.Y_AXIS));
         titleLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -128,6 +130,7 @@ public class Card extends JPanel {
 
         if (subtitle != null && !subtitle.isEmpty()) {
             subtitleLabel = new JLabel(subtitle);
+            subtitleLabel.setToolTipText(subtitle);
             subtitleLabel.setFont(Tokens.fontCaption());
             subtitleLabel.setForeground(Tokens.mutedForeground());
             subtitleLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
@@ -135,35 +138,17 @@ public class Card extends JPanel {
             titleBox.add(subtitleLabel);
         }
 
-        // 用 BoxLayout 而不是 FlowLayout：动作多于两三个时，窄窗口下不会把标题挤没或换行
-        statusBox = new JPanel();
-        statusBox.setLayout(new javax.swing.BoxLayout(statusBox, javax.swing.BoxLayout.X_AXIS));
-        statusBox.setOpaque(false);
-        statusBox.setVisible(false);
-
-        actionBox = new JPanel();
-        actionBox.setLayout(new javax.swing.BoxLayout(actionBox, javax.swing.BoxLayout.X_AXIS));
-        actionBox.setOpaque(false);
-        actionBox.setVisible(false);
-
-        rightBox = new JPanel();
-        rightBox.setLayout(new javax.swing.BoxLayout(rightBox, javax.swing.BoxLayout.X_AXIS));
-        rightBox.setOpaque(false);
-        rightBox.add(statusBox);
-        rightBox.add(actionBox);
-
         JPanel leftBox = new JPanel(new BorderLayout(Tokens.SPACE_XS, 0));
         leftBox.setOpaque(false);
         leftBox.add(collapseIndicator, BorderLayout.WEST);
         leftBox.add(titleBox, BorderLayout.CENTER);
 
-        header.add(leftBox, BorderLayout.CENTER);
-        header.add(rightBox, BorderLayout.EAST);
+        header.heading(leftBox);
 
         headerWrapper = new JPanel(new BorderLayout());
         headerWrapper.setOpaque(false);
         headerWrapper.setBorder(new EmptyBorder(
-                Tokens.SPACE_MD, Tokens.CARD_PADDING, Tokens.SPACE_SM + 2, Tokens.CARD_PADDING));
+                Tokens.SPACE_SM, Tokens.CARD_PADDING, Tokens.SPACE_SM, Tokens.CARD_PADDING));
         headerWrapper.add(header, BorderLayout.CENTER);
 
         headerHairline = new Hairline();
@@ -184,10 +169,7 @@ public class Card extends JPanel {
         java.awt.event.MouseAdapter clickAdapter = new java.awt.event.MouseAdapter() {
             @Override
             public void mouseClicked(java.awt.event.MouseEvent e) {
-                if (!collapsible) return;
-                if (actionBox != null && SwingUtilities.isDescendingFrom(e.getComponent(), actionBox)) {
-                    return;
-                }
+                if (!collapsible || !javax.swing.SwingUtilities.isLeftMouseButton(e)) return;
                 toggleCollapsed();
             }
         };
@@ -195,7 +177,7 @@ public class Card extends JPanel {
         leftBox.addMouseListener(clickAdapter);
         titleBox.addMouseListener(clickAdapter);
         titleLabel.addMouseListener(clickAdapter);
-        collapseIndicator.addMouseListener(clickAdapter);
+        if (subtitleLabel != null) subtitleLabel.addMouseListener(clickAdapter);
     }
 
     private void applyContentPadding() {
@@ -232,20 +214,10 @@ public class Card extends JPanel {
      * <p>按调用顺序从左到右排列，所以**主操作最后添加**才会落在最右侧。</p>
      */
     public Card addHeaderAction(Component component) {
-        if (actionBox == null) {
+        if (header == null) {
             throw new IllegalStateException("card has no header");
         }
-        if (actionBox.getComponentCount() > 0) {
-            actionBox.add(javax.swing.Box.createHorizontalStrut(Tokens.SPACE_SM));
-        }
-        // 只钉住按钮这类固定宽度控件；标签文本会变（例如连接状态），钉死会让它永远保持添加时的宽度
-        if (component instanceof javax.swing.AbstractButton) {
-            JComponent target = (JComponent) component;
-            Dimension preferred = target.getPreferredSize();
-            target.setMaximumSize(new Dimension(preferred.width, Integer.MAX_VALUE));
-        }
-        actionBox.add(component);
-        actionBox.setVisible(true);
+        header.right(component);
         return this;
     }
 
@@ -253,16 +225,10 @@ public class Card extends JPanel {
      * 在标题栏动作区左侧挂载状态胶囊徽章（卡片折叠时依然可见）。
      */
     public Card addHeaderStatus(Component component) {
-        if (statusBox == null) {
+        if (header == null) {
             throw new IllegalStateException("card has no header");
         }
-        if (statusBox.getComponentCount() > 0) {
-            statusBox.add(javax.swing.Box.createHorizontalStrut(Tokens.SPACE_SM));
-        } else {
-            statusBox.setBorder(new EmptyBorder(0, 0, 0, Tokens.SPACE_SM));
-        }
-        statusBox.add(component);
-        statusBox.setVisible(true);
+        header.insertStatus(component, statusCount++);
         return this;
     }
 
@@ -295,6 +261,8 @@ public class Card extends JPanel {
     public void setTitle(String title) {
         if (titleLabel != null) {
             titleLabel.setText(title);
+            titleLabel.setToolTipText(title);
+            updateCursorAndTooltip();
         }
     }
 
@@ -302,6 +270,7 @@ public class Card extends JPanel {
     public void setSubtitle(String subtitle) {
         if (subtitleLabel != null) {
             subtitleLabel.setText(subtitle);
+            subtitleLabel.setToolTipText(subtitle);
         }
     }
 
@@ -398,8 +367,11 @@ public class Card extends JPanel {
             if (collapseIndicator != null) collapseIndicator.setCursor(cursor);
 
             String tip = collapsible ? (collapsed ? I18n.get("card.expand") : I18n.get("card.collapse")) : null;
-            if (collapseIndicator != null) collapseIndicator.setToolTipText(tip);
-            if (titleLabel != null) titleLabel.setToolTipText(tip);
+            if (collapseIndicator != null) {
+                collapseIndicator.setToolTipText(tip);
+                collapseIndicator.getAccessibleContext().setAccessibleName(
+                        collapsible ? tip + " " + titleLabel.getText() : null);
+            }
         }
     }
 
@@ -471,6 +443,8 @@ public class Card extends JPanel {
 
     /** 卡片内部使用的 1px 细线 */
     public static final class Hairline extends JComponent {
+        @Override public Dimension getMinimumSize() { return getPreferredSize(); }
+
         @Override
         public Dimension getPreferredSize() {
             return new Dimension(1, 1);

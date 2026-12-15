@@ -4,10 +4,12 @@ import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.feature.security.domain.SM3Utils;
 import com.aqishi.toolbox.ui.ToolPanel;
 import com.aqishi.toolbox.ui.WorkbenchIcons;
+import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
+import com.aqishi.toolbox.ui.kit.FormGrid;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tables;
@@ -34,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.Consumer;
 
 /**
  * 摘要、HMAC 与 Base64 编解码工作台：
@@ -64,66 +67,53 @@ public class CryptoPanel extends ToolPanel {
         JPanel root = Layouts.page();
         statusStrip = new StatusStrip();
 
-        inputArea = Fields.area(6, 45);
-        outputArea = Fields.output(6, 45);
+        inputArea = Fields.area(2, 45);
+        outputArea = Fields.output(2, 45);
+        inputArea.getAccessibleContext().setAccessibleName(I18n.get("devtools.input"));
+        outputArea.getAccessibleContext().setAccessibleName(I18n.get("devtools.output"));
 
-        charsetCombo = Fields.combo(new String[]{"UTF-8", "GBK", "ISO-8859-1"}, 96);
+        charsetCombo = Fields.combo(new String[]{"UTF-8", "GBK", "ISO-8859-1"}, 120);
         uppercaseHexCheck = Fields.check(I18n.get("security.crypto.uppercaseHex"), false);
         urlSafeCheck = Fields.check(I18n.get("security.crypto.urlSafeBase64"), false);
         hmacKeyField = Fields.mono("");
-        hmacKeyField.setPreferredSize(new Dimension(180, Tokens.CONTROL_HEIGHT));
         hmacKeyField.setToolTipText(I18n.get("security.crypto.hmacKeyTip"));
 
         JButton md5Btn = Buttons.primary("MD5");
-        JButton sha1Btn = Buttons.secondary("SHA-1");
-        JButton sha256Btn = Buttons.secondary("SHA-256");
-        JButton sha512Btn = Buttons.secondary("SHA-512");
-        JButton sm3Btn = Buttons.secondary("SM3");
+        JButton sha1Btn = Buttons.snug("SHA-1");
+        JButton sha256Btn = Buttons.snug("SHA-256");
+        JButton sha512Btn = Buttons.snug("SHA-512");
+        JButton sm3Btn = Buttons.snug("SM3");
         JButton hmacBtn = Buttons.secondary("HmacSHA256");
-        JButton b64EncBtn = Buttons.secondary("Base64+");
-        JButton b64DecBtn = Buttons.secondary("Base64-");
+        JButton b64EncBtn = Buttons.snug("Base64+");
+        JButton b64DecBtn = Buttons.snug("Base64-");
         JButton swapBtn = Buttons.snug(I18n.get("security.crypto.swap"), WorkbenchIcons.swap());
         swapBtn.setToolTipText(I18n.get("security.crypto.swapTip"));
         JButton clearBtn = Buttons.ghost(I18n.get("devtools.clear"), WorkbenchIcons.clear());
 
-        // 选项行与操作按钮区统一包裹，窄窗口自动换行不裁切
-        JPanel optionsRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS);
-        optionsRow.add(Fields.label(I18n.get("security.crypto.charset")));
-        optionsRow.add(charsetCombo);
-        optionsRow.add(uppercaseHexCheck);
-        optionsRow.add(urlSafeCheck);
-        optionsRow.add(Fields.label(I18n.get("security.crypto.hmacKey")));
-        optionsRow.add(hmacKeyField);
+        // 参数与操作独立于可拖动的编辑区，折行后也不会侵占输入框。
+        ActionBar encoding = new ActionBar()
+                .left(FormGrid.inline(I18n.get("security.crypto.charset"), charsetCombo))
+                .left(b64EncBtn).left(b64DecBtn).left(urlSafeCheck);
+        ActionBar digest = new ActionBar().left(md5Btn).left(sha1Btn).left(sha256Btn)
+                .left(sha512Btn).left(sm3Btn).left(uppercaseHexCheck);
+        FormGrid controls = new FormGrid();
+        controls.fullRow(Layouts.wrapRow(Tokens.SPACE_XL, Tokens.SPACE_SM, encoding, digest));
+        controls.row(I18n.get("security.crypto.hmacKey"), hmacKeyField, hmacBtn);
+        root.add(Card.plain().setContent(controls), BorderLayout.NORTH);
 
-        JPanel actionRow = Layouts.wrapRow(Tokens.SPACE_SM, Tokens.SPACE_XS);
-        actionRow.add(md5Btn);
-        actionRow.add(sha1Btn);
-        actionRow.add(sha256Btn);
-        actionRow.add(sha512Btn);
-        actionRow.add(sm3Btn);
-        actionRow.add(hmacBtn);
-        actionRow.add(b64EncBtn);
-        actionRow.add(b64DecBtn);
-        actionRow.add(clearBtn);
-
-        JPanel inputControls = Layouts.stack(Tokens.SPACE_XS, optionsRow, actionRow);
         CodeEditor inputEditor = CodeEditor.wrap(inputArea, true)
                 .enableFileDrop(2_000_000, statusStrip::error);
-
+        inputEditor.getScrollPane().setMinimumSize(new Dimension(0, Tokens.CONTROL_HEIGHT * 2));
         Card inputCard = Card.flush(I18n.get("devtools.input"));
-        JPanel inputBody = Layouts.box(0, Tokens.SPACE_SM);
-        inputBody.add(inputEditor, BorderLayout.CENTER);
-        inputBody.add(inputControls, BorderLayout.SOUTH);
-        inputCard.setContent(inputBody);
+        inputCard.addHeaderAction(clearBtn);
+        inputCard.setContent(inputEditor);
 
-        // 下半区页签：1) 单项输出结果 2) 实时全摘要对比表
         CodeEditor outputEditor = CodeEditor.wrap(outputArea, false);
-        Card outputCard = Card.flush(I18n.get("devtools.output"));
+        outputEditor.getScrollPane().setMinimumSize(new Dimension(0, Tokens.CONTROL_HEIGHT * 2));
         JButton copyOutBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
         Buttons.bindCopy(copyOutBtn, outputArea::getText, statusStrip);
-        outputCard.addHeaderAction(swapBtn);
-        outputCard.addHeaderAction(copyOutBtn);
-        outputCard.setContent(outputEditor);
+        copyOutBtn.setEnabled(false);
+        swapBtn.setEnabled(false);
 
         liveModel = new DefaultTableModel(
                 new String[]{I18n.get("security.crypto.colAlg"), I18n.get("security.crypto.colDigest")}, 0) {
@@ -147,16 +137,29 @@ public class CryptoPanel extends ToolPanel {
         });
 
         JButton copyLiveBtn = Buttons.snug(I18n.get("security.crypto.copyDigest"), WorkbenchIcons.copy());
+        copyLiveBtn.setEnabled(false);
+        copyLiveBtn.setVisible(false);
+        liveModel.addTableModelListener(e -> copyLiveBtn.setEnabled(liveModel.getRowCount() > 0));
         copyLiveBtn.addActionListener(e -> copySelectedLiveRow());
-        Card liveCard = Card.flush(I18n.get("security.crypto.liveTableTitle"));
-        liveCard.addHeaderAction(copyLiveBtn);
-        liveCard.setContent(Tables.wrap(liveTable));
-
-        JTabbedPane resultTabs = new JTabbedPane();
-        resultTabs.addTab(I18n.get("devtools.output"), outputCard);
-        resultTabs.addTab(I18n.get("security.crypto.liveTableTitle"), liveCard);
-
-        root.add(Layouts.splitVertical(inputCard, resultTabs, 0.44), BorderLayout.CENTER);
+        CardLayout resultLayout = new CardLayout();
+        JPanel results = new JPanel(resultLayout);
+        results.add(outputEditor, "output");
+        results.add(Tables.wrap(liveTable), "live");
+        JToggleButton compare = Buttons.toggle(I18n.get("security.crypto.liveTableTitle"), false);
+        compare.addItemListener(e -> {
+            boolean live = compare.isSelected();
+            resultLayout.show(results, live ? "live" : "output");
+            swapBtn.setVisible(!live);
+            copyOutBtn.setVisible(!live);
+            copyLiveBtn.setVisible(live);
+        });
+        Card outputCard = Card.flush(I18n.get("devtools.output"));
+        outputCard.addHeaderAction(compare);
+        outputCard.addHeaderAction(swapBtn);
+        outputCard.addHeaderAction(copyOutBtn);
+        outputCard.addHeaderAction(copyLiveBtn);
+        outputCard.setContent(results);
+        root.add(Layouts.adaptiveSplit(inputCard, outputCard, 840, 0.45, 0.55), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         liveDebouncer = new Timers.Debouncer(120, this::refreshLiveTable);
@@ -170,20 +173,26 @@ public class CryptoPanel extends ToolPanel {
         charsetCombo.addActionListener(e -> refreshLiveTable());
         uppercaseHexCheck.addActionListener(e -> refreshLiveTable());
 
-        md5Btn.addActionListener(e -> computeSingle("MD5", resultTabs));
-        sha1Btn.addActionListener(e -> computeSingle("SHA-1", resultTabs));
-        sha256Btn.addActionListener(e -> computeSingle("SHA-256", resultTabs));
-        sha512Btn.addActionListener(e -> computeSingle("SHA-512", resultTabs));
-        sm3Btn.addActionListener(e -> computeSingle("SM3", resultTabs));
-        hmacBtn.addActionListener(e -> computeHmac("HmacSHA256", resultTabs));
+        Consumer<String> showOutput = value -> {
+            outputArea.setText(value);
+            outputArea.setCaretPosition(0);
+            compare.setSelected(false);
+            copyOutBtn.setEnabled(!value.isEmpty());
+            swapBtn.setEnabled(!value.isEmpty());
+        };
+        md5Btn.addActionListener(e -> computeSingle("MD5", showOutput));
+        sha1Btn.addActionListener(e -> computeSingle("SHA-1", showOutput));
+        sha256Btn.addActionListener(e -> computeSingle("SHA-256", showOutput));
+        sha512Btn.addActionListener(e -> computeSingle("SHA-512", showOutput));
+        sm3Btn.addActionListener(e -> computeSingle("SM3", showOutput));
+        hmacBtn.addActionListener(e -> computeHmac("HmacSHA256", showOutput));
 
         b64EncBtn.addActionListener(e -> {
             byte[] bytes = inputArea.getText().getBytes(selectedCharset());
             Base64.Encoder encoder = urlSafeCheck.isSelected()
                     ? Base64.getUrlEncoder().withoutPadding()
                     : Base64.getEncoder();
-            outputArea.setText(encoder.encodeToString(bytes));
-            resultTabs.setSelectedIndex(0);
+            showOutput.accept(encoder.encodeToString(bytes));
             statusStrip.success("Base64");
         });
 
@@ -197,8 +206,7 @@ public class CryptoPanel extends ToolPanel {
                 byte[] decoded = (urlSafeCheck.isSelected() || raw.indexOf('-') >= 0 || raw.indexOf('_') >= 0)
                         ? Base64.getUrlDecoder().decode(raw)
                         : Base64.getDecoder().decode(raw);
-                outputArea.setText(new String(decoded, selectedCharset()));
-                resultTabs.setSelectedIndex(0);
+                showOutput.accept(new String(decoded, selectedCharset()));
                 statusStrip.success("Base64");
             } catch (Exception ex) {
                 statusStrip.error(Errors.describeRoot(ex));
@@ -210,35 +218,36 @@ public class CryptoPanel extends ToolPanel {
             if (!out.isEmpty()) {
                 inputArea.setText(out);
                 inputArea.setCaretPosition(0);
+                inputArea.requestFocusInWindow();
             }
         });
 
         clearBtn.addActionListener(e -> {
             inputArea.setText("");
-            outputArea.setText("");
+            showOutput.accept("");
             liveModel.setRowCount(0);
             statusStrip.clear();
+            inputArea.requestFocusInWindow();
         });
 
         return root;
     }
 
-    private void computeSingle(String algorithm, JTabbedPane resultTabs) {
+    private void computeSingle(String algorithm, Consumer<String> showOutput) {
         String text = inputArea.getText();
         if (text.isEmpty()) {
             statusStrip.warn(I18n.get("devtools.input"));
             return;
         }
         try {
-            outputArea.setText(digestValue(text.getBytes(selectedCharset()), algorithm));
-            resultTabs.setSelectedIndex(0);
+            showOutput.accept(digestValue(text.getBytes(selectedCharset()), algorithm));
             statusStrip.success(algorithm);
         } catch (Exception ex) {
             statusStrip.error(Errors.describeRoot(ex));
         }
     }
 
-    private void computeHmac(String hmacAlgo, JTabbedPane resultTabs) {
+    private void computeHmac(String hmacAlgo, Consumer<String> showOutput) {
         String text = inputArea.getText();
         if (text.isEmpty()) {
             statusStrip.warn(I18n.get("devtools.input"));
@@ -247,12 +256,12 @@ public class CryptoPanel extends ToolPanel {
         String secret = hmacKeyField.getText();
         if (secret.isEmpty()) {
             statusStrip.warn(I18n.get("security.crypto.hmacKeyTip"));
+            hmacKeyField.requestFocusInWindow();
             return;
         }
         try {
             String mac = hmacValue(text.getBytes(selectedCharset()), secret.getBytes(StandardCharsets.UTF_8), hmacAlgo);
-            outputArea.setText(mac);
-            resultTabs.setSelectedIndex(0);
+            showOutput.accept(mac);
             statusStrip.success(hmacAlgo);
         } catch (Exception ex) {
             statusStrip.error(Errors.describeRoot(ex));

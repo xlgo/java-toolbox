@@ -1,82 +1,148 @@
 package com.aqishi.toolbox.ui.kit;
 
 import javax.swing.Box;
-import javax.swing.BoxLayout;
 import javax.swing.JPanel;
+import javax.swing.JTextField;
 import java.awt.Component;
 import java.awt.Dimension;
+import java.awt.Insets;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
- * 一行操作条：左侧放说明或过滤控件，右侧放按钮。
- *
- * <p>用 {@code BoxLayout} 而不是 {@code FlowLayout}，这样窗口变窄时右侧按钮不会换行到下一行，
- * 而是由中间的弹性空间先被压缩。</p>
+ * 工具条及卡片标题行。输入框优先伸缩，按钮按当前文案取宽度。
+ * 放不下一行时先将整组操作移到下一行，再按控件边界折行。
  */
 public class ActionBar extends JPanel {
 
-    private final Component glue = Box.createHorizontalGlue();
-    private boolean glueAdded;
+    private int firstRight = -1;
+    private Component heading;
 
     public ActionBar() {
+        super(null);
         setOpaque(false);
-        setLayout(new BoxLayout(this, BoxLayout.X_AXIS));
     }
 
-    /** 左侧添加控件 */
     public ActionBar left(Component component) {
-        if (glueAdded) {
-            throw new IllegalStateException("left() must be called before right()");
-        }
-        if (getComponentCount() > 0) {
-            add(Box.createHorizontalStrut(Tokens.SPACE_SM));
-        }
-        add(cap(component));
+        if (firstRight >= 0) throw new IllegalStateException("left() must be called before right()");
+        add(component);
         return this;
     }
 
-    /** 右侧添加控件，按调用顺序从左到右排列 */
     public ActionBar right(Component component) {
-        if (!glueAdded) {
-            add(glue);
-            // 左右两组之间保底留一段间距，窄窗口下 glue 被压到 0 时文字才不会贴在一起
-            add(Box.createHorizontalStrut(Tokens.SPACE_MD));
-            glueAdded = true;
-        } else {
-            add(Box.createHorizontalStrut(Tokens.SPACE_SM));
-        }
-        add(cap(component));
+        if (firstRight < 0) firstRight = getComponentCount();
+        add(component);
         return this;
     }
 
-    /**
-     * 把子组件的最大宽度收到首选宽度。
-     *
-     * <p>{@code JComboBox}、{@code JTextField} 的默认最大宽度是无限大，直接放进
-     * {@code BoxLayout} 会被拉成几倍宽，{@code Fields.combo(items, width)} 指定的宽度就失效了。
-     * 文本输入框是例外：它本来就该吃掉多余空间。</p>
-     */
-    private static Component cap(Component component) {
-        if (component instanceof javax.swing.text.JTextComponent
-                || component instanceof javax.swing.JLabel) {
-            return component;
-        }
-        if (component instanceof javax.swing.JComponent) {
-            javax.swing.JComponent target = (javax.swing.JComponent) component;
-            Dimension preferred = target.getPreferredSize();
-            target.setMaximumSize(new Dimension(preferred.width, Integer.MAX_VALUE));
-        }
-        return component;
-    }
-
-    /** 插入一段固定间隔 */
     public ActionBar gap(int width) {
         add(Box.createHorizontalStrut(width));
         return this;
     }
 
+    void heading(Component component) {
+        heading = component;
+        left(component);
+    }
+
+    void insertStatus(Component component, int index) {
+        if (firstRight < 0) firstRight = getComponentCount();
+        add(component, firstRight + index);
+    }
+
+    @Override
+    public void setBounds(int x, int y, int width, int height) {
+        boolean changed = width != getWidth();
+        super.setBounds(x, y, width, height);
+        if (changed && width > 0 && getPreferredSize().height != height) {
+            javax.swing.SwingUtilities.invokeLater(this::revalidate);
+        }
+    }
+
+    @Override
+    public Dimension getPreferredSize() {
+        return isPreferredSizeSet() ? super.getPreferredSize() : arrange(false, false);
+    }
+
+    @Override
+    public Dimension getMinimumSize() {
+        return isMinimumSizeSet() ? super.getMinimumSize() : arrange(false, true);
+    }
+
     @Override
     public Dimension getMaximumSize() {
-        Dimension preferred = getPreferredSize();
-        return new Dimension(Integer.MAX_VALUE, preferred.height);
+        return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+    }
+
+    @Override
+    public void doLayout() {
+        arrange(true, false);
+    }
+
+    private record Item(Component control, boolean right, int width, int height, int minimum) {}
+
+    private Dimension arrange(boolean place, boolean minimumSize) {
+        Insets pad = getInsets();
+        int available = getWidth() <= 0 ? Integer.MAX_VALUE : Math.max(1, getWidth() - pad.left - pad.right);
+        List<Item> items = new ArrayList<>();
+        int natural = 0, widest = 0, rightWidth = 0;
+        for (int i = 0; i < getComponentCount(); i++) {
+            Component child = getComponent(i);
+            if (!child.isVisible()) continue;
+            Dimension size = child.getPreferredSize();
+            boolean right = firstRight >= 0 && i >= firstRight;
+            int min = size.width;
+            if (child == heading) min = Math.min(min, 84);
+            if (child instanceof JTextField) min = Math.min(min, Math.max(96, child.getMinimumSize().width));
+            items.add(new Item(child, right, size.width, size.height, Math.min(min, available)));
+            natural += size.width + Tokens.SPACE_SM;
+            widest = Math.max(widest, min);
+            if (right) rightWidth += min + Tokens.SPACE_SM;
+        }
+        int y = pad.top;
+        for (int start = 0; start < items.size();) {
+            int end = start, used = 0, height = 0;
+            while (end < items.size()) {
+                Item next = items.get(end);
+                int gap = end == start ? 0 : Tokens.SPACE_SM;
+                if (end > start && (used + gap + next.minimum > available ||
+                        (next.right && !items.get(end - 1).right && used + rightWidth > available))) break;
+                used += gap + next.minimum;
+                height = Math.max(height, next.height);
+                end++;
+            }
+            if (start > 0) y += Tokens.SPACE_XS;
+            if (place) position(items.subList(start, end), pad.left, y, height, available - used);
+            y += height;
+            start = end;
+        }
+        int width = minimumSize ? widest : Math.max(0, natural - Tokens.SPACE_SM);
+        return new Dimension(width + pad.left + pad.right, y + pad.bottom);
+    }
+
+    private void position(List<Item> row, int x, int y, int height, int extra) {
+        int fields = 0;
+        int titleExtra = 0;
+        for (Item item : row) {
+            if (item.control instanceof JTextField) fields++;
+            if (item.control == heading) titleExtra = Math.min(item.width - item.minimum, extra);
+        }
+        extra -= titleExtra;
+        boolean right = false;
+        for (Item item : row) {
+            int width = item.minimum;
+            if (item.control == heading) width += titleExtra;
+            if (item.control instanceof JTextField) {
+                int grow = extra / fields--;
+                width += grow;
+                extra -= grow;
+            }
+            if (item.right && !right && fields == 0 && !(item.control instanceof JTextField)) {
+                x += extra;
+            }
+            right = item.right;
+            item.control.setBounds(x, y + (height - item.height) / 2, width, item.height);
+            x += width + Tokens.SPACE_SM;
+        }
     }
 }

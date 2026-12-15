@@ -7,6 +7,7 @@ import com.aqishi.toolbox.feature.network.ssh.ui.SshHostKeyPrompts;
 import com.aqishi.toolbox.infra.ManagedResourceOwner;
 import com.aqishi.toolbox.ui.kit.Buttons;
 import com.aqishi.toolbox.ui.kit.Card;
+import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.Tokens;
 import com.aqishi.toolbox.util.ConfigManager;
 import com.aqishi.toolbox.util.Errors;
@@ -43,6 +44,8 @@ public class MainFrame extends JFrame {
     private java.util.List<JLabel> statusSegments;
     private JButton expandSidebarButton;
     private JButton quickOpenButton;
+    private JButton favoriteButton;
+    private JLabel searchShortcut;
     private ToolNavigationModel navigationModel;
     private ToolRegistry toolRegistry;
     private ToolSidebar sidebar;
@@ -258,8 +261,18 @@ public class MainFrame extends JFrame {
         contentHost.setBorder(BorderFactory.createEmptyBorder());
 
         JPanel contentArea = new JPanel(new BorderLayout(0, 0));
+        contentArea.setMinimumSize(new Dimension(0, 0));
         contentArea.add(buildToolBar(), BorderLayout.NORTH);
-        contentArea.add(contentHost, BorderLayout.CENTER);
+        JScrollPane pages = Fields.scroll(contentHost);
+        pages.setHorizontalScrollBarPolicy(ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER);
+        contentArea.add(pages, BorderLayout.CENTER);
+        addPropertyChangeListener("focusOwner", event -> {
+            if (event.getNewValue() instanceof Component focus && SwingUtilities.isDescendingFrom(focus, contentHost)
+                    && pages.getVerticalScrollBar().isVisible()) {
+                Rectangle target = SwingUtilities.convertRectangle(focus.getParent(), focus.getBounds(), contentHost);
+                if (target.height <= pages.getViewport().getHeight()) contentHost.scrollRectToVisible(target);
+            }
+        });
 
         workspaceSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, sidebar, contentArea);
         workspaceSplit.setBorder(null);
@@ -286,11 +299,16 @@ public class MainFrame extends JFrame {
     /**
      * 当前工具栏：左侧分类说明与工具标题，右侧主题与语言。
      *
-     * <p>分类与标题分行建立层级；标题在有限宽度内省略并保留完整 tooltip。</p>
+     * <p>分类与标题横排，空间不足时优先保留工具标题和设置。</p>
      */
     private JComponent buildToolBar() {
         JPanel bar = chromePanel();
-        bar.setLayout(new BorderLayout(UIUtils.SPACE_LG, 0));
+        bar.setLayout(new BorderLayout(UIUtils.SPACE_SM, 0) {
+            @Override public void layoutContainer(Container container) {
+                updateQuickOpenButton(container.getWidth());
+                super.layoutContainer(container);
+            }
+        });
         bar.setBorder(new EmptyBorder(
                 UIUtils.SPACE_MD, UIUtils.SPACE_LG,
                 UIUtils.SPACE_MD, UIUtils.SPACE_LG));
@@ -307,7 +325,7 @@ public class MainFrame extends JFrame {
         expandSidebarButton.setVisible(false);
 
         breadcrumbGroupLabel = new JLabel();
-        breadcrumbGroupLabel.setFont(Tokens.fontCaption());
+        breadcrumbGroupLabel.setFont(Tokens.fontBody());
         breadcrumbGroupLabel.setForeground(Tokens.mutedForeground());
         breadcrumbGroupLabel.setIconTextGap(Tokens.SPACE_SM);
         currentToolLabel = new JLabel();
@@ -316,37 +334,65 @@ public class MainFrame extends JFrame {
         currentToolLabel.setForeground(Tokens.foreground());
         currentToolLabel.setMinimumSize(new Dimension(0, 0));
 
-        // BorderLayout gives the title the actual remaining width: long names
-        // ellipsize, instead of FlowLayout wrapping them behind the tool page.
-        JPanel breadcrumb = new JPanel(new BorderLayout(0, Tokens.SPACE_XS));
+        JPanel breadcrumb = new JPanel();
+        breadcrumb.setLayout(new BoxLayout(breadcrumb, BoxLayout.X_AXIS));
         breadcrumb.setOpaque(false);
-        breadcrumb.add(breadcrumbGroupLabel, BorderLayout.NORTH);
-        breadcrumb.add(currentToolLabel, BorderLayout.CENTER);
+        breadcrumbGroupLabel.setBorder(new EmptyBorder(0, 0, 0, Tokens.SPACE_MD));
+        breadcrumb.add(breadcrumbGroupLabel);
+        breadcrumb.add(currentToolLabel);
+        breadcrumb.add(Box.createHorizontalStrut(Tokens.SPACE_XS));
+        favoriteButton = Buttons.compact("");
+        favoriteButton.setName("workbench.favorite");
+        favoriteButton.setMaximumSize(favoriteButton.getPreferredSize());
+        favoriteButton.addActionListener(event -> {
+            QuickOpenService.getInstance().toggleFavorite(currentToolId);
+            refreshFavorite();
+        });
+        breadcrumb.add(favoriteButton);
+        breadcrumb.add(Box.createHorizontalGlue());
 
-        JPanel expandSlot = new JPanel(new GridBagLayout());
-        expandSlot.setOpaque(false);
-        expandSlot.add(expandSidebarButton);
-        location.add(expandSlot, BorderLayout.WEST);
+        location.add(expandSidebarButton, BorderLayout.WEST);
         location.add(breadcrumb, BorderLayout.CENTER);
         bar.add(location, BorderLayout.CENTER);
 
-        JPanel settings = new JPanel(new FlowLayout(FlowLayout.RIGHT, UIUtils.SPACE_SM, 0));
+        JPanel settings = new JPanel();
+        settings.setLayout(new BoxLayout(settings, BoxLayout.X_AXIS));
         settings.setOpaque(false);
         quickOpenButton = Buttons.secondary(I18n.get("top.search.placeholder"));
         quickOpenButton.setName("workbench.quickOpen");
         quickOpenButton.setIcon(WorkbenchIcons.search());
         quickOpenButton.setForeground(Tokens.mutedForeground());
         quickOpenButton.setHorizontalAlignment(SwingConstants.LEFT);
+        quickOpenButton.setLayout(new BorderLayout());
+        searchShortcut = Fields.caption("Ctrl+K");
+        searchShortcut.setBorder(BorderFactory.createCompoundBorder(
+                com.aqishi.toolbox.ui.kit.KitBorders.lineSubtle(1, 1, 1, 1),
+                new EmptyBorder(0, Tokens.SPACE_XS, 0, Tokens.SPACE_XS)));
+        quickOpenButton.add(searchShortcut, BorderLayout.EAST);
         quickOpenButton.setToolTipText(I18n.get("quickopen.title") + " (Ctrl+P / Ctrl+K)");
         quickOpenButton.getAccessibleContext().setAccessibleName(I18n.get("quickopen.title"));
         quickOpenButton.addActionListener(event -> showQuickOpen());
         settings.add(quickOpenButton);
+        settings.add(Box.createHorizontalStrut(Tokens.SPACE_SM));
 
         topThemeLabel = new JLabel(I18n.get("top.theme"), WorkbenchIcons.appearance(), SwingConstants.LEFT);
         JComboBox<String> themeBox = new JComboBox<>(ThemeManager.names());
         themeBox.setName("workbench.theme");
         themeBox.setSelectedItem(ThemeManager.current().name);
         themeBox.setFont(Tokens.fontBody());
+        themeBox.setRenderer(new DefaultListCellRenderer() {
+            @Override public Component getListCellRendererComponent(
+                    JList<?> list, Object value, int index, boolean selected, boolean focus) {
+                super.getListCellRendererComponent(list, value, index, selected, focus);
+                String name = getText();
+                if (index < 0 || "en".equals(I18n.getLocale().getLanguage())) {
+                    int suffix = name.indexOf('（');
+                    if (suffix > 0) setText(name.substring(0, suffix));
+                }
+                if (index < 0) setIcon(WorkbenchIcons.appearance());
+                return this;
+            }
+        });
         themeBox.setPreferredSize(new Dimension(148, Tokens.CONTROL_HEIGHT));
         themeBox.setMaximumRowCount(16);
         topThemeLabel.setLabelFor(themeBox);
@@ -361,6 +407,7 @@ public class MainFrame extends JFrame {
             });
         });
         settings.add(themeBox);
+        settings.add(Box.createHorizontalStrut(Tokens.SPACE_SM));
 
         topLangLabel = new JLabel(I18n.get("top.lang"), WorkbenchIcons.globe(), SwingConstants.LEFT);
         JComboBox<String> langBox = new JComboBox<>(new String[]{"简体中文", "English"});
@@ -368,7 +415,15 @@ public class MainFrame extends JFrame {
         langBox.setSelectedIndex(
                 "en_US".equals(ConfigManager.get("locale", "zh_CN")) ? 1 : 0);
         langBox.setFont(Tokens.fontBody());
-        langBox.setPreferredSize(new Dimension(104, Tokens.CONTROL_HEIGHT));
+        langBox.setRenderer(new DefaultListCellRenderer() {
+            @Override public Component getListCellRendererComponent(
+                    JList<?> list, Object value, int index, boolean selected, boolean focus) {
+                super.getListCellRendererComponent(list, value, index, selected, focus);
+                if (index < 0) setIcon(WorkbenchIcons.globe());
+                return this;
+            }
+        });
+        langBox.setPreferredSize(new Dimension(120, Tokens.CONTROL_HEIGHT));
         topLangLabel.setLabelFor(langBox);
         langBox.getAccessibleContext().setAccessibleName(I18n.get("top.lang"));
         langBox.setToolTipText(I18n.get("top.lang"));
@@ -383,12 +438,6 @@ public class MainFrame extends JFrame {
         });
         settings.add(langBox);
         bar.add(settings, BorderLayout.EAST);
-        bar.addComponentListener(new java.awt.event.ComponentAdapter() {
-            @Override
-            public void componentResized(java.awt.event.ComponentEvent event) {
-                updateQuickOpenButton(bar.getWidth());
-            }
-        });
         updateQuickOpenButton(bar.getWidth());
 
         JPanel wrapper = new JPanel(new BorderLayout(0, 0));
@@ -401,10 +450,16 @@ public class MainFrame extends JFrame {
     /** 宽窗口显示搜索式入口，窄窗口保留图标，避免挤压当前工具标题。 */
     private void updateQuickOpenButton(int availableWidth) {
         if (quickOpenButton == null) return;
-        boolean compact = availableWidth > 0 && availableWidth < 700;
-        quickOpenButton.setText(compact ? null : I18n.get("top.search.placeholder") + "   Ctrl P");
+        boolean compact = availableWidth > 0 && availableWidth < 760;
+        breadcrumbGroupLabel.setVisible(availableWidth >= 920
+                && availableWidth >= 722 + breadcrumbGroupLabel.getPreferredSize().width);
+        searchShortcut.setVisible(!compact);
+        String text = compact ? "" : I18n.get("top.search.placeholder");
+        if (quickOpenButton.isPreferredSizeSet() && text.equals(quickOpenButton.getText())) return;
+        quickOpenButton.setText(text);
+        quickOpenButton.setMargin(new Insets(2, compact ? 4 : 10, 2, compact ? 4 : 8));
         quickOpenButton.setHorizontalAlignment(compact ? SwingConstants.CENTER : SwingConstants.LEFT);
-        Dimension size = new Dimension(compact ? Tokens.CONTROL_HEIGHT : 200, Tokens.CONTROL_HEIGHT);
+        Dimension size = new Dimension(compact ? Tokens.CONTROL_HEIGHT : 212, Tokens.CONTROL_HEIGHT);
         quickOpenButton.setPreferredSize(size);
         quickOpenButton.setMinimumSize(size);
         quickOpenButton.revalidate();
@@ -451,6 +506,7 @@ public class MainFrame extends JFrame {
         if (sidebar != null) {
             sidebar.restyle();
         }
+        refreshFavorite();
         repaint();
     }
 
@@ -483,18 +539,29 @@ public class MainFrame extends JFrame {
     public void showQuickOpen() {
         QuickOpenDialog dialog = new QuickOpenDialog(this, navigationModel, this::selectTool);
         dialog.setVisible(true);
+        refreshFavorite();
+    }
+
+    private void refreshFavorite() {
+        boolean favorite = QuickOpenService.getInstance().isFavorite(currentToolId);
+        String tip = I18n.get(favorite ? "nav.unfavorite" : "nav.favorite");
+        favoriteButton.setIcon(WorkbenchIcons.star(favorite));
+        favoriteButton.setForeground(favorite ? Tokens.accent() : Tokens.mutedForeground());
+        favoriteButton.setToolTipText(tip);
+        favoriteButton.getAccessibleContext().setAccessibleName(tip);
     }
 
     private void updateCurrentToolLabel() {
         ToolPanel tool = navigationModel.findTool(currentToolId);
         String group = tool == null ? "" : tool.getGroupLabel();
         String name = tool == null ? "" : tool.getLabel();
-        breadcrumbGroupLabel.setText(group);
+        breadcrumbGroupLabel.setText(group + "   /");
         breadcrumbGroupLabel.setIcon(tool == null ? null : WorkbenchIcons.category(tool.getGroup()));
         currentToolLabel.setText(name);
         String full = group.isEmpty() ? name : group + " / " + name;
         currentToolLabel.setToolTipText(full);
         breadcrumbGroupLabel.setToolTipText(full);
+        refreshFavorite();
     }
 
     private void setSidebarCollapsed(boolean collapsed) {
@@ -515,6 +582,13 @@ public class MainFrame extends JFrame {
 
     private void installGlobalShortcuts() {
         JRootPane root = getRootPane();
+        root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(
+                KeyStroke.getKeyStroke(KeyEvent.VK_B, InputEvent.CTRL_DOWN_MASK), "nav.toggleSidebar");
+        root.getActionMap().put("nav.toggleSidebar", new AbstractAction() {
+            @Override public void actionPerformed(java.awt.event.ActionEvent event) {
+                setSidebarCollapsed(!sidebarCollapsed);
+            }
+        });
         root.getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW).put(
                 KeyStroke.getKeyStroke(KeyEvent.VK_K, InputEvent.CTRL_DOWN_MASK),
                 "nav.quickOpen");
@@ -546,6 +620,9 @@ public class MainFrame extends JFrame {
         topThemeLabel.setText(I18n.get("top.theme"));
         topLangLabel.setText(I18n.get("top.lang"));
         topThemeLabel.getLabelFor().getAccessibleContext().setAccessibleName(topThemeLabel.getText());
+        if (topThemeLabel.getLabelFor() instanceof JComponent field) {
+            field.setToolTipText(I18n.get("top.theme") + ": " + ThemeManager.current().name);
+        }
         topLangLabel.getLabelFor().getAccessibleContext().setAccessibleName(topLangLabel.getText());
         expandSidebarButton.setToolTipText(I18n.get("nav.expand"));
         expandSidebarButton.getAccessibleContext().setAccessibleName(I18n.get("nav.expand"));

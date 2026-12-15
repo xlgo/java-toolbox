@@ -22,11 +22,51 @@ public final class Layouts {
 
     /** 工具页根容器：统一外边距 + BorderLayout */
     public static JPanel page() {
-        JPanel panel = new JPanel(new BorderLayout(Tokens.SPACE_LG, Tokens.SPACE_LG));
-        panel.setOpaque(false);
-        panel.setBorder(new EmptyBorder(
-                Tokens.SPACE_LG, Tokens.SPACE_LG, Tokens.SPACE_LG, Tokens.SPACE_LG));
-        return panel;
+        return new Page();
+    }
+
+    private static final class Page extends JPanel {
+        private final EmptyBorder normal = margin(Tokens.SPACE_LG);
+        private final EmptyBorder compact = margin(Tokens.SPACE_SM);
+
+        Page() {
+            super(new BorderLayout(Tokens.SPACE_MD, Tokens.SPACE_MD));
+            setOpaque(false);
+            setBorder(normal);
+        }
+
+        private static EmptyBorder margin(int size) { return new EmptyBorder(size, size, size, size); }
+
+        @Override
+        public void setBounds(int x, int y, int width, int height) {
+            if (getBorder() == normal || getBorder() == compact) {
+                setBorder(width < 720 || height < 460 ? compact : normal);
+            }
+            super.setBounds(x, y, width, height);
+        }
+
+        @Override public Dimension getMinimumSize() {
+            return isMinimumSizeSet() ? super.getMinimumSize() : pageMinimum(this, super.getMinimumSize());
+        }
+    }
+
+    /** BorderLayout 实际按首选高度布局顶栏和底栏，只允许中间工作区收缩。 */
+    public static Dimension pageMinimum(JComponent view) {
+        Dimension size = view.getMinimumSize();
+        return view instanceof Page || view.isMinimumSizeSet() ? size : pageMinimum(view, size);
+    }
+
+    private static Dimension pageMinimum(JComponent view, Dimension size) {
+        int height = size.height;
+        if (view.getLayout() instanceof BorderLayout layout) {
+            for (String edge : new String[]{ BorderLayout.NORTH, BorderLayout.SOUTH }) {
+                Component section = layout.getLayoutComponent(view, edge);
+                if (section != null && section.isVisible()) {
+                    height += Math.max(0, section.getPreferredSize().height - section.getMinimumSize().height);
+                }
+            }
+        }
+        return new Dimension(size.width, height);
     }
 
     /** 无外边距的透明 BorderLayout 容器 */
@@ -119,8 +159,7 @@ public final class Layouts {
      * 自动换行的行布局。
      *
      * <p>相比 {@link java.awt.FlowLayout}：首选高度按**当前可用宽度**计算，所以折行后的高度会
-     * 被上层正确分配；首尾不留额外空隙，整行能与表单输入列左边缘对齐；最小高度按单行计算，
-     * 避免 {@code GridBagLayout} 退化到最小尺寸时把这一行撑成「每行一个控件」的巨块。</p>
+     * 被上层正确分配；首尾不留额外空隙，同一行高矮不一的控件垂直居中。</p>
      */
     private static final class WrapLayout implements java.awt.LayoutManager {
 
@@ -142,27 +181,23 @@ public final class Layouts {
 
         @Override
         public Dimension preferredLayoutSize(java.awt.Container target) {
-            return measure(target, availableWidth(target));
+            return arrange(target, availableWidth(target), false);
         }
 
         @Override
         public Dimension minimumLayoutSize(java.awt.Container target) {
-            // 最小尺寸只保证「一行放得下最宽的那个控件」，高度按单行算：
-            // 真正需要的高度由 preferredLayoutSize 在已知宽度后给出。
             java.awt.Insets insets = target.getInsets();
             int widest = 0;
-            int tallest = 0;
             for (Component child : target.getComponents()) {
                 if (!child.isVisible()) {
                     continue;
                 }
                 Dimension size = child.getPreferredSize();
                 widest = Math.max(widest, size.width);
-                tallest = Math.max(tallest, size.height);
             }
             return new Dimension(
                     widest + insets.left + insets.right,
-                    tallest + insets.top + insets.bottom);
+                    preferredLayoutSize(target).height);
         }
 
         /** 容器自身还没有宽度时（首次布局），向上找一个已经有宽度的祖先 */
@@ -176,33 +211,43 @@ public final class Layouts {
             return width <= 0 ? Integer.MAX_VALUE : width;
         }
 
-        private Dimension measure(java.awt.Container target, int width) {
+        private Dimension arrange(java.awt.Container target, int width, boolean place) {
             java.awt.Insets insets = target.getInsets();
             int available = Math.max(1, width - insets.left - insets.right);
             int rowWidth = 0;
             int rowHeight = 0;
             int totalWidth = 0;
             int totalHeight = 0;
-            boolean firstRow = true;
-            for (Component child : target.getComponents()) {
-                if (!child.isVisible()) {
-                    continue;
-                }
-                Dimension size = child.getPreferredSize();
-                int advance = rowWidth == 0 ? size.width : size.width + horizontalGap;
-                if (rowWidth > 0 && rowWidth + advance > available) {
+            int start = 0;
+            Component[] children = target.getComponents();
+            for (int i = 0; i <= children.length; i++) {
+                boolean end = i == children.length;
+                if (!end && !children[i].isVisible()) continue;
+                Dimension size = end ? null : children[i].getPreferredSize();
+                int w = end ? 0 : Math.min(available, size.width);
+                if (end || (rowWidth > 0 && rowWidth + horizontalGap + w > available)) {
+                    if (place) {
+                        int x = insets.left;
+                        for (int j = start; j < i; j++) {
+                            Component child = children[j];
+                            if (!child.isVisible()) continue;
+                            Dimension bounds = child.getPreferredSize();
+                            int childWidth = Math.min(available, bounds.width);
+                            child.setBounds(x, insets.top + totalHeight + (rowHeight - bounds.height) / 2,
+                                    childWidth, bounds.height);
+                            x += childWidth + horizontalGap;
+                        }
+                    }
                     totalWidth = Math.max(totalWidth, rowWidth);
-                    totalHeight += rowHeight + (firstRow ? 0 : verticalGap);
-                    firstRow = false;
-                    rowWidth = size.width;
-                    rowHeight = size.height;
-                } else {
-                    rowWidth += advance;
-                    rowHeight = Math.max(rowHeight, size.height);
+                    totalHeight += rowHeight;
+                    if (end) break;
+                    totalHeight += verticalGap;
+                    start = i;
+                    rowWidth = rowHeight = 0;
                 }
+                rowWidth += (rowWidth > 0 ? horizontalGap : 0) + w;
+                rowHeight = Math.max(rowHeight, size.height);
             }
-            totalWidth = Math.max(totalWidth, rowWidth);
-            totalHeight += rowHeight + (firstRow ? 0 : verticalGap);
             return new Dimension(
                     totalWidth + insets.left + insets.right,
                     totalHeight + insets.top + insets.bottom);
@@ -210,33 +255,7 @@ public final class Layouts {
 
         @Override
         public void layoutContainer(java.awt.Container target) {
-            java.awt.Insets insets = target.getInsets();
-            int available = Math.max(1, target.getWidth() - insets.left - insets.right);
-            int x = insets.left;
-            int y = insets.top;
-            int rowHeight = 0;
-            boolean firstInRow = true;
-            for (Component child : target.getComponents()) {
-                if (!child.isVisible()) {
-                    continue;
-                }
-                Dimension size = child.getPreferredSize();
-                int advance = firstInRow ? size.width : size.width + horizontalGap;
-                if (!firstInRow && (x - insets.left) + advance > available) {
-                    x = insets.left;
-                    y += rowHeight + verticalGap;
-                    rowHeight = 0;
-                    firstInRow = true;
-                    advance = size.width;
-                }
-                if (!firstInRow) {
-                    x += horizontalGap;
-                }
-                child.setBounds(x, y, size.width, size.height);
-                x += size.width;
-                rowHeight = Math.max(rowHeight, size.height);
-                firstInRow = false;
-            }
+            arrange(target, target.getWidth(), true);
         }
     }
 
@@ -284,6 +303,62 @@ public final class Layouts {
     /** 上下分隔 */
     public static JSplitPane splitVertical(Component top, Component bottom, double weight) {
         return split(JSplitPane.VERTICAL_SPLIT, top, bottom, weight);
+    }
+
+    /** 按工作区的实际宽度切换方向，两个方向分别记忆用户拖动的比例。 */
+    public static JSplitPane adaptiveSplit(Component first, Component second, int breakpoint,
+                                          double horizontalRatio, double verticalRatio) {
+        JSplitPane pane = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, first, second) {
+            private final double[] ratios = { verticalRatio, horizontalRatio };
+            private boolean positioning;
+            private boolean resized;
+
+            @Override
+            public void setBounds(int x, int y, int width, int height) {
+                int direction = width >= breakpoint ? HORIZONTAL_SPLIT : VERTICAL_SPLIT;
+                boolean changed = getOrientation() != direction || getWidth() != width || getHeight() != height;
+                super.setBounds(x, y, width, height);
+                if (ratios == null || !changed || width <= 0 || height <= 0) return;
+                resized = true;
+                if (direction != getOrientation()) {
+                    setOrientation(direction);
+                    javax.swing.SwingUtilities.invokeLater(this::revalidate);
+                }
+            }
+
+            @Override
+            public void doLayout() {
+                // 切换方向时 BasicSplitPaneUI 会在首次布局重置分隔位置。
+                // 等两侧都有实际尺寸后再应用比例，避免 UI 回写覆盖用户的偏好。
+                positioning = true;
+                try {
+                    super.doLayout();
+                    if (resized) {
+                        resized = false;
+                        double ratio = ratios[getOrientation()];
+                        setResizeWeight(ratio);
+                        applyRatio(this, ratio);
+                        super.doLayout();
+                    }
+                } finally {
+                    positioning = false;
+                }
+            }
+
+            @Override
+            public void setDividerLocation(int location) {
+                int usable = extent(this) - getDividerSize();
+                if (!positioning && ratios != null && location > 0 && location < usable) {
+                    ratios[getOrientation()] = (double) location / usable;
+                }
+                super.setDividerLocation(location);
+            }
+        };
+        pane.setBorder(null);
+        pane.setOpaque(false);
+        pane.setContinuousLayout(true);
+        pane.setDividerSize(Tokens.SPACE_MD);
+        return pane;
     }
 
     /**
@@ -359,7 +434,7 @@ public final class Layouts {
         int secondMin = minimumExtent(split.getRightComponent(), horizontal);
         location = Math.max(location, firstMin);
         location = Math.min(location, usable - secondMin);
-        if (location > 0 && location < usable) {
+        if (location > 0 && location < usable && location != split.getDividerLocation()) {
             split.setDividerLocation(location);
         }
     }

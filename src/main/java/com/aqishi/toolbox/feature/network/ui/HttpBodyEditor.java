@@ -1,6 +1,7 @@
 package com.aqishi.toolbox.feature.network.ui;
 
 import com.aqishi.toolbox.feature.network.domain.HttpBody;
+import com.aqishi.toolbox.ui.WorkbenchIcons;
 import com.aqishi.toolbox.ui.kit.*;
 import com.aqishi.toolbox.util.I18n;
 
@@ -28,18 +29,28 @@ final class HttpBodyEditor extends JPanel {
     HttpBodyEditor(JTextArea raw) {
         super(new BorderLayout(0, Tokens.SPACE_XS));
         setOpaque(false);
+        Tables.style(table);
         table.setRowHeight(Tokens.CONTROL_HEIGHT);
+        table.getColumnModel().getColumn(2).setMaxWidth(68);
         table.putClientProperty("terminateEditOnFocusLost", true);
         table.getTableHeader().setReorderingAllowed(false);
         JButton add = Buttons.snug(I18n.get("upload.add")),
-                remove = Buttons.snug(I18n.get("upload.remove")),
+                remove = Buttons.compact("", WorkbenchIcons.clear()),
                 choose = Buttons.snug(I18n.get("upload.choose"));
-        add.addActionListener(e -> model.addRow(new Object[] {"", "", false}));
+        remove.setToolTipText(I18n.get("upload.remove"));
+        remove.getAccessibleContext().setAccessibleName(I18n.get("upload.remove"));
+        add.addActionListener(e -> {
+            model.addRow(new Object[] {"", "", false});
+            int row = table.convertRowIndexToView(model.getRowCount() - 1);
+            table.changeSelection(row, 0, false, false);
+            if (table.editCellAt(row, 0)) table.getEditorComponent().requestFocusInWindow();
+        });
+        table.getSelectionModel().addListSelectionListener(e -> remove.setEnabled(table.getSelectedRow() >= 0));
         remove.addActionListener(
                 e -> {
                     if (table.isEditing()) table.getCellEditor().cancelCellEditing();
                     int r = table.getSelectedRow();
-                    if (r >= 0) model.removeRow(r);
+                    if (r >= 0) model.removeRow(table.convertRowIndexToModel(r));
                 });
         choose.addActionListener(
                 e -> {
@@ -50,7 +61,13 @@ final class HttpBodyEditor extends JPanel {
                         model.addRow(new Object[] {"file", file.getAbsolutePath(), true});
                     mode.setSelectedItem(HttpBody.Mode.MULTIPART);
                 });
-        add(Layouts.wrapRow(mode, add, remove, choose), BorderLayout.NORTH);
+        mode.setToolTipText(I18n.get("upload.hint"));
+        mode.getAccessibleContext().setAccessibleName(I18n.get("ui.http.requestBody"));
+        mode.setPreferredSize(new Dimension(mode.getPreferredSize().width, Tokens.CONTROL_HEIGHT));
+        JPanel actions = Layouts.wrapRow(Tokens.SPACE_XS, Tokens.SPACE_XS, mode, add, remove, choose);
+        actions.setBorder(KitBorders.padding(
+                Tokens.SPACE_XS, Tokens.CARD_PADDING, 0, Tokens.CARD_PADDING));
+        add(actions, BorderLayout.NORTH);
         cards.setOpaque(false);
         cards.add(Fields.scroll(raw), "raw");
         cards.add(Fields.scroll(table), "form");
@@ -59,12 +76,12 @@ final class HttpBodyEditor extends JPanel {
                 e -> {
                     boolean isRaw = mode.getSelectedItem() == HttpBody.Mode.RAW;
                     ((CardLayout) cards.getLayout()).show(cards, isRaw ? "raw" : "form");
-                    add.setEnabled(!isRaw);
-                    remove.setEnabled(!isRaw);
+                    add.setVisible(!isRaw);
+                    remove.setVisible(!isRaw);
                 });
-        add.setEnabled(false);
+        add.setVisible(false);
+        remove.setVisible(false);
         remove.setEnabled(false);
-        setPreferredSize(new Dimension(0, 165));
         setToolTipText(I18n.get("upload.hint"));
     }
 

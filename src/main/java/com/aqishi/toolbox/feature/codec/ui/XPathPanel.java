@@ -12,6 +12,7 @@ import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
+import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Timers;
@@ -41,6 +42,7 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
     private SwingWorker<XPathService.QueryResult, Void> queryWorker;
     private Timers.Debouncer queryDebouncer;
     private StatusStrip statusStrip;
+    private StatusStrip transformStatus;
 
     private JTextField expressionField;
     private JComboBox<String> commonCombo;
@@ -49,12 +51,14 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
     private JTextArea xmlArea;
     private JTextArea resultArea;
     private Badges.BadgeLabel matchBadge;
+    private JButton queryCopy;
 
     private JTextArea xsltXmlArea;
     private JTextArea xsltArea;
     private JTextArea xsltResultArea;
     private JCheckBox indentCheck;
     private Badges.BadgeLabel xsltBadge;
+    private JButton transformCopy;
 
     private List<String> commonKeys = new ArrayList<>();
 
@@ -89,22 +93,38 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
     protected JComponent build() {
         JPanel root = Layouts.page();
         statusStrip = new StatusStrip();
+        transformStatus = new StatusStrip();
         JTabbedPane tabs = new JTabbedPane();
         tabs.setBorder(null);
-        tabs.addTab(I18n.get("tool.xpath.tab.query"), buildQueryTab());
-        tabs.addTab(I18n.get("tool.xpath.tab.transform"), buildTransformTab());
+        tabs.addTab(I18n.get("tool.xpath.tab.query"), tab(buildQueryTab(), statusStrip));
+        tabs.addTab(I18n.get("tool.xpath.tab.transform"), tab(buildTransformTab(), transformStatus));
+        tabs.addChangeListener(e -> root.revalidate());
         root.add(tabs, BorderLayout.CENTER);
-        root.add(statusStrip, BorderLayout.SOUTH);
         return root;
     }
 
-    private JComponent buildQueryTab() {
-        JPanel panel = new JPanel(new BorderLayout(0, Tokens.SPACE_MD));
+    private static JPanel tab(JComponent body, StatusStrip status) {
+        // A hidden three-editor XSLT tab must not force extra scrolling on a short XPath query.
+        JPanel panel = new JPanel(new BorderLayout(0, Tokens.SPACE_MD)) {
+            @Override public Dimension getMinimumSize() {
+                if (!isVisible()) return new Dimension();
+                Dimension size = Layouts.pageMinimum(body);
+                return new Dimension(size.width,
+                        size.height + getInsets().top + Tokens.SPACE_MD + status.getPreferredSize().height);
+            }
+        };
         panel.setOpaque(false);
-        panel.setBorder(BorderFactory.createEmptyBorder(
-                Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM));
+        panel.setBorder(KitBorders.padding(Tokens.SPACE_SM, 0, 0, 0));
+        panel.add(body, BorderLayout.CENTER);
+        panel.add(status, BorderLayout.SOUTH);
+        return panel;
+    }
+
+    private JComponent buildQueryTab() {
+        JPanel panel = Layouts.box(0, Tokens.SPACE_MD);
 
         expressionField = Fields.mono("//item[@price>100]/@sku");
+        expressionField.setMinimumSize(expressionField.getPreferredSize());
         expressionField.putClientProperty("JTextField.placeholderText",
                 I18n.get("tool.xpath.placeholder.expression"));
 
@@ -115,49 +135,56 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
         commonKeys.add("");
         int index = 1;
         for (Map.Entry<String, String> entry : expressions.entrySet()) {
-            items[index++] = entry.getKey() + "  —  " + I18n.get(entry.getValue());
+            items[index++] = I18n.get(entry.getValue()) + "  —  " + entry.getKey();
             commonKeys.add(entry.getKey());
         }
-        commonCombo = Fields.combo(items);
+        commonCombo = Fields.combo(items, 146);
+        commonCombo.getAccessibleContext().setAccessibleName(items[0]);
 
         modeCombo = Fields.combo(new String[]{
                 I18n.get("tool.xpath.mode.auto"),
                 I18n.get("tool.xpath.mode.nodeset"),
                 I18n.get("tool.xpath.mode.string"),
                 I18n.get("tool.xpath.mode.number"),
-                I18n.get("tool.xpath.mode.boolean")});
+                I18n.get("tool.xpath.mode.boolean")}, 110);
+        modeCombo.setToolTipText(I18n.get("tool.xpath.label.mode"));
+        modeCombo.getAccessibleContext().setAccessibleName(modeCombo.getToolTipText());
 
-        namespaceCheck = Fields.check(I18n.get("tool.xpath.opt.namespace"), true);
+        namespaceCheck = Fields.check(I18n.get("tool.xpath.opt.namespaceAware"), true);
+        namespaceCheck.setToolTipText(I18n.get("tool.xpath.opt.namespaceAware.tip"));
         JButton namespacesBtn = Buttons.snug(I18n.get("tool.xpath.btn.namespaces"));
         JButton executeBtn = Buttons.primary(I18n.get("tool.xpath.btn.execute"), WorkbenchIcons.play());
 
         FormGrid form = new FormGrid();
         form.row(I18n.get("tool.xpath.label.expression"), expressionField, commonCombo);
-        form.row(I18n.get("tool.xpath.label.options"),
-                Layouts.wrapRow(Tokens.SPACE_SM, 0, modeCombo, namespaceCheck, namespacesBtn, executeBtn));
         Card configCard = Card.collapsible(I18n.get("tool.xpath.card.config"));
+        configCard.addHeaderAction(modeCombo).addHeaderAction(namespaceCheck).addHeaderAction(executeBtn);
         configCard.setContent(form);
 
         xmlArea = Fields.area(12, 30);
         xmlArea.setText(XPathService.SAMPLE_XML);
+        xmlArea.setCaretPosition(0);
         Card xmlCard = Card.flush(I18n.get("tool.xpath.card.input"));
-        xmlCard.setContent(CodeEditor.wrap(xmlArea, true).enableFileDrop(2_000_000, statusStrip::error));
+        xmlCard.setContent(CodeEditor.wrap(xmlArea, true).withWrapControl()
+                .enableFileDrop(2_000_000, statusStrip::error));
         JButton sampleBtn = Buttons.snug(I18n.get("tool.xpath.btn.sample"));
         JButton clearBtn = Buttons.danger(I18n.get("tool.xpath.btn.clear"), WorkbenchIcons.clear());
-        xmlCard.addHeaderAction(sampleBtn);
-        xmlCard.addHeaderAction(clearBtn);
+        xmlCard.addHeaderAction(namespacesBtn).addHeaderAction(sampleBtn).addHeaderAction(clearBtn);
+        xmlCard.setMinimumSize(new Dimension(374, 156));
 
         resultArea = Fields.output(12, 30);
         Card resultCard = Card.flush(I18n.get("tool.xpath.card.output"));
-        resultCard.setContent(CodeEditor.wrap(resultArea, true));
+        resultCard.setContent(CodeEditor.wrap(resultArea, true).withWrapControl());
+        resultCard.setMinimumSize(new Dimension(294, 148));
         matchBadge = Badges.neutral("0");
-        JButton copyBtn = Buttons.snug(I18n.get("tool.xpath.btn.copy"), WorkbenchIcons.copy());
-        Buttons.bindCopy(copyBtn, resultArea::getText, statusStrip);
+        queryCopy = Buttons.snug(I18n.get("tool.xpath.btn.copy"), WorkbenchIcons.copy());
+        queryCopy.setEnabled(false);
+        Buttons.bindCopy(queryCopy, resultArea::getText, statusStrip);
         resultCard.addHeaderStatus(matchBadge);
-        resultCard.addHeaderAction(copyBtn);
+        resultCard.addHeaderAction(queryCopy);
 
         panel.add(configCard, BorderLayout.NORTH);
-        panel.add(Layouts.splitHorizontal(xmlCard, resultCard, 0.5, 0.5), BorderLayout.CENTER);
+        panel.add(Layouts.adaptiveSplit(xmlCard, resultCard, 760, 0.54, 0.52), BorderLayout.CENTER);
 
         queryDebouncer = new Timers.Debouncer(250, this::evaluate);
         DocumentListener autoTrigger = new DocumentListener() {
@@ -176,12 +203,15 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
             int selected = commonCombo.getSelectedIndex();
             if (selected > 0 && selected < commonKeys.size()) {
                 expressionField.setText(commonKeys.get(selected));
+                commonCombo.setSelectedIndex(0);
+                expressionField.requestFocusInWindow();
                 evaluate();
             }
         });
         namespacesBtn.addActionListener(e -> showNamespaces());
         sampleBtn.addActionListener(e -> {
             xmlArea.setText(XPathService.SAMPLE_XML);
+            xmlArea.setCaretPosition(0);
             expressionField.setText("//item[@price>100]/@sku");
             evaluate();
         });
@@ -189,7 +219,9 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
             queryGen.incrementAndGet();
             if (queryWorker != null) queryWorker.cancel(true);
             xmlArea.setText("");
+            queryDebouncer.cancel();
             resultArea.setText("");
+            queryCopy.setEnabled(false);
             matchBadge.setBadge("0", Badges.Tone.NEUTRAL);
             statusStrip.info(I18n.get("tool.xpath.status.cleared"));
         });
@@ -199,6 +231,7 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
     }
 
     private void evaluate() {
+        queryDebouncer.cancel();
         long ticket = queryGen.incrementAndGet();
         if (queryWorker != null && !queryWorker.isDone()) {
             queryWorker.cancel(true);
@@ -237,6 +270,7 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
                         matchBadge.setBadge("!", Badges.Tone.DANGER);
                         statusStrip.error(I18n.get("tool.xpath.status.error"));
                     }
+                    queryCopy.setEnabled(resultArea.getDocument().getLength() > 0);
                 } catch (Exception ex) {
                     statusStrip.error(Errors.describeRoot(ex));
                 }
@@ -259,45 +293,51 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
     }
 
     private JComponent buildTransformTab() {
-        JPanel panel = new JPanel(new BorderLayout(0, Tokens.SPACE_MD));
-        panel.setOpaque(false);
-        panel.setBorder(BorderFactory.createEmptyBorder(
-                Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM, Tokens.SPACE_SM));
+        JPanel panel = Layouts.box();
 
         xsltXmlArea = Fields.area(8, 30);
         xsltXmlArea.setText(XPathService.SAMPLE_XML);
+        xsltXmlArea.setCaretPosition(0);
         Card xmlCard = Card.flush(I18n.get("tool.xpath.card.input"));
-        xmlCard.setContent(CodeEditor.wrap(xsltXmlArea, true).enableFileDrop(2_000_000, statusStrip::error));
+        xmlCard.setContent(CodeEditor.wrap(xsltXmlArea, true).withWrapControl()
+                .enableFileDrop(2_000_000, transformStatus::error));
+        xmlCard.setMinimumSize(new Dimension(325, 148));
 
         xsltArea = Fields.area(8, 30);
         xsltArea.setText(XPathService.SAMPLE_XSLT);
+        xsltArea.setCaretPosition(0);
         Card stylesheetCard = Card.flush(I18n.get("tool.xpath.card.stylesheet"));
-        stylesheetCard.setContent(CodeEditor.wrap(xsltArea, true).enableFileDrop(1_000_000, statusStrip::error));
+        stylesheetCard.setContent(CodeEditor.wrap(xsltArea, true).withWrapControl()
+                .enableFileDrop(1_000_000, transformStatus::error));
+        stylesheetCard.setMinimumSize(new Dimension(370, 156));
 
         JButton transformBtn = Buttons.primary(I18n.get("tool.xpath.btn.transform"), WorkbenchIcons.play());
         JButton sampleBtn = Buttons.snug(I18n.get("tool.xpath.btn.sample"));
         indentCheck = Fields.check(I18n.get("tool.xpath.opt.indent"), true);
-        stylesheetCard.addHeaderAction(indentCheck);
-        stylesheetCard.addHeaderAction(sampleBtn);
-        stylesheetCard.addHeaderAction(transformBtn);
+        xmlCard.addHeaderAction(sampleBtn);
+        stylesheetCard.addHeaderAction(indentCheck).addHeaderAction(transformBtn);
 
         xsltResultArea = Fields.output(10, 30);
         Card resultCard = Card.flush(I18n.get("tool.xpath.card.transformOutput"));
-        resultCard.setContent(CodeEditor.wrap(xsltResultArea, true));
+        resultCard.setContent(CodeEditor.wrap(xsltResultArea, true).withWrapControl());
+        resultCard.setMinimumSize(new Dimension(315, 148));
         xsltBadge = Badges.neutral(I18n.get("tool.xpath.status.ready"));
-        JButton copyBtn = Buttons.snug(I18n.get("tool.xpath.btn.copy"), WorkbenchIcons.copy());
-        Buttons.bindCopy(copyBtn, xsltResultArea::getText, statusStrip);
+        transformCopy = Buttons.snug(I18n.get("tool.xpath.btn.copy"), WorkbenchIcons.copy());
+        transformCopy.setEnabled(false);
+        Buttons.bindCopy(transformCopy, xsltResultArea::getText, transformStatus);
         resultCard.addHeaderStatus(xsltBadge);
-        resultCard.addHeaderAction(copyBtn);
+        resultCard.addHeaderAction(transformCopy);
 
-        JSplitPane sources = Layouts.splitVertical(xmlCard, stylesheetCard, 0.5, 0.5);
-        panel.add(Layouts.splitHorizontal(sources, resultCard, 0.5, 0.5), BorderLayout.CENTER);
+        JSplitPane sources = Layouts.adaptiveSplit(xmlCard, stylesheetCard, 840, 0.48, 0.5);
+        panel.add(Layouts.adaptiveSplit(sources, resultCard, 790, 0.54, 0.66), BorderLayout.CENTER);
 
         transformBtn.addActionListener(event -> transform());
         indentCheck.addActionListener(event -> transform());
         sampleBtn.addActionListener(event -> {
             xsltXmlArea.setText(XPathService.SAMPLE_XML);
+            xsltXmlArea.setCaretPosition(0);
             xsltArea.setText(XPathService.SAMPLE_XSLT);
+            xsltArea.setCaretPosition(0);
             transform();
         });
         return panel;
@@ -310,12 +350,13 @@ public class XPathPanel extends ToolPanel implements ManagedResourceOwner {
             xsltResultArea.setText(result.getOutput());
             xsltResultArea.setCaretPosition(0);
             xsltBadge.setBadge(result.getElapsedMs() + " ms", Badges.Tone.SUCCESS);
-            statusStrip.success(I18n.get("tool.xpath.status.transformed", result.getElapsedMs()));
+            transformStatus.success(I18n.get("tool.xpath.status.transformed", result.getElapsedMs()));
         } else {
             xsltResultArea.setText(localizeError(result.getErrorMessage()));
             xsltBadge.setBadge("!", Badges.Tone.DANGER);
-            statusStrip.error(I18n.get("tool.xpath.status.error"));
+            transformStatus.error(I18n.get("tool.xpath.status.error"));
         }
+        transformCopy.setEnabled(xsltResultArea.getDocument().getLength() > 0);
     }
 
     private String localizeError(String raw) {

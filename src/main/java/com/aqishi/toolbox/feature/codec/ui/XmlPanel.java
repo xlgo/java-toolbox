@@ -3,7 +3,6 @@ package com.aqishi.toolbox.feature.codec.ui;
 import com.aqishi.toolbox.catalog.ToolCatalog;
 import com.aqishi.toolbox.ui.kit.ActionBar;
 import com.aqishi.toolbox.ui.kit.Fields;
-import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.util.I18n;
 import org.w3c.dom.Document;
 import org.w3c.dom.NamedNodeMap;
@@ -37,28 +36,8 @@ public class XmlPanel extends AbstractTreeFormatPanel {
     }
 
     @Override
-    protected String configTitle() {
-        return "XML 格式化";
-    }
-
-    @Override
-    protected String caption() {
-        return "美化输出为可折叠的标签树，压缩输出为单行文本";
-    }
-
-    @Override
-    protected String inputCardTitle() {
-        return "输入 XML";
-    }
-
-    @Override
     protected String treeRootLabel() {
         return "XML";
-    }
-
-    @Override
-    protected String parseErrorPrefix() {
-        return "XML 解析出错：";
     }
 
     @Override
@@ -70,7 +49,10 @@ public class XmlPanel extends AbstractTreeFormatPanel {
     protected void addExtraActions(ActionBar bar) {
         indentCombo = Fields.combo(new Integer[]{2, 4}, 64);
         indentCombo.addActionListener(e -> runFormatAsync(false));
-        bar.right(Layouts.wrapRow(4, 0, Fields.label(I18n.get("codec.kit.indent")), indentCombo));
+        JLabel label = Fields.label("");
+        label.setLabelFor(indentCombo);
+        localize(() -> label.setText(I18n.get("codec.kit.indent")));
+        bar.left(label).left(indentCombo);
     }
 
     @Override

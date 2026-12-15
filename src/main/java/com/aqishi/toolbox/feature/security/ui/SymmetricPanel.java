@@ -9,7 +9,6 @@ import com.aqishi.toolbox.ui.kit.Card;
 import com.aqishi.toolbox.ui.kit.CodeEditor;
 import com.aqishi.toolbox.ui.kit.Fields;
 import com.aqishi.toolbox.ui.kit.FormGrid;
-import com.aqishi.toolbox.ui.kit.KitBorders;
 import com.aqishi.toolbox.ui.kit.Layouts;
 import com.aqishi.toolbox.ui.kit.StatusStrip;
 import com.aqishi.toolbox.ui.kit.Tokens;
@@ -40,6 +39,9 @@ public class SymmetricPanel extends ToolPanel {
     private JTextField ivField;
     private JTextField aadField;
     private JCheckBox customIvCheckbox;
+    private FormGrid paddingOption;
+    private JLabel ivLabel;
+    private JLabel aadLabel;
     private JTextArea inputArea;
     private JTextArea outputArea;
     private StatusStrip statusStrip;
@@ -53,64 +55,75 @@ public class SymmetricPanel extends ToolPanel {
         JPanel root = Layouts.page();
         statusStrip = new StatusStrip();
 
-        algoCombo = Fields.combo(new String[]{"AES", "DES", "3DES", "SM4"});
-        modeCombo = Fields.combo(SymmetricUtils.MODES);
-        paddingCombo = Fields.combo(SymmetricUtils.PADDINGS);
-        keySizeCombo = Fields.combo(new Integer[0]);
+        algoCombo = Fields.combo(new String[]{"AES", "DES", "3DES", "SM4"}, 88);
+        modeCombo = Fields.combo(SymmetricUtils.MODES, 88);
+        paddingCombo = Fields.combo(SymmetricUtils.PADDINGS, 160);
+        keySizeCombo = Fields.combo(new Integer[0], 80);
         String utf8Label = I18n.get("tool.symmetric.encoding.utf8");
-        encodingCombo = Fields.combo(new String[]{"Base64", "Hex", utf8Label});
-        ivEncodingCombo = Fields.combo(new String[]{"Base64", "Hex", utf8Label});
-        outEncodingCombo = Fields.combo(new String[]{"Base64", "Hex"});
+        encodingCombo = Fields.combo(new String[]{"Base64", "Hex", utf8Label}, 124);
+        ivEncodingCombo = Fields.combo(new String[]{"Base64", "Hex", utf8Label}, 124);
+        outEncodingCombo = Fields.combo(new String[]{"Base64", "Hex"}, 100);
+        encodingCombo.setToolTipText(I18n.get("tool.symmetric.label.keyFormat"));
+        encodingCombo.getAccessibleContext().setAccessibleName(encodingCombo.getToolTipText());
+        ivEncodingCombo.setToolTipText(I18n.get("security.symmetric.ivEncoding"));
+        ivEncodingCombo.getAccessibleContext().setAccessibleName(ivEncodingCombo.getToolTipText());
 
-        FormGrid leftParams = new FormGrid();
-        leftParams.row(I18n.get("tool.symmetric.label.algorithm"), algoCombo);
-        leftParams.row(I18n.get("tool.symmetric.label.padding"), paddingCombo);
-        leftParams.row(I18n.get("security.symmetric.ivEncoding"), ivEncodingCombo);
-
-        FormGrid rightParams = new FormGrid();
-        rightParams.row(I18n.get("tool.symmetric.label.mode"), modeCombo);
-        rightParams.row(I18n.get("tool.symmetric.label.keySize"), keySizeCombo);
-        rightParams.row(I18n.get("security.symmetric.outEncoding"), outEncodingCombo);
-
-        keyArea = Fields.area(2, 40);
+        keyArea = Fields.area(1, 32);
         ivField = Fields.mono("");
-        ivField.setEnabled(false);
+        ivField.putClientProperty("JTextField.placeholderText", I18n.get("security.symmetric.randomIv"));
         aadField = Fields.mono("");
         aadField.setToolTipText(I18n.get("security.symmetric.aadTip"));
-        customIvCheckbox = Fields.check(I18n.get("tool.symmetric.label.customIv"), false);
+        aadField.putClientProperty("JTextField.placeholderText", aadField.getToolTipText());
+        customIvCheckbox = Fields.check(I18n.get("security.symmetric.customIv"), false);
+        customIvCheckbox.setToolTipText(I18n.get("tool.symmetric.label.customIv"));
 
+        paddingOption = FormGrid.inline(I18n.get("tool.symmetric.label.padding"), paddingCombo);
+        JPanel params = Layouts.wrapRow(Tokens.SPACE_LG, Tokens.SPACE_SM,
+                FormGrid.inline(I18n.get("tool.symmetric.label.algorithm"), algoCombo),
+                FormGrid.inline(I18n.get("tool.symmetric.label.mode"), modeCombo),
+                FormGrid.inline(I18n.get("tool.symmetric.label.keySize"), keySizeCombo),
+                paddingOption,
+                FormGrid.inline(I18n.get("security.symmetric.outEncoding"), outEncodingCombo),
+                customIvCheckbox);
+
+        ivLabel = Fields.label(I18n.get("tool.symmetric.label.iv"));
+        aadLabel = Fields.label(I18n.get("security.symmetric.aad"));
         FormGrid keyForm = new FormGrid();
-        keyForm.row(I18n.get("tool.symmetric.label.keyFormat"), encodingCombo);
-        keyForm.row(I18n.get("tool.symmetric.label.key"), boxedScroll(keyArea));
-        keyForm.row(I18n.get("tool.symmetric.label.iv"), ivField, customIvCheckbox);
-        keyForm.row(I18n.get("security.symmetric.aad"), aadField);
+        keyForm.row(I18n.get("tool.symmetric.label.key"), Fields.scrollBoxed(keyArea), encodingCombo);
+        keyForm.row(ivLabel, ivField, ivEncodingCombo, true);
+        keyForm.row(aadLabel, aadField, null, true);
 
         JButton genKeyBtn = Buttons.secondary(I18n.get("tool.symmetric.button.generateKey"), WorkbenchIcons.refresh());
         JButton copyKeyBtn = Buttons.ghost(I18n.get("tool.symmetric.button.copyKey"), WorkbenchIcons.copy());
 
         Card configCard = Card.collapsible(I18n.get("tool.symmetric.card.config"));
         JPanel configBody = Layouts.box(0, Tokens.SPACE_SM);
-        configBody.add(Layouts.columns(Tokens.SPACE_XL, leftParams, rightParams), BorderLayout.NORTH);
+        configBody.add(params, BorderLayout.NORTH);
         configBody.add(keyForm, BorderLayout.CENTER);
         configCard.setContent(configBody);
-        configCard.addHeaderAction(genKeyBtn);
         configCard.addHeaderAction(copyKeyBtn);
+        configCard.addHeaderAction(genKeyBtn);
 
-        inputArea = Fields.area(5, 45);
-        outputArea = Fields.output(6, 45);
+        inputArea = Fields.area(2, 45);
+        outputArea = Fields.output(2, 45);
         CodeEditor inputEditor = CodeEditor.wrap(inputArea, true)
                 .enableFileDrop(2_000_000, statusStrip::error);
         CodeEditor outputEditor = CodeEditor.wrap(outputArea, false);
+        inputEditor.getScrollPane().setMinimumSize(new Dimension(0, Tokens.CONTROL_HEIGHT * 2));
+        outputEditor.getScrollPane().setMinimumSize(new Dimension(0, Tokens.CONTROL_HEIGHT * 2));
 
         JButton encryptBtn = Buttons.primary(I18n.get("tool.symmetric.button.encrypt"), WorkbenchIcons.play());
         JButton decryptBtn = Buttons.secondary(I18n.get("tool.symmetric.button.decrypt"));
         JButton clearBtn = Buttons.ghost(I18n.get("tool.symmetric.button.clear"), WorkbenchIcons.clear());
 
-        Card inputCard = Card.flush(I18n.get("tool.symmetric.card.input"));
+        inputArea.getAccessibleContext().setAccessibleName(I18n.get("tool.symmetric.card.input"));
+        inputArea.setToolTipText(I18n.get("tool.symmetric.card.input"));
+        outputArea.getAccessibleContext().setAccessibleName(I18n.get("tool.symmetric.card.output"));
+        Card inputCard = Card.flush(I18n.get("devtools.input"));
         inputCard.setContent(inputEditor);
-        inputCard.addHeaderAction(encryptBtn);
-        inputCard.addHeaderAction(decryptBtn);
         inputCard.addHeaderAction(clearBtn);
+        inputCard.addHeaderAction(decryptBtn);
+        inputCard.addHeaderAction(encryptBtn);
 
         JButton copyOutBtn = Buttons.snug(I18n.get("devtools.copy"), WorkbenchIcons.copy());
         Buttons.bindCopy(copyOutBtn, outputArea::getText, statusStrip);
@@ -123,7 +136,7 @@ public class SymmetricPanel extends ToolPanel {
         outputCard.addHeaderAction(copyOutBtn);
 
         root.add(configCard, BorderLayout.NORTH);
-        root.add(Layouts.splitVertical(inputCard, outputCard, 0.45), BorderLayout.CENTER);
+        root.add(Layouts.adaptiveSplit(inputCard, outputCard, 760, 0.52, 0.55), BorderLayout.CENTER);
         root.add(statusStrip, BorderLayout.SOUTH);
 
         updateKeySizeOptions();
@@ -147,6 +160,7 @@ public class SymmetricPanel extends ToolPanel {
             if (!out.isEmpty()) {
                 inputArea.setText(out);
                 inputArea.setCaretPosition(0);
+                inputArea.requestFocusInWindow();
             }
         });
 
@@ -154,6 +168,7 @@ public class SymmetricPanel extends ToolPanel {
             inputArea.setText("");
             outputArea.setText("");
             statusStrip.clear();
+            inputArea.requestFocusInWindow();
         });
 
         return root;
@@ -248,12 +263,6 @@ public class SymmetricPanel extends ToolPanel {
         }
     }
 
-    private static JScrollPane boxedScroll(JTextArea area) {
-        JScrollPane scroll = Fields.scroll(area);
-        scroll.setBorder(KitBorders.lineSubtle(1, 1, 1, 1));
-        return scroll;
-    }
-
     private String getSelectedAlgo() {
         String sel = (String) algoCombo.getSelectedItem();
         return "3DES".equals(sel) ? "DESede" : sel;
@@ -280,17 +289,19 @@ public class SymmetricPanel extends ToolPanel {
         boolean needsIv = SymmetricUtils.requiresIv(mode);
         boolean authenticated = SymmetricUtils.isAuthenticated(mode);
 
-        paddingCombo.setEnabled(!authenticated);
-        paddingCombo.setToolTipText(authenticated ? I18n.get("tool.symmetric.tooltip.gcmPadding") : null);
-
-        aadField.setEnabled(authenticated);
-        customIvCheckbox.setEnabled(needsIv);
+        paddingOption.setVisible(!authenticated);
+        modeCombo.setToolTipText(authenticated ? I18n.get("tool.symmetric.tooltip.gcmPadding") : null);
+        aadLabel.setVisible(authenticated);
+        aadField.setVisible(authenticated);
+        customIvCheckbox.setVisible(needsIv);
         if (!needsIv) {
             customIvCheckbox.setSelected(false);
             ivField.setText("");
         }
-        ivField.setEnabled(needsIv && customIvCheckbox.isSelected());
-        ivEncodingCombo.setEnabled(needsIv && customIvCheckbox.isSelected());
+        boolean customIv = needsIv && customIvCheckbox.isSelected();
+        ivLabel.setVisible(customIv);
+        ivField.setVisible(customIv);
+        ivEncodingCombo.setVisible(customIv);
     }
 
     private byte[] getAadBytes(String mode) {

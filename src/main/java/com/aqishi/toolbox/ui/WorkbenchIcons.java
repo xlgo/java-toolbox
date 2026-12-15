@@ -50,10 +50,11 @@ public final class WorkbenchIcons {
     public static Icon terminal() { return new VectorIcon(Kind.TERMINAL, 16, null); }
     public static Icon camera() { return new VectorIcon(Kind.CAMERA, 14, null); }
     public static Icon check() { return new VectorIcon(Kind.CHECK, 14, null); }
+    public static Icon menuArrow() { return new VectorIcon(Kind.MENU_ARROW, 14, null); }
     public static Icon shape(String kind) { return new VectorIcon(Kind.SHAPE, 16, kind == null ? "" : kind); }
 
     private enum Kind {
-        BRAND, SEARCH, SIDEBAR, SIDEBAR_COLLAPSED, CATEGORY, APPEARANCE, GLOBE, STATUS, STAR, STAR_FILLED,
+        BRAND, SEARCH, SIDEBAR, SIDEBAR_COLLAPSED, CATEGORY, APPEARANCE, GLOBE, STATUS, STAR, STAR_FILLED, MENU_ARROW,
         COPY, PASTE, CLEAR, SWAP, PLAY, STOP, FOLDER, UPLOAD, DOWNLOAD, REFRESH, EYE, EYE_OFF, TERMINAL, CAMERA, CHECK, SHAPE
     }
 
@@ -89,6 +90,10 @@ public final class WorkbenchIcons {
                     g.setColor(color);
                     switch (kind) {
                         case SEARCH -> paintSearch(g);
+                        case MENU_ARROW -> {
+                            g.drawLine(4, 6, 8, 10);
+                            g.drawLine(8, 10, 12, 6);
+                        }
                         case SIDEBAR, SIDEBAR_COLLAPSED -> paintSidebar(g, kind == Kind.SIDEBAR_COLLAPSED);
                         case CATEGORY -> paintCategory(g, arg);
                         case APPEARANCE -> paintAppearance(g);

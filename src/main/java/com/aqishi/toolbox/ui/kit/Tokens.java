@@ -51,6 +51,11 @@ public final class Tokens {
     // ---------------------------------------------------------------- 字体
 
     private static final String CJK_PROBE = "中文统计结果终端命令输入框";
+    // StyleContext 提供复合字体，保留桌面字体缺少的箭头、数学符号等字符回退。
+    private static final Font UI_FONT = javax.swing.text.StyleContext.getDefaultStyleContext()
+            .getFont("Microsoft YaHei UI", Font.PLAIN, 13);
+    private static final boolean HAS_UI_FONT = !UI_FONT.getFamily().equals(Font.DIALOG)
+            && UI_FONT.canDisplayUpTo(CJK_PROBE) == -1;
 
     /**
      * Returns a font that can render the probe CJK text. FlatLaf themes may
@@ -63,6 +68,9 @@ public final class Tokens {
                 ? new Font(Font.DIALOG, Font.PLAIN, 13)
                 : reference;
         String name = candidate.getName();
+        if (HAS_UI_FONT && !Font.MONOSPACED.equals(name)) {
+            return UI_FONT.deriveFont(candidate.getStyle(), candidate.getSize2D());
+        }
         boolean logical = Font.DIALOG.equals(name)
                 || Font.DIALOG_INPUT.equals(name)
                 || Font.MONOSPACED.equals(name)
@@ -175,7 +183,7 @@ public final class Tokens {
 
     /** 卡片头部底色：比卡片本体略微收敛，用于强化标题带 */
     public static Color cardHeaderBackground() {
-        return blend(cardBackground(), surface(), 0.16f);
+        return blend(cardBackground(), surface(), 0.28f);
     }
 
     /** 描边色 */
@@ -188,7 +196,7 @@ public final class Tokens {
     public static Color borderSubtle() {
         Color border = border();
         Color card = cardBackground();
-        return blend(border, card, 0.55f);
+        return blend(border, card, 0.32f);
     }
 
     /** 主文字色 */
